@@ -18,6 +18,7 @@
  */
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { useModalFocusManagement } from '@openAwork/shared-ui';
 import {
   HttpError,
   type SessionWorkspaceBinding,
@@ -67,6 +68,9 @@ const PANEL_STYLE: React.CSSProperties = {
   minHeight: 0,
   overflowY: 'auto',
   overscrollBehavior: 'contain',
+  // auto margin：内容高于可视视口时归零、面板回到顶部，否则 flex 居中会把顶部裁掉。
+  marginTop: 'auto',
+  marginBottom: 'auto',
 };
 
 const INPUT_STYLE: React.CSSProperties = {
@@ -221,6 +225,8 @@ export function WorkspaceWarpDialog({
   const [force, setForce] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useModalFocusManagement(dialogRef, isOpen);
 
   // Each time the dialog opens reset transient state so a previously
   // surfaced error or stale draft does not bleed across sessions.
@@ -402,9 +408,12 @@ export function WorkspaceWarpDialog({
 
   return (
     <div
+      ref={dialogRef}
       style={OVERLAY_STYLE}
       role="dialog"
       aria-modal="true"
+      aria-label="切换会话工作区"
+      tabIndex={-1}
       onClick={(e) => {
         if (e.target === e.currentTarget && !submitting) onClose();
       }}

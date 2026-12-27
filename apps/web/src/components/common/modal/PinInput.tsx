@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react';
+import { isImeComposingKeyboardEvent } from '@openAwork/shared-ui';
 
 interface PinInputProps {
   value: string;
@@ -49,6 +50,8 @@ export function PinInput({
 
   /** Enter 键：只要已输入 ≥ 1 位就允许提交——兼容短于 length 的旧 PIN。 */
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    // 输入法组合态下 Enter 是「确认候选词」，不能当作提交。
+    if (isImeComposingKeyboardEvent(e)) return;
     if (e.key === 'Enter' && value.length > 0) {
       e.preventDefault();
       onComplete?.(value);

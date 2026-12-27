@@ -44,6 +44,13 @@ const LIMIT_FIELDS: readonly LimitField[] = [
     hint: `子代理可继续派生的层数（${SUBAGENT_LIMITS_GUARDRAILS.maxNestingDepth.min}–${SUBAGENT_LIMITS_GUARDRAILS.maxNestingDepth.max}）。1 = 子代理不能再派生。`,
     bounds: SUBAGENT_LIMITS_GUARDRAILS.maxNestingDepth,
   },
+  {
+    key: 'maxActiveTeamExecutors',
+    ariaLabel: '团队执行并发上限',
+    label: '团队执行并发上限',
+    hint: `团队任务链 executor/reviewer 同时运行上限（${SUBAGENT_LIMITS_GUARDRAILS.maxActiveTeamExecutors.min}–${SUBAGENT_LIMITS_GUARDRAILS.maxActiveTeamExecutors.max}，默认 8）。独立于子代理同时活跃上限，不占用 chat 后台并发槽位。`,
+    bounds: SUBAGENT_LIMITS_GUARDRAILS.maxActiveTeamExecutors,
+  },
 ];
 
 const LABEL_STYLE: CSSProperties = {

@@ -47,6 +47,12 @@
   animation: sch-sweep 1.6s linear infinite;
 }
 
+@media (prefers-reduced-motion: reduce) {
+  .sch-card[data-running='true']::before {
+    animation: none;
+  }
+}
+
 @keyframes sch-sweep {
   from {
     transform: translateX(-100%);

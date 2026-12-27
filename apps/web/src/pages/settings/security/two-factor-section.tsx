@@ -1,5 +1,6 @@
 import type { CSSProperties } from 'react';
 import { useEffect, useState } from 'react';
+import { isImeComposingKeyboardEvent } from '@openAwork/shared-ui';
 import {
   beginTwoFactorSetup,
   disableTwoFactor,
@@ -427,6 +428,7 @@ export function TwoFactorSection() {
                   aria-label="确认动态验证码"
                   onChange={(event) => setSetupCode(event.target.value)}
                   onKeyDown={(event) => {
+                    if (isImeComposingKeyboardEvent(event)) return;
                     if (event.key === 'Enter') {
                       event.preventDefault();
                       confirmSetup();

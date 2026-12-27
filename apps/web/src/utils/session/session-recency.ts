@@ -139,8 +139,8 @@ function pickMostRecentSessions<TSession extends SessionWithWorkspaceLike>(
   sessions: readonly TSession[],
   count: number,
 ): TSession[] {
-  return [...sessions]
-    .sort((left, right) => {
+  return sessions
+    .toSorted((left, right) => {
       const leftMs = parseServerTimestamp(left.updated_at);
       const rightMs = parseServerTimestamp(right.updated_at);
       if (leftMs === null && rightMs === null) {

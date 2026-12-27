@@ -196,6 +196,112 @@ describe('hydrateTeamRuntimeStores', () => {
       title: 'Executor Session',
     });
   });
+
+  it('executor:qa 会话与 QA / verify handoff 投影到测试层（不改原始协议）', () => {
+    hydrateTeamRuntimeStores({
+      handoffs: [
+        {
+          claimedAt: '2026-12-26T10:00:00.000Z',
+          completedAt: '2026-12-26T10:05:00.000Z',
+          failureReason: null,
+          fromRoleLayer: 'pm2',
+          fromSessionId: 'session-pm2',
+          id: 'handoff-qa',
+          payload: {
+            assignedMember: {
+              id: 'executor-qa',
+              personaKey: 'executor:qa',
+              specialty: 'qa',
+            },
+            taskProfile: { kind: 'verify', surface: 'backend' },
+          },
+          startedAt: '2026-12-26T10:00:05.000Z',
+          state: 'completed',
+          toRoleLayer: 'executor',
+          toSessionId: 'session-qa',
+          updatedAt: '2026-12-26T10:05:00.000Z',
+        },
+        {
+          claimedAt: null,
+          completedAt: null,
+          failureReason: null,
+          fromRoleLayer: 'pm2',
+          fromSessionId: 'session-pm2',
+          id: 'handoff-review',
+          payload: { taskProfile: { kind: 'review', surface: 'cross-cutting' } },
+          startedAt: null,
+          state: 'pending',
+          toRoleLayer: 'reviewer',
+          toSessionId: null,
+          updatedAt: '2026-12-26T10:06:00.000Z',
+        },
+      ],
+      sessions: [
+        {
+          id: 'session-qa',
+          parentSessionId: 'session-pm2',
+          roleInstance: {
+            rootSessionId: 'session-root',
+            roleLayer: 'executor',
+            personaKey: 'executor:qa',
+            displayName: '测试验证工程师',
+          },
+          roleLayer: 'executor',
+          stateStatus: 'idle',
+          title: '测试验证工程师',
+        },
+      ],
+    });
+
+    expect(useHandoffStore.getState().handoffs.get('handoff-qa')?.toRoleLayer).toBe('tester');
+    expect(useHandoffStore.getState().handoffs.get('handoff-review')?.toRoleLayer).toBe('reviewer');
+    expect(useLayerStore.getState().nodes.get('session-qa')).toMatchObject({
+      personaKey: 'executor:qa',
+      roleLayer: 'tester',
+    });
+  });
+
+  it('SQLite 无时区 UTC 时间戳按 UTC 解析（避免东八区错成 8 小时前）', () => {
+    hydrateTeamRuntimeStores({
+      handoffs: [
+        {
+          claimedAt: '2026-12-25 11:55:44',
+          completedAt: null,
+          failureReason: null,
+          fromRoleLayer: 'pm2',
+          fromSessionId: 'session-pm2',
+          id: 'handoff-utc',
+          retryCount: 0,
+          startedAt: '2026-12-25 11:55:44',
+          state: 'running',
+          toRoleLayer: 'executor',
+          toSessionId: 'session-executor',
+          updatedAt: '2026-12-25 11:55:44',
+        },
+      ],
+      sessions: [
+        {
+          id: 'session-executor',
+          parentSessionId: 'session-pm2',
+          roleLayer: 'executor',
+          stateStatus: 'running',
+          title: 'Executor',
+          updatedAt: '2026-12-25 11:56:59',
+        },
+      ],
+    });
+
+    const expectedUpdatedAt = Date.UTC(2026, 11, 25, 11, 55, 44);
+    expect(useHandoffStore.getState().handoffs.get('handoff-utc')?.updatedAt).toBe(
+      expectedUpdatedAt,
+    );
+    expect(useHandoffStore.getState().handoffs.get('handoff-utc')?.startedAt).toBe(
+      expectedUpdatedAt,
+    );
+    expect(useLayerStore.getState().nodes.get('session-executor')?.updatedAt).toBe(
+      Date.UTC(2026, 11, 25, 11, 56, 59),
+    );
+  });
 });
 
 describe('dispatchTeamEvent · 角色实例展示', () => {
@@ -558,7 +664,7 @@ describe('useTeamNotificationStore read lifecycle', () => {
 });
 
 describe('useHandoffStore · 请求载荷摘要', () => {
-  it('从事件 payload 提取 summary（rewrittenIntent 优先）并固定', () => {
+  it('接待→规划 handoff 使用可读阶段摘要并固定', () => {
     const store = useHandoffStore.getState();
     store.applyEvent({
       type: 'handoff.created',
@@ -573,7 +679,9 @@ describe('useHandoffStore · 请求载荷摘要', () => {
         rewrittenIntent: '改写后的意图',
       },
     });
-    expect(useHandoffStore.getState().handoffs.get('h-summary-1')?.summary).toBe('改写后的意图');
+    expect(useHandoffStore.getState().handoffs.get('h-summary-1')?.summary).toBe(
+      '分析需求并制定执行计划',
+    );
 
     // 后续事件不带 summary 字段时不覆盖已固定的 summary
     useHandoffStore.getState().applyEvent({
@@ -583,10 +691,12 @@ describe('useHandoffStore · 请求载荷摘要', () => {
       timestamp: 2,
       payload: { state: 'running' },
     });
-    expect(useHandoffStore.getState().handoffs.get('h-summary-1')?.summary).toBe('改写后的意图');
+    expect(useHandoffStore.getState().handoffs.get('h-summary-1')?.summary).toBe(
+      '分析需求并制定执行计划',
+    );
   });
 
-  it('payload 无可用文案时 summary 为 undefined', () => {
+  it('payload 无可用文案时仍给出可读阶段摘要', () => {
     useHandoffStore.getState().applyEvent({
       type: 'handoff.created',
       taskId: 'h-summary-2',
@@ -594,7 +704,27 @@ describe('useHandoffStore · 请求载荷摘要', () => {
       timestamp: 1,
       payload: { fromRoleLayer: 'pm1', toRoleLayer: 'pm2', state: 'pending' },
     });
-    expect(useHandoffStore.getState().handoffs.get('h-summary-2')?.summary).toBeUndefined();
+    expect(useHandoffStore.getState().handoffs.get('h-summary-2')?.summary).toBe(
+      '整理任务清单并安排执行',
+    );
+  });
+
+  it('执行任务的摘要会去掉文件索引清单', () => {
+    useHandoffStore.getState().applyEvent({
+      type: 'handoff.created',
+      taskId: 'h-summary-path',
+      sessionId: 'sess-path',
+      timestamp: 1,
+      payload: {
+        fromRoleLayer: 'pm2',
+        toRoleLayer: 'executor',
+        state: 'pending',
+        goal: '[crates/blog-server/src/db/post_repo.rs, docs/a.md] 实现文章保存事务化与失败整体回滚 - 写入失败后恢复',
+      },
+    });
+    expect(useHandoffStore.getState().handoffs.get('h-summary-path')?.summary).toBe(
+      '实现文章保存事务化与失败整体回滚',
+    );
   });
 
   it('会保留事件里的真实 fromSessionId / toSessionId', () => {

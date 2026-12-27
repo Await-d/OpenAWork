@@ -405,3 +405,76 @@ describe('FileEditorPanel — 预览视图菜单宿主', () => {
     expect(await screen.findByRole('menu')).toBeTruthy();
   });
 });
+
+describe('FileEditorPanel — 磁盘同步状态', () => {
+  function renderWithReload(input: {
+    file: OpenFile;
+    dirty?: boolean;
+    onReload?: (path: string) => void;
+  }) {
+    return render(
+      <FileEditorPanel
+        files={[input.file]}
+        activeFile={input.file}
+        activeFilePath={input.file.path}
+        isDirty={() => input.dirty ?? false}
+        onActivate={vi.fn()}
+        onClose={vi.fn()}
+        onChange={vi.fn()}
+        onSave={vi.fn()}
+        onReload={input.onReload}
+      />,
+    );
+  }
+
+  it('外部修改状态展示提示，点击「重新加载」触发 onReload', () => {
+    const file = createOpenFile({ syncStatus: 'external-change' });
+    const onReload = vi.fn();
+    renderWithReload({ file, onReload });
+
+    expect(screen.getByRole('status').textContent).toBe('磁盘文件已在外部修改');
+    const reloadButton = screen.getByRole('button', { name: '重新加载' });
+    expect(reloadButton.getAttribute('title')).toBe('重新加载磁盘内容');
+
+    fireEvent.click(reloadButton);
+    expect(onReload).toHaveBeenCalledWith(file.path);
+  });
+
+  it('缺失且脏文件展示删除提示，重新加载按钮提示会放弃修改', () => {
+    const file = createOpenFile({
+      syncStatus: 'missing',
+      content: 'unsaved edit',
+      originalContent: 'original',
+    });
+    const onReload = vi.fn();
+    renderWithReload({ file, dirty: true, onReload });
+
+    expect(screen.getByRole('status').textContent).toBe('文件已删除或重命名');
+    const reloadButton = screen.getByRole('button', { name: '重新加载' });
+    expect(reloadButton.getAttribute('title')).toBe('放弃当前未保存修改并重新加载磁盘内容');
+
+    fireEvent.click(reloadButton);
+    expect(onReload).toHaveBeenCalledWith(file.path);
+  });
+
+  it('干净文件保留手动重新加载入口，脏且无同步问题时隐藏', () => {
+    const clean = createOpenFile();
+    const { rerender } = renderWithReload({ file: clean, dirty: false, onReload: vi.fn() });
+    expect(screen.getByRole('button', { name: '重新加载' })).toBeTruthy();
+
+    rerender(
+      <FileEditorPanel
+        files={[clean]}
+        activeFile={clean}
+        activeFilePath={clean.path}
+        isDirty={() => true}
+        onActivate={vi.fn()}
+        onClose={vi.fn()}
+        onChange={vi.fn()}
+        onSave={vi.fn()}
+        onReload={vi.fn()}
+      />,
+    );
+    expect(screen.queryByRole('button', { name: '重新加载' })).toBeNull();
+  });
+});

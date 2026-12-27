@@ -403,6 +403,9 @@ export default function WorkspacePickerModal({
           // 做多单位回落，dvh 在不支持的浏览器上会让整条声明失效。
           maxHeight: 'calc(100vh - 32px)',
           overflowY: 'auto',
+          // auto margin：内容高于可视视口时归零、卡片回到顶部，否则 flex 居中会把顶部裁掉。
+          marginTop: 'auto',
+          marginBottom: 'auto',
         }}
       >
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>

@@ -124,3 +124,7 @@ export type {
   ModalShellProps,
   ModalSectionProps,
 } from '../../../../../packages/shared-ui/src/feedback/modal-shell.js';
+
+// 弹窗焦点管理 hook 同样转发真实实现：自建 dialog 的初始焦点 / Tab 陷阱 / 关闭归还
+// 依赖它，替身会让这些行为在 web 侧测试里静默消失。
+export { useModalFocusManagement } from '../../../../../packages/shared-ui/src/feedback/modal-focus.js';

@@ -551,6 +551,8 @@ export function useWorkspace(sessionId: string | null) {
         /** SSH 会话定位：已有会话传当前会话 id，草稿态传所选 SSH 连接 id。 */
         sessionId?: string | null;
         sshConnectionId?: string | null;
+        /** 强制网关跳过缓存重建工作区文件索引。 */
+        refresh?: boolean;
       },
     ): Promise<{ files: string[]; directories: string[] }> => {
       const result = await workspaceClient.searchFileIndexResult(accessToken ?? '', path, options);

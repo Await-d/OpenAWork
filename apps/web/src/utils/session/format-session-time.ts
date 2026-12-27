@@ -15,6 +15,8 @@
  * - 跨年            → YYYY/M/D
  */
 
+import { parseServerTimestamp } from '@openAwork/shared';
+
 const MINUTE_MS = 60_000;
 const HOUR_MS = 60 * MINUTE_MS;
 const DAY_MS = 24 * HOUR_MS;
@@ -35,8 +37,11 @@ export function resolveSessionTimeDate(value: SessionTimeInput): Date | null {
     return null;
   }
 
-  const date = value instanceof Date ? value : new Date(value);
-  return Number.isNaN(date.getTime()) ? null : date;
+  // 必须走 parseServerTimestamp：网关的 SQLite 时间列是 UTC、空格分隔、无时区
+  // 后缀，`new Date(str)` 会按本地时区解释（东八区下整体少 8 小时）。团队会话
+  // 列表的 updatedAt 就曾是这种原文，导致与 chat 列表时间不一致。
+  const timestamp = parseServerTimestamp(value);
+  return timestamp === null ? null : new Date(timestamp);
 }
 
 function pad2(value: number): string {

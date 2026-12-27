@@ -10,6 +10,17 @@ import type { PluginSettings } from './plugins-tab-content.js';
 const settingsClientMocks = vi.hoisted(() => ({
   getPlugins: vi.fn(async (): Promise<unknown> => ({})),
   putPlugins: vi.fn(async (_token: string, _payload: unknown) => undefined),
+  getMcpWorkspaceScopes: vi.fn(async (): Promise<unknown> => ({
+    scopes: {},
+    workspaceRoots: [],
+  })),
+  putMcpWorkspaceScopes: vi.fn(
+    async (_token: string, payload: { scopes: Record<string, string[]> }) => ({
+      ok: true,
+      scopes: payload.scopes,
+      workspaceRoots: [],
+    }),
+  ),
 }));
 
 vi.mock('@openAwork/shared-ui', () => ({
@@ -32,10 +43,38 @@ vi.mock('@openAwork/shared-ui', () => ({
   ),
 }));
 
+const desktopAutomationClientMocks = vi.hoisted(() => ({
+  getStatus: vi.fn(),
+}));
+
+const browserLiveClientMocks = vi.hoisted(() => ({
+  installBrowser: vi.fn(async (_token: string) => undefined),
+  getInstallStatus: vi.fn(),
+}));
+
 vi.mock('@openAwork/web-client', () => ({
+  HttpError: class HttpError extends Error {
+    status: number;
+    data?: unknown;
+
+    constructor(message: string, status: number, data?: unknown) {
+      super(message);
+      this.status = status;
+      this.data = data;
+    }
+  },
+  createBrowserLiveClient: () => ({
+    installBrowser: browserLiveClientMocks.installBrowser,
+    getInstallStatus: browserLiveClientMocks.getInstallStatus,
+  }),
+  createDesktopAutomationClient: () => ({
+    getStatus: desktopAutomationClientMocks.getStatus,
+  }),
   createSettingsClient: () => ({
     getPlugins: settingsClientMocks.getPlugins,
     putPlugins: settingsClientMocks.putPlugins,
+    getMcpWorkspaceScopes: settingsClientMocks.getMcpWorkspaceScopes,
+    putMcpWorkspaceScopes: settingsClientMocks.putMcpWorkspaceScopes,
     getWebsearch: vi.fn(async () => ({ providers: [], rolloutMode: 'sequential' })),
   }),
   createPluginsClient: () => ({
@@ -136,6 +175,9 @@ describe('PluginsTabContent', () => {
       accessToken: 'test-token',
       gatewayUrl: 'https://gateway.test',
     });
+    desktopAutomationClientMocks.getStatus.mockReset();
+    browserLiveClientMocks.installBrowser.mockReset();
+    browserLiveClientMocks.getInstallStatus.mockReset();
   });
 
   afterEach(() => {
@@ -229,5 +271,171 @@ describe('PluginsTabContent', () => {
     expect(payload.desktopAutomation?.enabled).toBe(true);
     // 两个桌面插件是独立开关：启用 desktop_automation 不得改动 desktop_control。
     expect(payload.desktopControl?.enabled).toBe(true);
+  });
+
+  it('desktop-automation 检测环境显示支持使用', async () => {
+    settingsClientMocks.getPlugins.mockResolvedValueOnce({
+      desktopAutomation: { enabled: true },
+    });
+    desktopAutomationClientMocks.getStatus.mockResolvedValueOnce({
+      enabled: true,
+      started: false,
+      pluginEnabled: true,
+      supported: true,
+      browser: {
+        available: true,
+        engine: 'chromium',
+        reason: 'ready',
+        installable: false,
+        source: 'managed',
+        executablePath: '/usr/bin/chromium',
+      },
+      liveView: {
+        available: true,
+        engine: 'chromium',
+        screencast: true,
+        source: 'managed',
+        executablePath: '/usr/bin/chromium',
+      },
+    });
+
+    renderPluginsTab('/settings/plugins?plugin=desktop-automation');
+
+    fireEvent.click(await screen.findByRole('button', { name: '检测环境' }));
+
+    await waitFor(() => {
+      expect(screen.getByText('支持使用')).toBeTruthy();
+    });
+    expect(desktopAutomationClientMocks.getStatus).toHaveBeenCalledWith('test-token');
+    expect(screen.getByText('/usr/bin/chromium')).toBeTruthy();
+    expect(screen.getByText('已开启')).toBeTruthy();
+  });
+
+  it('desktop-automation 插件未开启时提示打开插件开关', async () => {
+    settingsClientMocks.getPlugins.mockResolvedValueOnce({
+      desktopAutomation: { enabled: false },
+    });
+    desktopAutomationClientMocks.getStatus.mockResolvedValueOnce({
+      enabled: true,
+      started: false,
+      pluginEnabled: false,
+      supported: false,
+      browser: {
+        available: true,
+        engine: 'chromium',
+        reason: 'ready',
+      },
+      liveView: {
+        available: true,
+        engine: 'chromium',
+        screencast: true,
+      },
+    });
+
+    renderPluginsTab('/settings/plugins?plugin=desktop-automation');
+
+    fireEvent.click(await screen.findByRole('button', { name: '检测环境' }));
+
+    await waitFor(() => {
+      expect(screen.getByText('暂不支持')).toBeTruthy();
+    });
+    expect(screen.getByText('请先打开上方「浏览器自动化」插件开关。')).toBeTruthy();
+  });
+
+  it('desktop-automation 检测环境提示浏览器缺失原因', async () => {
+    settingsClientMocks.getPlugins.mockResolvedValueOnce({
+      desktopAutomation: { enabled: true },
+    });
+    desktopAutomationClientMocks.getStatus.mockResolvedValueOnce({
+      enabled: true,
+      started: false,
+      pluginEnabled: true,
+      supported: false,
+      browser: {
+        available: false,
+        engine: null,
+        reason: 'browser-missing',
+      },
+      liveView: {
+        available: false,
+        engine: null,
+        screencast: false,
+        reason: 'browser-missing',
+      },
+    });
+
+    renderPluginsTab('/settings/plugins?plugin=desktop-automation');
+
+    fireEvent.click(await screen.findByRole('button', { name: '检测环境' }));
+
+    await waitFor(() => {
+      expect(screen.getByText('暂不支持')).toBeTruthy();
+    });
+    expect(screen.getByText(/未检测到可用 Chromium/)).toBeTruthy();
+  });
+
+  it('desktop-automation 浏览器缺失时可一键安装并重新检测', async () => {
+    settingsClientMocks.getPlugins.mockResolvedValueOnce({
+      desktopAutomation: { enabled: true },
+    });
+    desktopAutomationClientMocks.getStatus
+      .mockResolvedValueOnce({
+        enabled: true,
+        started: false,
+        pluginEnabled: true,
+        supported: false,
+        browser: {
+          available: false,
+          engine: null,
+          reason: 'browser-missing',
+          installable: true,
+        },
+        liveView: {
+          available: false,
+          engine: null,
+          screencast: false,
+          reason: 'browser-missing',
+          installable: true,
+        },
+      })
+      .mockResolvedValueOnce({
+        enabled: true,
+        started: false,
+        pluginEnabled: true,
+        supported: true,
+        browser: {
+          available: true,
+          engine: 'chromium',
+          reason: 'ready',
+          source: 'managed',
+          executablePath: '/usr/bin/chromium',
+        },
+        liveView: {
+          available: true,
+          engine: 'chromium',
+          screencast: true,
+          source: 'managed',
+          executablePath: '/usr/bin/chromium',
+        },
+      });
+    browserLiveClientMocks.getInstallStatus.mockResolvedValueOnce({
+      state: 'succeeded',
+      startedAt: 1,
+      finishedAt: 2,
+      tailLog: [],
+      error: null,
+      browsersPath: '/browsers',
+    });
+
+    renderPluginsTab('/settings/plugins?plugin=desktop-automation');
+
+    fireEvent.click(await screen.findByRole('button', { name: '检测环境' }));
+    fireEvent.click(await screen.findByRole('button', { name: '安装调试浏览器' }));
+
+    await waitFor(() => {
+      expect(screen.getByText('支持使用')).toBeTruthy();
+    });
+    expect(browserLiveClientMocks.installBrowser).toHaveBeenCalledWith('test-token');
+    expect(desktopAutomationClientMocks.getStatus).toHaveBeenCalledTimes(2);
   });
 });

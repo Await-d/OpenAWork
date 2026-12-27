@@ -392,6 +392,18 @@ function persistThemePreferencesOnce(
 }
 
 /**
+ * 同步 `<meta name="color-scheme">`（presentational hint）：让浏览器在 CSS 生效前
+ * 就按当前明暗渲染原生控件 / 画布背景。真正的 color-scheme 仍由 theme-tokens.css 的
+ * `:root[data-theme][data-mode]` 声明决定（CSS 覆盖 meta）。
+ */
+function syncColorSchemeMeta(mode: Theme): void {
+  const meta = document.querySelector('meta[name="color-scheme"]');
+  if (meta) {
+    meta.setAttribute('content', mode);
+  }
+}
+
+/**
  * 桌面 sidecar 启动流程的统一包装：run 全流程留在 try 内，catch 交给 onError。
  *
  * 必须留在模块级：try 内的 `throw`（用于把健康检查失败落到 error 阶段）会被判为
@@ -568,6 +580,7 @@ export default function App() {
     const root = document.documentElement;
     root.setAttribute('data-theme', themeStyle);
     root.setAttribute('data-mode', theme);
+    syncColorSchemeMeta(theme);
     // 仅在 Zustand persist 水合完成后才写入独立 key，
     // 避免在水合前用默认值覆盖之前保存的真实偏好。
     if (displayPreferencesHydrated) {

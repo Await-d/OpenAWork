@@ -1,6 +1,7 @@
 import { useState, type CSSProperties } from 'react';
 import type { ScheduleFormDraft } from '../../../components/schedules/schedule-form-utils.js';
 import { useAuthStore } from '../../../stores/auth/auth.js';
+import { useLocalSavedWorkspacePaths } from '../../../stores/ui/uiState.js';
 import { SchedulesSessionPicker } from './schedules-session-picker.js';
 import { useSessionOptions } from './use-session-options.js';
 
@@ -33,6 +34,7 @@ export function ScheduleForm({
   const [pickingSession, setPickingSession] = useState(false);
   const token = useAuthStore((state) => state.accessToken);
   const gatewayUrl = useAuthStore((state) => state.gatewayUrl);
+  const savedWorkspacePaths = useLocalSavedWorkspacePaths();
   const {
     sessions,
     loading: sessionsLoading,
@@ -118,6 +120,39 @@ export function ScheduleForm({
             aria-label="触发时间"
           />
         )}
+      </div>
+
+      <div className="sch-form-row">
+        <input
+          type="text"
+          placeholder="工作区绝对路径（留空使用网关默认工作区）"
+          value={draft.workingFolder}
+          onChange={(event) => patch({ workingFolder: event.target.value })}
+          style={{ ...inputStyle, minWidth: 260 }}
+          aria-label="工作区"
+        />
+        {savedWorkspacePaths.length > 0 && (
+          <select
+            value={
+              savedWorkspacePaths.includes(draft.workingFolder.trim())
+                ? draft.workingFolder.trim()
+                : ''
+            }
+            onChange={(event) => {
+              if (event.target.value.length > 0) patch({ workingFolder: event.target.value });
+            }}
+            style={{ ...inputStyle, minWidth: 220 }}
+            aria-label="选择已保存的工作区"
+          >
+            <option value="">从已保存工作区选择…</option>
+            {savedWorkspacePaths.map((path) => (
+              <option key={path} value={path}>
+                {path}
+              </option>
+            ))}
+          </select>
+        )}
+        <span className="sch-muted">任务将在绑定的工作区中执行；不填则使用网关默认工作区。</span>
       </div>
 
       <textarea

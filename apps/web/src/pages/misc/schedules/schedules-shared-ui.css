@@ -49,6 +49,12 @@
   animation: sch-pulse 1.1s ease-in-out infinite;
 }
 
+@media (prefers-reduced-motion: reduce) {
+  .sch-dot-pulse {
+    animation: none;
+  }
+}
+
 @keyframes sch-pulse {
   0%,
   100% {

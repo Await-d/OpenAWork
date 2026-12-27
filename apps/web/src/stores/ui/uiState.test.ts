@@ -1068,8 +1068,8 @@ function fullBinaryLayout(depth: number): unknown {
 }
 
 describe('terminalLayoutBySession v24 → v25 迁移', () => {
-  it('persist 版本已提升到 31（v30 快捷终端按会话分桶、v31 浏览器预览按会话分桶）', () => {
-    expect(useUIStateStore.persist.getOptions().version).toBe(31);
+  it('persist 版本已提升到 32（v30 快捷终端按会话分桶、v31 浏览器预览按会话分桶、v32 团队会话标签）', () => {
+    expect(useUIStateStore.persist.getOptions().version).toBe(32);
   });
 
   it('v24 快照迁移得到空桶（分屏能力本轮才引入，无历史值可迁移）', () => {

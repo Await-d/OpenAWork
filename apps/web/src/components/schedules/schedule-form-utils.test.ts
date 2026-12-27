@@ -121,6 +121,29 @@ describe('schedule-form-utils', () => {
     expect(withTarget.delivery_target).toBe('sess-1');
   });
 
+  it('工作区路径：非空时写入 working_folder，空串回落 null，相对路径拒绝', () => {
+    const withWorkspace = toCreateJobInput({
+      ...emptyScheduleDraft(),
+      name: 'x',
+      prompt: 'p',
+      workingFolder: ' /workspace/demo ',
+    });
+    expect(withWorkspace.working_folder).toBe('/workspace/demo');
+
+    expect(
+      toCreateJobInput({ ...emptyScheduleDraft(), name: 'x', prompt: 'p' }).working_folder,
+    ).toBeNull();
+
+    expect(() =>
+      toCreateJobInput({
+        ...emptyScheduleDraft(),
+        name: 'x',
+        prompt: 'p',
+        workingFolder: 'relative/path',
+      }),
+    ).toThrow(/绝对路径/);
+  });
+
   it('localDateTimeToEpochMs / formatTimestamp 边界', () => {
     expect(localDateTimeToEpochMs('')).toBeNull();
     expect(localDateTimeToEpochMs('not-a-date')).toBeNull();

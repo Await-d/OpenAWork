@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react';
 import type { FormEvent, KeyboardEvent } from 'react';
+import { supportsFieldSizingContent } from '../../../utils/dom/field-sizing.js';
 import type { WorkbenchFilterCounts, WorkbenchProjectOption } from './home-workbench.types.js';
 
 const MAX_COMPOSER_HEIGHT = 132;
@@ -30,6 +31,11 @@ export function HomeWorkbenchComposer({
   useEffect(() => {
     const textarea = textareaRef.current;
     if (!textarea) {
+      return;
+    }
+    // 支持 `field-sizing: content` 的引擎由 CSS 原生撑高，显式内联 height 会覆盖它。
+    if (supportsFieldSizingContent()) {
+      textarea.style.height = '';
       return;
     }
     textarea.style.height = 'auto';

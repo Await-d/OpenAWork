@@ -4,6 +4,7 @@ import type { ChannelConversationSummary } from '@openAwork/web-client';
 import { useNavigate } from 'react-router';
 import type { ChannelSettingsEntry } from '../../../components/common/display/ChannelSubscriptionSettings.js';
 import { logger } from '../../../utils/log/logger.js';
+import { requestSessionListRefresh } from '../../../utils/session/session-list-events.js';
 import './channel-conversation-history-panel.css';
 
 interface ChannelConversationHistoryPanelProps {
@@ -31,26 +32,26 @@ function getConversationTitle(conversation: ChannelConversationSummary): string 
 }
 
 /**
- * 渠道对话历史加载的统一包装：置 loading / 清 error → try → catch 交给 `onError`
- * → finally 清 loading。
+ * 渠道面板异步操作的统一包装：置 busy / 清 error → try → catch 交给 `onError`
+ * → finally 清 busy。
  *
  * 必须留在模块级：React Compiler 1.0.0 不支持 `try/catch` 的 finally 子句，本组件这处 try
  * 会让整个组件脱靶（实测）。语义逐字照搬。
  */
-async function runChannelConversationsLoadOnce(ctx: {
-  setLoading: (loading: boolean) => void;
+async function runChannelConversationRequestOnce(ctx: {
+  setBusy: (busy: boolean) => void;
   setError: (message: string | null) => void;
   onError: (error: unknown) => void;
   run: () => Promise<void>;
 }): Promise<void> {
-  ctx.setLoading(true);
+  ctx.setBusy(true);
   ctx.setError(null);
   try {
     await ctx.run();
   } catch (error) {
     ctx.onError(error);
   } finally {
-    ctx.setLoading(false);
+    ctx.setBusy(false);
   }
 }
 
@@ -66,6 +67,11 @@ export function ChannelConversationHistoryPanel({
   const [conversations, setConversations] = React.useState<ChannelConversationSummary[]>([]);
   const [loading, setLoading] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
+  const [newChatId, setNewChatId] = React.useState('');
+  const [creating, setCreating] = React.useState(false);
+  const [createError, setCreateError] = React.useState<string | null>(null);
+  const chatIdInputId = React.useId();
+  const chatIdSuggestionsId = React.useId();
 
   React.useEffect(() => {
     if (channels.length === 0) {
@@ -89,9 +95,9 @@ export function ChannelConversationHistoryPanel({
     }
 
     // 置 loading / 清 error 与 try/catch/finally 一起下沉到模块级
-    // `runChannelConversationsLoadOnce`（见其注释）。
-    await runChannelConversationsLoadOnce({
-      setLoading,
+    // `runChannelConversationRequestOnce`（见其注释）。
+    await runChannelConversationRequestOnce({
+      setBusy: setLoading,
       setError,
       onError: (loadError) => {
         logger.error('failed to load channel conversations', loadError);
@@ -107,6 +113,30 @@ export function ChannelConversationHistoryPanel({
       },
     });
   }, [gatewayUrl, selectedChannel, token]);
+
+  const createConversation = React.useCallback(async () => {
+    const chatId = newChatId.trim();
+    if (!token || !selectedChannel || !chatId) {
+      return;
+    }
+
+    await runChannelConversationRequestOnce({
+      setBusy: setCreating,
+      setError: setCreateError,
+      onError: (createFailure) => {
+        logger.error('failed to create channel conversation', createFailure);
+        setCreateError(createFailure instanceof Error ? createFailure.message : '无法新建渠道会话');
+      },
+      run: async () => {
+        const client = createChannelsClient<ChannelSettingsEntry>(gatewayUrl);
+        const { sessionId } = await client.createConversation(token, selectedChannel.id, {
+          chatId,
+        });
+        requestSessionListRefresh();
+        navigate(`/chat/${sessionId}`);
+      },
+    });
+  }, [gatewayUrl, navigate, newChatId, selectedChannel, token]);
 
   React.useEffect(() => {
     void loadConversations();
@@ -174,6 +204,51 @@ export function ChannelConversationHistoryPanel({
       </div>
 
       {statusContent}
+
+      <form
+        className="channel-history-panel__create"
+        onSubmit={(event) => {
+          event.preventDefault();
+          void createConversation();
+        }}
+      >
+        <div className="channel-history-panel__create-row">
+          <label className="channel-history-panel__create-label" htmlFor={chatIdInputId}>
+            新建渠道会话
+          </label>
+          <input
+            className="channel-history-panel__input"
+            disabled={!token || !selectedChannel || creating}
+            id={chatIdInputId}
+            list={chatIdSuggestionsId}
+            onChange={(event) => setNewChatId(event.target.value)}
+            placeholder="输入 Chat ID（群 ID / 会话 ID）"
+            value={newChatId}
+          />
+          <datalist id={chatIdSuggestionsId}>
+            {(selectedChannel?.subscriptions ?? []).map((subscription) => (
+              <option key={subscription.chatId} value={subscription.chatId}>
+                {subscription.name}
+              </option>
+            ))}
+          </datalist>
+          <button
+            className="channel-history-panel__button"
+            disabled={!token || !selectedChannel || creating || newChatId.trim().length === 0}
+            type="submit"
+          >
+            {creating ? '新建中' : '新建会话'}
+          </button>
+        </div>
+        <p className="channel-history-panel__create-hint">
+          输入 Chat ID 后创建（或复用）该渠道下对应的会话，并跳转到聊天页。
+        </p>
+        {createError ? (
+          <div className="channel-history-panel__create-error" role="alert">
+            {createError}
+          </div>
+        ) : null}
+      </form>
 
       {conversations.length > 0 ? (
         <div className="channel-history-panel__list">

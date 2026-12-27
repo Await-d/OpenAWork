@@ -3,11 +3,11 @@ import { useSearchParams } from 'react-router';
 import { createSettingsClient } from '@openAwork/web-client';
 import type { AIProviderRef, MCPServerEntry } from '@openAwork/shared-ui';
 import { useAuthStore } from '../../../stores/auth/auth.js';
-import { useUIStateStore } from '../../../stores/ui/uiState.js';
 import { useCompactSettingsLayout } from '../shared/use-compact-settings-layout.js';
 import { resolvePersistableMcpServerSource } from '../connection/mcp-server-source-utils.js';
 import { useSettingsWebsearch } from '../connection/use-settings-websearch.js';
 import { useMcpServers } from '../connection/use-mcp-servers.js';
+import { DesktopAutomationPluginPanel } from './desktop-automation-plugin-panel.js';
 import { ImageGenerationPluginPanel } from './image-generation-plugin-panel.js';
 import { McpPluginPanel } from './mcp-plugin-panel.js';
 import { PluginDetailHeader } from './plugin-detail-header.js';
@@ -23,6 +23,7 @@ import type {
 } from './plugin-settings-types.js';
 import { SkillsPluginPanel } from './skills-plugin-panel.js';
 import { ThirdPartyPluginsPanel } from './third-party-plugins-panel.js';
+import { useMcpWorkspaceScopes } from './use-mcp-workspace-scopes.js';
 import { WebsearchPluginPanel } from './websearch-plugin-panel.js';
 
 export type {
@@ -96,12 +97,6 @@ export function PluginsTabContent({
   const [searchParams, setSearchParams] = useSearchParams();
   const gatewayUrl = useAuthStore((s) => s.gatewayUrl);
   const token = useAuthStore((s) => s.accessToken);
-  const selectedWorkspacePath = useUIStateStore((state) => state.selectedWorkspacePath);
-  const selectedSshConnectionId = useUIStateStore((state) => state.selectedSshConnectionId);
-  // 工作区级 MCP 默认白名单只对**本地**工作区有意义：网关的 `WORKSPACE_ROOTS`
-  // 是本地路径列表，SSH 工作区的路径在远端主机上，拿去配默认值只会得到
-  // 「不在允许列表内」的回退（与 `/settings/permission-rules` 同口径）。
-  const mcpWorkspaceRoot = selectedSshConnectionId ? null : selectedWorkspacePath;
   const [pluginSettings, setPluginSettings] = useState<PluginSettings>({});
   const [loaded, setLoaded] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -133,6 +128,20 @@ export function PluginsTabContent({
     onRetryMcp,
     loadError: mcpLoadError,
   } = useMcpServers({ gatewayUrl, token, active: true });
+
+  // 每个 MCP 的工作区可用范围（全局 / 指定工作区）
+  const {
+    roots: mcpWorkspaceRoots,
+    scopes: mcpWorkspaceScopes,
+    saveScope: saveMcpWorkspaceScope,
+    loading: mcpWorkspaceScopesLoading,
+    loaded: mcpWorkspaceScopesLoaded,
+    error: mcpWorkspaceScopesError,
+  } = useMcpWorkspaceScopes({ active: true, gatewayUrl, token });
+  // 未加载完 / 加载失败时不暴露编辑入口：此时本地 scopes 为空 map，保存会把
+  // 服务端已有的范围配置整体清空。
+  const canEditMcpWorkspaceScopes =
+    mcpWorkspaceScopesLoaded && !mcpWorkspaceScopesLoading && mcpWorkspaceScopesError === null;
 
   const isCompactSettingsLayout = useCompactSettingsLayout();
 
@@ -381,6 +390,12 @@ export function PluginsTabContent({
               enabled={desktopAutomationPlugin.enabled}
               onToggle={(next) => updateDesktopAutomationPlugin({ enabled: next })}
             />
+            <DesktopAutomationPluginPanel
+              gatewayUrl={gatewayUrl}
+              token={token}
+              pluginEnabled={desktopAutomationPlugin.enabled}
+              saving={saving}
+            />
             {selectedDefinition.tools ? (
               <PluginToolSummary tools={selectedDefinition.tools} />
             ) : null}
@@ -441,17 +456,16 @@ export function PluginsTabContent({
           <>
             <PluginDetailHeader definition={selectedDefinition} />
             <McpPluginPanel
-              active
-              gatewayUrl={gatewayUrl}
               servers={generalMcpServers}
               statuses={generalMcpStatuses}
-              token={token}
-              workspaceRoot={mcpWorkspaceRoot}
+              workspaceRoots={mcpWorkspaceRoots}
+              workspaceScopes={mcpWorkspaceScopes}
+              onUpdateWorkspaceScope={canEditMcpWorkspaceScopes ? saveMcpWorkspaceScope : undefined}
               onAdd={handleAddMcpServer}
               onRemove={handleRemoveMcpServer}
               onUpdate={handleUpdateMcpServer}
               onRetry={onRetryMcp}
-              loadError={mcpLoadError}
+              loadError={mcpLoadError ?? mcpWorkspaceScopesError}
             />
           </>
         );

@@ -1031,6 +1031,14 @@
   line-height: 1.55;
 }
 
+/* 现代引擎（Chrome 123+ / Safari 26.2+ / Firefox 152+）由原生 field-sizing 接管高度；
+   JS 侧用 CSS.supports('field-sizing', 'content') 跳过内联 height。 */
+@supports (field-sizing: content) {
+  .wb-composer-input {
+    field-sizing: content;
+  }
+}
+
 .wb-composer-input::placeholder {
   color: var(--wb-faint);
 }
@@ -1246,6 +1254,53 @@
 
   .wb-group-hint {
     display: none;
+  }
+}
+
+/*
+ * 窄容器下的筛选控件（内容宽 ≤440px）。
+ *
+ * 为什么不能只靠 `@media (max-width: 560px)`：容器宽度 ≠ 视口宽度。融合布局
+ * 641–1179 是 64px Rail + 行内 Panel（288–364px）占位，641px 视口下 `.wb-canvas`
+ * 内容宽只剩 ~190px，而视口媒体查询仍按「非手机」放行 —— `.wb-filter-tabs`
+ * （四颗筛选按钮，最小内容宽 ~289px）横向溢出（实测 641px 溢出 97px、700px
+ * 溢出 38px，`.wb-scroll` 出现横向滚动条）。这里按容器宽度复刻「筛选区铺满」
+ * 的口径：控件换行、筛选条铺满容器、下拉框铺满容器。
+ */
+@container wb-canvas (max-width: 440px) {
+  .wb-controls {
+    width: 100%;
+  }
+
+  .wb-filter-tabs {
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .wb-filter-btn {
+    flex: 1;
+    justify-content: center;
+    padding: 6px 6px;
+  }
+
+  .wb-project-filter,
+  .wb-project-filter select {
+    width: 100%;
+    max-width: none;
+  }
+}
+
+/*
+ * 极窄容器（≤300px）：四颗筛选按钮即使铺满也塞不下一行（每颗最小内容宽
+ * ~55–67px，合计 ~244px + 间距），改成两行两列，避免按钮被容器裁掉。
+ */
+@container wb-canvas (max-width: 300px) {
+  .wb-filter-tabs {
+    flex-wrap: wrap;
+  }
+
+  .wb-filter-btn {
+    flex: 1 1 40%;
   }
 }
 

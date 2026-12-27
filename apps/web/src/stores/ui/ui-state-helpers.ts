@@ -457,6 +457,28 @@ export function createSessionTab(
   return workspacePath ? { ...baseTab, workspacePath } : baseTab;
 }
 
+export function createTeamSessionTab(
+  id: string,
+  sessionId: string,
+  title: string,
+  teamWorkspaceId?: string | null,
+): SessionTab {
+  const now = Date.now();
+  const normalizedWorkspaceId = teamWorkspaceId?.trim() ?? '';
+  const baseTab = {
+    id,
+    type: 'session',
+    sessionId,
+    title: normalizeTabTitle(title, `团队会话 ${sessionId.slice(0, 8)}`),
+    createdAt: now,
+    lastActiveAt: now,
+  } satisfies SessionTab;
+
+  return normalizedWorkspaceId.length > 0
+    ? { ...baseTab, teamWorkspaceId: normalizedWorkspaceId }
+    : baseTab;
+}
+
 export function createDraftTab(id: string, workspacePath: string | undefined): SessionTab {
   const now = Date.now();
   const baseTab = {
@@ -496,7 +518,12 @@ export function isSessionTab(value: unknown): value is SessionTab {
   }
 
   const workspacePath = Reflect.get(value, 'workspacePath');
-  return typeof workspacePath === 'undefined' || typeof workspacePath === 'string';
+  if (typeof workspacePath !== 'undefined' && typeof workspacePath !== 'string') {
+    return false;
+  }
+
+  const teamWorkspaceId = Reflect.get(value, 'teamWorkspaceId');
+  return typeof teamWorkspaceId === 'undefined' || typeof teamWorkspaceId === 'string';
 }
 
 /**
@@ -537,7 +564,7 @@ export function normalizePersistedTabs(value: unknown, activeTabId?: string | nu
     return kept;
   }
 
-  const dropped = [...kept].reverse().find((tab) => tab.id !== active.id);
+  const dropped = kept.findLast((tab) => tab.id !== active.id);
   if (!dropped) {
     return kept;
   }

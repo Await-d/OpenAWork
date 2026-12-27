@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { isImeComposingKeyboardEvent } from '@openAwork/shared-ui';
 import { beginLoginTotpSetup, confirmLoginTotpSetup } from '@openAwork/web-client';
 import type { TokenPair, TotpSetupBundle } from '@openAwork/web-client';
 
@@ -213,6 +214,7 @@ export function LoginTwoFactorSetupStep({
                 maxLength={6}
                 disabled={busy}
                 onKeyDown={(event) => {
+                  if (isImeComposingKeyboardEvent(event)) return;
                   if (event.key === 'Enter') {
                     event.preventDefault();
                     submit();

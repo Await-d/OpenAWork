@@ -1,15 +1,16 @@
 import type { ReactElement } from 'react';
 import { McpServerManager } from '@openAwork/shared-ui';
 import type { MCPServerEntry, MCPServerStatus } from '@openAwork/shared-ui';
-import { McpWorkspaceDefaultsSection } from './mcp-workspace-defaults-section.js';
 
 interface McpPluginPanelProps {
-  active: boolean;
-  gatewayUrl: string;
   servers: MCPServerEntry[];
   statuses: MCPServerStatus[];
-  token: string | null;
-  workspaceRoot: string | null;
+  workspaceRoots?: readonly string[];
+  workspaceScopes?: Readonly<Record<string, readonly string[]>>;
+  onUpdateWorkspaceScope?: (
+    serverId: string,
+    workspaceRoots: string[] | null,
+  ) => void | Promise<void>;
   onAdd: (entry: MCPServerEntry) => void;
   onRemove: (id: string) => void;
   onUpdate: (id: string, entry: MCPServerEntry) => void;
@@ -23,14 +24,16 @@ interface McpPluginPanelProps {
  * 配置与运行状态合并进 `McpServerManager` 的单列表：每行同时给出
  * 名称/来源/状态/工具数与全部操作，编辑与新增按需展开，取代旧的
  * 「配置卡片 + 状态卡片」上下堆叠布局。
+ *
+ * 每个 MCP 的「可用范围」（全局可用 / 仅指定工作区）也挂在行内，避免旧版
+ * 依赖「当前选中工作区」的底部区块在设置页里长期显示「未选中工作区」。
  */
 export function McpPluginPanel({
-  active,
-  gatewayUrl,
   servers,
   statuses,
-  token,
-  workspaceRoot,
+  workspaceRoots,
+  workspaceScopes,
+  onUpdateWorkspaceScope,
   onAdd,
   onRemove,
   onUpdate,
@@ -52,17 +55,9 @@ export function McpPluginPanel({
         onRemove={onRemove}
         onUpdate={onUpdate}
         onRetry={onRetry}
-      />
-
-      {/* 工作区级默认白名单：语义是「本工作区下的会话默认能看到哪些 server」，
-          与上方的服务器配置（用户级）是两个不同作用域。放列表之后是因为
-          「默认启用哪些」依赖「有哪些服务器」，先看列表再配更自然。 */}
-      <McpWorkspaceDefaultsSection
-        active={active}
-        gatewayUrl={gatewayUrl}
-        servers={servers}
-        token={token}
-        workspaceRoot={workspaceRoot}
+        workspaceRoots={workspaceRoots}
+        workspaceScopes={workspaceScopes}
+        onUpdateWorkspaceScope={onUpdateWorkspaceScope}
       />
     </div>
   );

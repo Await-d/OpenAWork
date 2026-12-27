@@ -14,6 +14,12 @@
  */
 
 import { create } from 'zustand';
+import {
+  cleanUserFacingTaskTitle,
+  formatTeamHandoffSummary,
+  parseServerTimestamp,
+} from '@openAwork/shared';
+import { resolveDisplayHandoffLayer, resolveDisplayRoleLayer } from './team-layer-display.js';
 import { isHandledReviewDispositionPayload } from '@openAwork/web-client';
 import type { RollbackReceipt } from '@openAwork/web-client';
 import { useTeamUsageStore, useTeamToolCallStore } from './team-usage.js';
@@ -81,6 +87,8 @@ export interface LayerNode {
   substate?: string | null;
   /** substate 最后更新时间戳，用于单调性守卫 */
   substateUpdatedAt?: number;
+  /** 服务端 session 最近活跃时间（running 会话每分钟由心跳推进），用于运行态「最后活动」 */
+  updatedAt?: number;
 }
 
 export type TeamEventsConnectionState =
@@ -125,6 +133,7 @@ interface TeamRuntimeSnapshotSessionRecord {
   roleLayer: string | null;
   stateStatus: string;
   title: string | null;
+  updatedAt?: string | null;
 }
 
 // ─── Handoff Store ──────────────────────────────────────────────────────────
@@ -144,20 +153,29 @@ interface HandoffStoreState {
  * 因此 goal 必须排在最前，否则所有 PM2→executor/reviewer 的任务都会回退到
  * "层级名 · id短码"的无意义显示。
  */
-function extractHandoffSummary(payload: unknown): string | undefined {
-  if (typeof payload !== 'object' || payload === null) {
-    return undefined;
+function extractHandoffSummary(
+  payload: unknown,
+  layers?: { fromRoleLayer?: string | null; toRoleLayer?: string | null },
+): string | undefined {
+  if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) {
+    if (!layers) return undefined;
+    return formatTeamHandoffSummary({ ...layers, payload: {} }) ?? undefined;
   }
   const record = payload as Record<string, unknown>;
+  const friendly = formatTeamHandoffSummary({
+    fromRoleLayer: layers?.fromRoleLayer ?? null,
+    toRoleLayer: layers?.toRoleLayer ?? null,
+    payload: record,
+  });
+  if (friendly) return friendly;
   for (const key of ['goal', 'rewrittenIntent', 'sourceIntent', 'recommendedNextStep', 'summary']) {
     const value = record[key];
     if (typeof value === 'string' && value.trim().length > 0) {
-      return value.trim();
+      return cleanUserFacingTaskTitle(value, 80) || value.trim();
     }
   }
   return undefined;
 }
-
 function extractAssignedMemberIdentity(
   payload: Record<string, unknown>,
 ): { id?: string; personaKey?: string; displayName?: string } | undefined {
@@ -202,6 +220,13 @@ export const useHandoffStore = create<HandoffStoreState>((set) => ({
         toRoleLayer: (event.payload['toRoleLayer'] as TeamRoleLayer) ?? 'executor',
         updatedAt: event.timestamp,
       };
+      const rawToRoleLayer =
+        typeof event.payload['toRoleLayer'] === 'string'
+          ? event.payload['toRoleLayer']
+          : existing.toRoleLayer;
+      const displayToRoleLayer = normalizeTeamRoleLayer(
+        resolveDisplayHandoffLayer(rawToRoleLayer, event.payload),
+      );
 
       // #9 事件单调性守卫：WS 投递不保证顺序，断连补发 / 网络抖动都可能让一条
       // **较旧**的事件（timestamp 更小）在较新事件之后到达。若无脑覆盖，会把
@@ -259,10 +284,18 @@ export const useHandoffStore = create<HandoffStoreState>((set) => ({
         existing.endedAt === undefined;
 
       // 请求载荷摘要：从事件 payload 尽力提取（首次出现即固定，不被后续覆盖）。
-      const incomingSummary = extractHandoffSummary(event.payload);
+      const incomingSummary = extractHandoffSummary(event.payload, {
+        fromRoleLayer:
+          typeof event.payload['fromRoleLayer'] === 'string'
+            ? event.payload['fromRoleLayer']
+            : null,
+        toRoleLayer:
+          typeof event.payload['toRoleLayer'] === 'string' ? event.payload['toRoleLayer'] : null,
+      });
 
       next.set(event.taskId!, {
         ...existing,
+        toRoleLayer: displayToRoleLayer,
         ...(nextFromSessionId ? { fromSessionId: nextFromSessionId } : {}),
         ...(nextToSessionId !== undefined ? { toSessionId: nextToSessionId } : {}),
         ...(nextPaused !== undefined ? { paused: nextPaused } : {}),
@@ -808,7 +841,12 @@ export function dispatchTeamEvent(event: HandoffEvent): void {
 
   // 当 handoff started 时，把新 session 加入 layer tree
   if (event.type === 'handoff.started' && event.sessionId) {
-    const toRoleLayer = (event.payload['toRoleLayer'] as TeamRoleLayer) ?? 'executor';
+    const toRoleLayer = normalizeTeamRoleLayer(
+      resolveDisplayHandoffLayer(
+        (event.payload['toRoleLayer'] as string | undefined) ?? 'executor',
+        event.payload,
+      ),
+    );
     const fromSessionId = (event.payload['fromSessionId'] as string) ?? null;
     const assignedMember = extractAssignedMemberIdentity(event.payload);
     addNode({
@@ -868,7 +906,12 @@ export function dispatchTeamEvent(event: HandoffEvent): void {
   // 不等 handoff.started，在 created 阶段就添加节点（状态为 pending），
   // 让 useMultiSessionAttach 尽早建立 SSE 连接，减少流式事件丢失窗口。
   if (event.type === 'handoff.created' && event.sessionId) {
-    const toRoleLayer = (event.payload['toRoleLayer'] as TeamRoleLayer) ?? 'executor';
+    const toRoleLayer = normalizeTeamRoleLayer(
+      resolveDisplayHandoffLayer(
+        (event.payload['toRoleLayer'] as string | undefined) ?? 'executor',
+        event.payload,
+      ),
+    );
     const fromSessionId = (event.payload['fromSessionId'] as string) ?? null;
     // 只在节点不存在时添加（避免覆盖已 started 的节点状态）
     if (!useLayerStore.getState().nodes.has(event.sessionId)) {
@@ -938,11 +981,8 @@ export function dispatchTeamEvent(event: HandoffEvent): void {
 }
 
 function parseTimestampMs(value: string | null | undefined): number | undefined {
-  if (!value) {
-    return undefined;
-  }
-  const parsed = Date.parse(value);
-  return Number.isFinite(parsed) ? parsed : undefined;
+  const parsed = parseServerTimestamp(value);
+  return parsed ?? undefined;
 }
 
 function normalizeTeamRoleLayer(value: string | null | undefined): TeamRoleLayer {
@@ -985,9 +1025,10 @@ export function hydrateTeamRuntimeStores(input: {
       const updatedAt = parseTimestampMs(record.updatedAt) ?? Date.now();
       // 从快照 payload 提取 summary，使刷新后任务清单仍能显示有意义的标题
       const snapshotPayload = normalizeSnapshotPayload(record.payload);
-      const summaryFromSnapshot = snapshotPayload
-        ? extractHandoffSummary(snapshotPayload)
-        : undefined;
+      const summaryFromSnapshot = extractHandoffSummary(snapshotPayload ?? record.payload, {
+        fromRoleLayer: record.fromRoleLayer,
+        toRoleLayer: record.toRoleLayer,
+      });
       return {
         ...(parseTimestampMs(record.completedAt)
           ? { endedAt: parseTimestampMs(record.completedAt) }
@@ -1004,7 +1045,9 @@ export function hydrateTeamRuntimeStores(input: {
         startedAt: parseTimestampMs(record.startedAt) ?? parseTimestampMs(record.claimedAt),
         state: normalizeLayerNodeState(record.state) as HandoffState,
         toSessionId: record.toSessionId,
-        toRoleLayer: normalizeTeamRoleLayer(record.toRoleLayer),
+        toRoleLayer: normalizeTeamRoleLayer(
+          resolveDisplayHandoffLayer(record.toRoleLayer, record.payload),
+        ),
         ...(record.failureReason !== undefined ? { failureReason: record.failureReason } : {}),
         ...(typeof record.retryCount === 'number' ? { retryCount: record.retryCount } : {}),
         ...(typeof record.recoverableFailure === 'boolean'
@@ -1023,20 +1066,31 @@ export function hydrateTeamRuntimeStores(input: {
   );
 
   useLayerStore.getState().replaceAll(
-    input.sessions.map((session) => ({
-      parentSessionId: session.parentSessionId,
-      roleLayer: normalizeTeamRoleLayer(session.roleLayer),
-      sessionId: session.id,
-      state: normalizeLayerNodeState(session.stateStatus),
-      ...(session.roleInstance?.rootSessionId
-        ? { rootSessionId: session.roleInstance.rootSessionId }
-        : {}),
-      ...(session.roleInstance?.personaKey ? { personaKey: session.roleInstance.personaKey } : {}),
-      ...(session.roleInstance?.displayName
-        ? { displayName: session.roleInstance.displayName }
-        : {}),
-      ...(session.title ? { title: session.title } : {}),
-    })),
+    input.sessions.map((session) => {
+      const updatedAt = parseTimestampMs(session.updatedAt);
+      return {
+        parentSessionId: session.parentSessionId,
+        roleLayer: normalizeTeamRoleLayer(
+          resolveDisplayRoleLayer({
+            roleLayer: session.roleLayer ?? session.roleInstance?.roleLayer,
+            personaKey: session.roleInstance?.personaKey,
+          }),
+        ),
+        sessionId: session.id,
+        state: normalizeLayerNodeState(session.stateStatus),
+        ...(session.roleInstance?.rootSessionId
+          ? { rootSessionId: session.roleInstance.rootSessionId }
+          : {}),
+        ...(session.roleInstance?.personaKey
+          ? { personaKey: session.roleInstance.personaKey }
+          : {}),
+        ...(session.roleInstance?.displayName
+          ? { displayName: session.roleInstance.displayName }
+          : {}),
+        ...(session.title ? { title: session.title } : {}),
+        ...(updatedAt !== undefined ? { updatedAt } : {}),
+      };
+    }),
   );
 }
 

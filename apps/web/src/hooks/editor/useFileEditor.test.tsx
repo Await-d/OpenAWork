@@ -8,18 +8,61 @@ import { EMPTY_READ_IDENTITY, useUIStateStore } from '../../stores/ui/uiState.js
 const workspaceClientMocks = vi.hoisted(() => ({
   findByName: vi.fn(),
   readFile: vi.fn(),
+  readFileResult: vi.fn(),
+  readFileBinary: vi.fn(),
   writeFile: vi.fn(),
+  getFileStat: vi.fn(),
 }));
 
-vi.mock('@openAwork/web-client', () => ({
-  createWorkspaceClient: () => workspaceClientMocks,
-}));
+vi.mock('@openAwork/web-client', () => {
+  class HttpError extends Error {
+    status: number;
+    constructor(message: string, status: number) {
+      super(message);
+      this.name = 'HttpError';
+      this.status = status;
+    }
+  }
+  return {
+    HttpError,
+    createWorkspaceClient: () => workspaceClientMocks,
+  };
+});
 
+import {
+  notifyWorkspaceFileRenamed,
+  notifyWorkspaceFilesDeleted,
+} from '../../utils/file/workspace-file-entry-events.js';
 import { useFileEditor } from './useFileEditor.js';
 
 const WORKSPACE_ROOT = 'E:\\01.Projects\\OpenAWork';
 const VALID_PATH = 'E:\\01.Projects\\OpenAWork\\src\\index.ts';
 const STALE_PATH = 'E:\\01.Projects\\tissue\\alembic.ini';
+
+async function flushAsyncWork(rounds = 8): Promise<void> {
+  for (let index = 0; index < rounds; index += 1) {
+    await act(async () => {
+      await Promise.resolve();
+    });
+  }
+}
+
+async function triggerFocus(): Promise<void> {
+  await act(async () => {
+    window.dispatchEvent(new Event('focus'));
+    await Promise.resolve();
+  });
+  await flushAsyncWork();
+}
+
+function setSingleOpenFile(root: string, filePath: string): void {
+  useUIStateStore.setState((state) => ({
+    ...state,
+    readIdentity: EMPTY_READ_IDENTITY,
+    openFilePathsByWorkspace: { [root]: [filePath] },
+    activeFilePathByWorkspace: { [root]: filePath },
+  }));
+}
 
 beforeEach(() => {
   localStorage.clear();
@@ -28,6 +71,18 @@ beforeEach(() => {
     content: `// ${path}`,
     truncated: false,
   }));
+  workspaceClientMocks.getFileStat.mockImplementation(async (_token: string, path: string) => ({
+    path,
+    exists: true,
+    isFile: true,
+    size: 10,
+    mtimeMs: 1_700_000_000_000,
+    etag: 'etag-1',
+  }));
+  workspaceClientMocks.readFileBinary.mockResolvedValue({
+    buffer: new ArrayBuffer(0),
+    contentType: 'application/octet-stream',
+  });
   useAuthStore.setState({
     accessToken: 'token-test',
     email: 'qa@example.com',
@@ -259,5 +314,242 @@ describe('useFileEditor', () => {
     act(() => {
       useUIStateStore.getState().setOpenFilePathsForWorkspace(WORKSPACE_ROOT, []);
     });
+  });
+
+  it('干净文件在磁盘指纹变化后自动重读并递增 revision', async () => {
+    setSingleOpenFile(WORKSPACE_ROOT, VALID_PATH);
+    workspaceClientMocks.readFile
+      .mockResolvedValueOnce({ content: 'v1', truncated: false, etag: 'etag-1' })
+      .mockResolvedValueOnce({ content: 'v2', truncated: false, etag: 'etag-2' });
+    workspaceClientMocks.getFileStat
+      .mockResolvedValueOnce({
+        path: VALID_PATH,
+        exists: true,
+        isFile: true,
+        size: 2,
+        mtimeMs: 1,
+        etag: 'etag-1',
+      })
+      .mockResolvedValue({
+        path: VALID_PATH,
+        exists: true,
+        isFile: true,
+        size: 2,
+        mtimeMs: 2,
+        etag: 'etag-2',
+      });
+
+    const { result } = renderHook(() => useFileEditor(WORKSPACE_ROOT));
+    await waitFor(() => {
+      expect(result.current.openFiles.map((file) => file.path)).toEqual([VALID_PATH]);
+    });
+    await waitFor(() => {
+      expect(workspaceClientMocks.getFileStat).toHaveBeenCalledTimes(1);
+    });
+    await flushAsyncWork();
+
+    await triggerFocus();
+
+    await waitFor(() => {
+      expect(result.current.activeFile?.content).toBe('v2');
+    });
+    expect(result.current.activeFile?.syncStatus).toBe('synced');
+    expect(result.current.activeFile?.revision).toBe(1);
+    expect(workspaceClientMocks.readFile).toHaveBeenLastCalledWith('token-test', VALID_PATH, {
+      workspaceRoot: WORKSPACE_ROOT,
+      fresh: true,
+    });
+  });
+
+  it('脏文件收到外部修改只标记 external-change，不覆盖未保存内容', async () => {
+    setSingleOpenFile(WORKSPACE_ROOT, VALID_PATH);
+    workspaceClientMocks.readFile
+      .mockResolvedValueOnce({ content: 'v1', truncated: false, etag: 'etag-1' })
+      .mockResolvedValueOnce({ content: 'v2', truncated: false, etag: 'etag-2' });
+    workspaceClientMocks.getFileStat
+      .mockResolvedValueOnce({
+        path: VALID_PATH,
+        exists: true,
+        isFile: true,
+        size: 2,
+        mtimeMs: 1,
+        etag: 'etag-1',
+      })
+      .mockResolvedValue({
+        path: VALID_PATH,
+        exists: true,
+        isFile: true,
+        size: 2,
+        mtimeMs: 2,
+        etag: 'etag-2',
+      });
+
+    const { result } = renderHook(() => useFileEditor(WORKSPACE_ROOT));
+    await waitFor(() => {
+      expect(result.current.openFiles.map((file) => file.path)).toEqual([VALID_PATH]);
+    });
+    await waitFor(() => {
+      expect(workspaceClientMocks.getFileStat).toHaveBeenCalledTimes(1);
+    });
+    await flushAsyncWork();
+
+    act(() => {
+      result.current.updateContent(VALID_PATH, 'my unsaved edit');
+    });
+    await waitFor(() => {
+      expect(result.current.isDirty(VALID_PATH)).toBe(true);
+    });
+
+    await triggerFocus();
+    await waitFor(() => {
+      expect(result.current.activeFile?.syncStatus).toBe('external-change');
+    });
+    expect(result.current.activeFile?.content).toBe('my unsaved edit');
+    expect(workspaceClientMocks.readFile).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await result.current.reloadFile(VALID_PATH);
+    });
+    await waitFor(() => {
+      expect(result.current.activeFile?.content).toBe('v2');
+    });
+    expect(result.current.activeFile?.syncStatus).toBe('synced');
+    expect(result.current.activeFile?.revision).toBe(1);
+    expect(workspaceClientMocks.readFile).toHaveBeenLastCalledWith('token-test', VALID_PATH, {
+      workspaceRoot: WORKSPACE_ROOT,
+      fresh: true,
+    });
+  });
+
+  it('文件缺失标记 missing，重新出现后干净文件自动重读', async () => {
+    setSingleOpenFile(WORKSPACE_ROOT, VALID_PATH);
+    workspaceClientMocks.readFile
+      .mockResolvedValueOnce({ content: 'v1', truncated: false, etag: 'etag-1' })
+      .mockResolvedValueOnce({ content: 'v2', truncated: false, etag: 'etag-2' });
+    workspaceClientMocks.getFileStat
+      .mockResolvedValueOnce({
+        path: VALID_PATH,
+        exists: true,
+        isFile: true,
+        size: 2,
+        mtimeMs: 1,
+        etag: 'etag-1',
+      })
+      .mockRejectedValueOnce(Object.assign(new Error('目标文件不存在。'), { status: 404 }))
+      .mockResolvedValue({
+        path: VALID_PATH,
+        exists: true,
+        isFile: true,
+        size: 2,
+        mtimeMs: 3,
+        etag: 'etag-2',
+      });
+
+    const { result } = renderHook(() => useFileEditor(WORKSPACE_ROOT));
+    await waitFor(() => {
+      expect(result.current.openFiles.map((file) => file.path)).toEqual([VALID_PATH]);
+    });
+    await waitFor(() => {
+      expect(workspaceClientMocks.getFileStat).toHaveBeenCalledTimes(1);
+    });
+    await flushAsyncWork();
+
+    await triggerFocus();
+    await waitFor(() => {
+      expect(result.current.activeFile?.syncStatus).toBe('missing');
+    });
+    expect(result.current.activeFile?.etag).toBeUndefined();
+
+    await triggerFocus();
+    await waitFor(() => {
+      expect(result.current.activeFile?.content).toBe('v2');
+    });
+    expect(result.current.activeFile?.syncStatus).toBe('synced');
+  });
+
+  it('文件树重命名事件重映射打开文件与活动路径', async () => {
+    const root = '/workspace/demo';
+    const oldPath = '/workspace/demo/src/index.ts';
+    const newPath = '/workspace/demo/src/renamed.ts';
+    setSingleOpenFile(root, oldPath);
+
+    const { result } = renderHook(() => useFileEditor(root));
+    await waitFor(() => {
+      expect(result.current.openFiles.map((file) => file.path)).toEqual([oldPath]);
+    });
+    await flushAsyncWork();
+
+    act(() => {
+      notifyWorkspaceFileRenamed({ workspaceRoot: root, oldPath, newPath });
+    });
+
+    await waitFor(() => {
+      expect(result.current.openFiles.map((file) => file.path)).toEqual([newPath]);
+    });
+    expect(result.current.activeFilePath).toBe(newPath);
+    expect(result.current.openFiles[0]?.name).toBe('renamed.ts');
+    expect(useUIStateStore.getState().activeFilePathByWorkspace[root]).toBe(newPath);
+  });
+
+  it('文件树删除事件将打开文件标记为缺失', async () => {
+    const root = '/workspace/demo';
+    const filePath = '/workspace/demo/src/index.ts';
+    setSingleOpenFile(root, filePath);
+
+    const { result } = renderHook(() => useFileEditor(root));
+    await waitFor(() => {
+      expect(result.current.openFiles.map((file) => file.path)).toEqual([filePath]);
+    });
+    await flushAsyncWork();
+
+    act(() => {
+      notifyWorkspaceFilesDeleted({ workspaceRoot: root, deletedPaths: [filePath] });
+    });
+
+    await waitFor(() => {
+      expect(result.current.activeFile?.syncStatus).toBe('missing');
+    });
+    expect(result.current.activeFile?.etag).toBeUndefined();
+  });
+
+  it('二进制文件指纹变化只递增 revision，不按文本重读', async () => {
+    const root = '/workspace/demo';
+    const filePath = '/workspace/demo/report.pdf';
+    setSingleOpenFile(root, filePath);
+    workspaceClientMocks.getFileStat
+      .mockResolvedValueOnce({
+        path: filePath,
+        exists: true,
+        isFile: true,
+        size: 100,
+        mtimeMs: 1,
+        etag: 'etag-1',
+      })
+      .mockResolvedValue({
+        path: filePath,
+        exists: true,
+        isFile: true,
+        size: 120,
+        mtimeMs: 2,
+        etag: 'etag-2',
+      });
+
+    const { result } = renderHook(() => useFileEditor(root));
+    await waitFor(() => {
+      expect(result.current.openFiles.map((file) => file.path)).toEqual([filePath]);
+    });
+    await waitFor(() => {
+      expect(workspaceClientMocks.getFileStat).toHaveBeenCalledTimes(1);
+    });
+    await flushAsyncWork();
+
+    await triggerFocus();
+
+    await waitFor(() => {
+      expect(result.current.activeFile?.etag).toBe('etag-2');
+    });
+    expect(result.current.activeFile?.revision).toBe(1);
+    expect(result.current.activeFile?.syncStatus).toBe('synced');
+    expect(workspaceClientMocks.readFile).not.toHaveBeenCalled();
   });
 });

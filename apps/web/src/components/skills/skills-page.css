@@ -36,8 +36,14 @@
  * 「作为一个 flex 项」的规则、没有 `display: flex`——于是输入框（`width: 100%`）独占
  * 一行、「搜索」按钮掉到第二行，整条 63px 高（实测 1920 宽：输入框 32 + 按钮 23 + 8）。
  * 这里显式声明成一行：输入框吃掉剩余宽度，按钮贴右。
+ *
+ * 选择器必须带 `.skills-col` 前缀（特异性 0,2,0）：生产构建把共享的
+ * `console-surfaces.css` 放在独立 chunk 里、晚于本文件加载，`.console-search` 的
+ * `flex: 1 1 220px` 会在同级特异性下反超 `flex: none`——搜索区被拉成 447px、
+ * 列表滚动区只剩 227px（真机 1100 宽设置页里只看得见 4 行）。不要退回单类名，
+ * 也不要依赖 import 顺序。
  */
-.skills-search {
+.skills-col .skills-search {
   display: flex;
   align-items: center;
   gap: var(--spacing-2);
@@ -46,15 +52,16 @@
 }
 
 /* `.console-field` 是 `width: 100%`，在 flex 行里必须让位给按钮。 */
-.skills-search .console-field {
+.skills-col .skills-search .console-field {
   flex: 1 1 0;
   width: auto;
   min-width: 0;
 }
 
 /* 放大镜伪元素挂在行容器上（`.console-search::before` 是绝对定位），
-   左内缩要跟输入框自己的左边界对齐，否则会压在输入框描边上。 */
-.skills-search::before {
+   左内缩要跟输入框自己的左边界对齐，否则会压在输入框描边上。
+   同样带 `.skills-col` 前缀，避免被晚加载的 `.console-search::before` 反超。 */
+.skills-col .skills-search::before {
   left: calc(var(--spacing-3) + var(--spacing-2));
 }
 

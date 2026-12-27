@@ -60,6 +60,9 @@ async function measure(page) {
 
     return {
       searchHeight: search ? box(search).height : 0,
+      // 生产构建里共享 `console-surfaces.css` 晚于页面 CSS 加载；若页面只用单类名，
+      // `.console-search` 的 `flex: 1 1 220px` 会把搜索区拉高、列表只剩几行。
+      searchFlexGrow: search ? getComputedStyle(search).flexGrow : '0',
       searchSameRow:
         input && searchButton
           ? Math.abs(
@@ -119,6 +122,11 @@ try {
       };
 
       check('搜索行一行', result.searchHeight <= 44, `${result.searchHeight.toFixed(0)}px`);
+      check(
+        '搜索区不参与拉伸',
+        result.searchFlexGrow === '0',
+        `flex-grow=${result.searchFlexGrow}`,
+      );
       check('搜索框与按钮同一行', result.searchSameRow);
       const minRow = Math.min(...result.rowHeights);
       const maxRow = Math.max(...result.rowHeights);

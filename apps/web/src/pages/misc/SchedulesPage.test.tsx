@@ -23,6 +23,7 @@ beforeAll(() => {
 
 const client = vi.hoisted(() => ({
   list: vi.fn(),
+  create: vi.fn(),
   history: vi.fn(),
   update: vi.fn(),
   setEnabled: vi.fn(),
@@ -43,7 +44,7 @@ vi.mock('../../stores/auth/auth.js', () => ({
 }));
 vi.mock('../../components/common/feedback/ToastNotification.js', () => ({ toast: vi.fn() }));
 
-function job(): CronJobRecord {
+function job(overrides: Partial<CronJobRecord> = {}): CronJobRecord {
   return {
     id: 'job-a',
     name: '每日同步',
@@ -53,6 +54,7 @@ function job(): CronJobRecord {
     schedule_expr: '0 9 * * *',
     schedule_tz: 'Asia/Shanghai',
     prompt: '同步',
+    working_folder: null,
     enabled: true,
     delete_after_run: false,
     delivery_mode: 'desktop',
@@ -67,6 +69,7 @@ function job(): CronJobRecord {
     lastFiredAt: null,
     nextFireAt: null,
     lastExecution: null,
+    ...overrides,
   };
 }
 
@@ -144,6 +147,42 @@ describe('SchedulesPage', () => {
       expect(client.update).toHaveBeenCalledExactlyOnceWith('token', 'job-a', {
         delivery_mode: 'session',
         delivery_target: 'sess-1',
+      }),
+    );
+  });
+
+  it('新建任务可绑定工作区，并在创建载荷中提交 working_folder', async () => {
+    client.create.mockResolvedValue(job());
+    renderPage();
+    fireEvent.click(await screen.findByRole('button', { name: '添加任务' }));
+    fireEvent.change(screen.getByPlaceholderText('任务名称'), { target: { value: '巡检' } });
+    fireEvent.change(screen.getByPlaceholderText(/任务提示词/), { target: { value: '检查服务' } });
+    fireEvent.change(screen.getByLabelText('工作区'), {
+      target: { value: ' /workspace/demo ' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '创建任务' }));
+    await waitFor(() =>
+      expect(client.create).toHaveBeenCalledWith(
+        'token',
+        expect.objectContaining({ working_folder: '/workspace/demo' }),
+      ),
+    );
+  });
+
+  it('任务卡片展示并可改绑工作区（解绑传 null）', async () => {
+    client.list.mockResolvedValue([job({ working_folder: '/workspace/demo' })]);
+    client.update.mockResolvedValue(null);
+    render(
+      <MemoryRouter>
+        <SchedulesPage />
+      </MemoryRouter>,
+    );
+    const workspaceSelect = await screen.findByRole('combobox', { name: '绑定工作区' });
+    expect(workspaceSelect.getAttribute('title')).toContain('/workspace/demo');
+    fireEvent.change(workspaceSelect, { target: { value: '' } });
+    await waitFor(() =>
+      expect(client.update).toHaveBeenCalledExactlyOnceWith('token', 'job-a', {
+        working_folder: null,
       }),
     );
   });

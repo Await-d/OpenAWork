@@ -1,8 +1,9 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
     <title>OpenAWork</title>
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <script>
@@ -101,10 +102,14 @@
 
           root.setAttribute('data-theme', themeStyle);
           root.setAttribute('data-mode', resolvedMode);
+          var colorSchemeMeta = document.querySelector('meta[name="color-scheme"]');
+          if (colorSchemeMeta) colorSchemeMeta.setAttribute('content', resolvedMode);
         } catch (e) {
           console.error('[theme-init] error:', e);
           document.documentElement.setAttribute('data-theme', 'nebula');
           document.documentElement.setAttribute('data-mode', 'dark');
+          var fallbackColorSchemeMeta = document.querySelector('meta[name="color-scheme"]');
+          if (fallbackColorSchemeMeta) fallbackColorSchemeMeta.setAttribute('content', 'dark');
         }
       })();
     </script>

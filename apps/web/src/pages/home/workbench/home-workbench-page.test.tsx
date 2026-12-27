@@ -203,6 +203,21 @@ describe('HomeWorkbenchPage', () => {
     });
   });
 
+  it('标题区必须渲染在 .wb-canvas 容器内，吸顶搜索条留在容器外', () => {
+    const { container } = renderPage();
+
+    const canvas = container.querySelector('.wb-canvas');
+    expect(canvas).not.toBeNull();
+    // 窄容器下「标题区纵向堆叠」的规则挂在 `@container wb-canvas (max-width: 1080px)` 上；
+    // 标题区一旦挪到容器外，查询命不中，小屏下标题会被筛选控件挤成 0 宽、逐字竖排。
+    expect(canvas?.querySelector('.wb-header')).not.toBeNull();
+    expect(canvas?.querySelector('.wb-controls')).not.toBeNull();
+    // 吸顶搜索条是 `.wb-scroll` 的直接子元素（全宽吸顶），不能塞进带 max-width 的容器里。
+    const topbar = container.querySelector('.wb-topbar');
+    expect(topbar).not.toBeNull();
+    expect(canvas?.contains(topbar)).toBe(false);
+  });
+
   it('没有任务时展示空态', () => {
     mockWorkbenchData({ empty: true });
     renderPage();

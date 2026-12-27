@@ -21,6 +21,7 @@ import {
   type NotificationEventsConnection,
   type NotificationEventsSnapshot,
   type NotificationEventsStatus,
+  type SessionReviewChangedFrame,
   type WorkspaceFilesChangedFrame,
 } from '@openAwork/web-client';
 import {
@@ -46,6 +47,13 @@ export interface NotificationEventsSubscription {
    * 开着多个工作区的会话，别的工作区的写盘与当前面板无关。
    */
   onWorkspaceFilesChanged?(event: WorkspaceFilesChangedFrame): void;
+  /**
+   * 文件审查状态脏标记（审查决定 / 块级回滚）。
+   *
+   * 订阅方必须**自己按 `sessionId` 过滤**：这条通道是 user 级的，同一用户可能同时开着
+   * 多个会话；共享会话里 owner 与协作者各收到一帧（网关按接收者扇出）。
+   */
+  onSessionReviewChanged?(event: SessionReviewChangedFrame): void;
   /** 握手 / 每次重连成功后由服务端下发的全量快照。 */
   onSnapshot?(snapshot: NotificationEventsSnapshot): void;
 }
@@ -169,6 +177,10 @@ function ensureConnection(gatewayUrl: string, token: string): void {
        */
       onWorkspaceFilesChanged: (event) => {
         dispatch((subscription) => subscription.onWorkspaceFilesChanged?.(event));
+      },
+      /** 文件审查状态脏标记：同样只转发，按 `sessionId` 过滤属于消费方语义。 */
+      onSessionReviewChanged: (event) => {
+        dispatch((subscription) => subscription.onSessionReviewChanged?.(event));
       },
       onSnapshot: (snapshot) => {
         /**

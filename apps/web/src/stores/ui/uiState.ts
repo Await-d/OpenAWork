@@ -109,6 +109,7 @@ import {
   createTabId,
   normalizeTabTitle,
   createSessionTab,
+  createTeamSessionTab,
   createDraftTab,
   isSessionTab,
   normalizePersistedTabs,
@@ -587,6 +588,239 @@ export const useUIStateStore = create<UIStateStore>()(
             tab.type === 'session' && tab.sessionId === sessionId ? { ...tab, streaming } : tab,
           ),
         })),
+
+      // 团队页顶部会话标签（与 chat 标签隔离，复用同一套打开 / 关闭 / 上限语义）
+      teamTabs: [],
+      activeTeamTabId: null,
+      addTeamSessionTab: (sessionId, title, teamWorkspaceId) => {
+        const state = get();
+        const existingTab = state.teamTabs.find(
+          (tab) => tab.type === 'session' && tab.sessionId === sessionId,
+        );
+        const tabId = existingTab?.id ?? createTabId('session');
+        const nextTab = createTeamSessionTab(tabId, sessionId, title, teamWorkspaceId);
+        const nextTabs = existingTab
+          ? state.teamTabs.map((tab) =>
+              tab.id === tabId ? { ...nextTab, createdAt: tab.createdAt } : tab,
+            )
+          : [...state.teamTabs, nextTab];
+        const { tabs: limitedTabs, evicted } = enforceTitlebarTabLimit(nextTabs, {
+          keepTabId: tabId,
+          isProtected: (tab) => isProtectedTitlebarTab(tab, state.pinnedSessions),
+        });
+        const evictionNotice = toEvictedTabNotice(evicted);
+        set({
+          teamTabs: limitedTabs,
+          activeTeamTabId: tabId,
+          lastEvictedTab: evictionNotice ?? state.lastEvictedTab,
+        });
+        return tabId;
+      },
+      closeTeamTab: (tabId) => {
+        const state = get();
+        const closingIndex = state.teamTabs.findIndex((tab) => tab.id === tabId);
+        if (closingIndex < 0) {
+          return state.teamTabs.find((tab) => tab.id === state.activeTeamTabId) ?? null;
+        }
+
+        const closingTab = state.teamTabs[closingIndex];
+        const nextTabs = state.teamTabs.filter((tab) => tab.id !== tabId);
+        const nextActiveTab =
+          state.activeTeamTabId === tabId
+            ? (nextTabs[Math.min(closingIndex, nextTabs.length - 1)] ?? null)
+            : (nextTabs.find((tab) => tab.id === state.activeTeamTabId) ?? null);
+        set({
+          teamTabs: nextTabs,
+          activeTeamTabId: nextActiveTab?.id ?? null,
+          closedTeamSessionTabIds:
+            closingTab?.sessionId !== undefined
+              ? mergeClosedSessionTabIds(state.closedTeamSessionTabIds, [closingTab.sessionId])
+              : state.closedTeamSessionTabIds,
+        });
+        return nextActiveTab;
+      },
+      closeTeamTabs: (tabIds) => {
+        const state = get();
+        const tabIdSet = new Set(tabIds);
+        const closure = computeTabClosure(state.teamTabs, state.activeTeamTabId, (tab) =>
+          tabIdSet.has(tab.id),
+        );
+        if (!closure) {
+          return state.teamTabs.find((tab) => tab.id === state.activeTeamTabId) ?? null;
+        }
+
+        set({
+          teamTabs: closure.tabs,
+          activeTeamTabId: closure.activeTabId,
+          closedTeamSessionTabIds: mergeClosedSessionTabIds(
+            state.closedTeamSessionTabIds,
+            closure.closedSessionIds,
+          ),
+        });
+        return closure.nextActiveTab;
+      },
+      closeTeamSessionTabs: (sessionIds) => {
+        const state = get();
+        const sessionIdSet = new Set(sessionIds);
+        const closure = computeTabClosure(
+          state.teamTabs,
+          state.activeTeamTabId,
+          (tab) =>
+            tab.type === 'session' &&
+            tab.sessionId !== undefined &&
+            sessionIdSet.has(tab.sessionId),
+        );
+        if (!closure) {
+          return state.teamTabs.find((tab) => tab.id === state.activeTeamTabId) ?? null;
+        }
+
+        set({
+          teamTabs: closure.tabs,
+          activeTeamTabId: closure.activeTabId,
+          closedTeamSessionTabIds: mergeClosedSessionTabIds(
+            state.closedTeamSessionTabIds,
+            closure.closedSessionIds,
+          ),
+        });
+        return closure.nextActiveTab;
+      },
+      closedTeamSessionTabIds: [],
+      clearClosedTeamSessionTabIds: () =>
+        set((state) =>
+          state.closedTeamSessionTabIds.length === 0 ? state : { closedTeamSessionTabIds: [] },
+        ),
+      selectTeamTab: (tabId) => {
+        const state = get();
+        const tab = state.teamTabs.find((entry) => entry.id === tabId) ?? null;
+        if (!tab) {
+          return null;
+        }
+        if (state.activeTeamTabId === tab.id) {
+          return tab;
+        }
+
+        set({ activeTeamTabId: tab.id, teamTabs: touchTabActivity(state.teamTabs, tab.id) });
+        return tab;
+      },
+      selectAdjacentTeamTab: (direction) => {
+        const state = get();
+        if (state.teamTabs.length === 0) {
+          return null;
+        }
+
+        const currentIndex = Math.max(
+          0,
+          state.teamTabs.findIndex((tab) => tab.id === state.activeTeamTabId),
+        );
+        const offset = direction === 'next' ? 1 : -1;
+        const nextIndex = (currentIndex + offset + state.teamTabs.length) % state.teamTabs.length;
+        const tab = state.teamTabs[nextIndex] ?? null;
+        if (tab) {
+          set({ activeTeamTabId: tab.id, teamTabs: touchTabActivity(state.teamTabs, tab.id) });
+        }
+        return tab;
+      },
+      reorderTeamTabs: (fromIndex, toIndex) =>
+        set((state) => {
+          if (
+            fromIndex === toIndex ||
+            fromIndex < 0 ||
+            toIndex < 0 ||
+            fromIndex >= state.teamTabs.length ||
+            toIndex >= state.teamTabs.length
+          ) {
+            return state;
+          }
+
+          const nextTabs = [...state.teamTabs];
+          const [movingTab] = nextTabs.splice(fromIndex, 1);
+          if (!movingTab) {
+            return state;
+          }
+          nextTabs.splice(toIndex, 0, movingTab);
+          return { teamTabs: nextTabs };
+        }),
+      applyTeamTabOrder: (orderedTabIds) =>
+        set((state) => {
+          if (orderedTabIds.length !== state.teamTabs.length) {
+            return state;
+          }
+          const byId = new Map(state.teamTabs.map((tab) => [tab.id, tab]));
+          const nextTabs: SessionTab[] = [];
+          for (const id of orderedTabIds) {
+            const tab = byId.get(id);
+            if (!tab) {
+              return state;
+            }
+            byId.delete(id);
+            nextTabs.push(tab);
+          }
+          if (byId.size > 0) {
+            return state;
+          }
+          return { teamTabs: nextTabs };
+        }),
+      updateTeamTabTitle: (tabId, title) =>
+        set((state) => {
+          const currentTab = state.teamTabs.find((tab) => tab.id === tabId);
+          if (!currentTab) {
+            return state;
+          }
+
+          const nextTitle = normalizeTabTitle(title, currentTab.title);
+          if (nextTitle === currentTab.title) {
+            return state;
+          }
+
+          return {
+            teamTabs: state.teamTabs.map((tab) =>
+              tab.id === tabId ? { ...tab, title: nextTitle } : tab,
+            ),
+          };
+        }),
+      syncTeamTabTitles: (titles) =>
+        set((state) => {
+          let changed = false;
+          const nextTabs = state.teamTabs.map((tab) => {
+            if (tab.type !== 'session' || !tab.sessionId) {
+              return tab;
+            }
+            const nextTitle = titles.get(tab.sessionId);
+            if (nextTitle === undefined) {
+              return tab;
+            }
+            const normalized = normalizeTabTitle(nextTitle, tab.title);
+            if (normalized === tab.title) {
+              return tab;
+            }
+            changed = true;
+            return { ...tab, title: normalized };
+          });
+          return changed ? { teamTabs: nextTabs } : state;
+        }),
+      updateTeamTabStreaming: (sessionId, streaming) =>
+        set((state) => ({
+          teamTabs: state.teamTabs.map((tab) =>
+            tab.type === 'session' && tab.sessionId === sessionId ? { ...tab, streaming } : tab,
+          ),
+        })),
+      updateTeamTabWorkspace: (tabId, teamWorkspaceId) =>
+        set((state) => {
+          const currentTab = state.teamTabs.find((tab) => tab.id === tabId);
+          if (!currentTab) {
+            return state;
+          }
+          const normalized = teamWorkspaceId?.trim() ?? '';
+          const nextWorkspaceId = normalized.length > 0 ? normalized : undefined;
+          if (currentTab.teamWorkspaceId === nextWorkspaceId) {
+            return state;
+          }
+          return {
+            teamTabs: state.teamTabs.map((tab) =>
+              tab.id === tabId ? { ...tab, teamWorkspaceId: nextWorkspaceId } : tab,
+            ),
+          };
+        }),
 
       teamNewSessionSignal: null,
       triggerTeamNewSession: (teamWorkspaceId) =>
@@ -1226,7 +1460,7 @@ export const useUIStateStore = create<UIStateStore>()(
       // v30：快捷终端「上次激活的 tab」从按 workspace 改为按会话分桶；
       // v31：浏览器预览 URL 从按 workspace 改为按会话分桶。
       // （旧字段见 ui-state-types 的 @deprecated 说明）。
-      version: 31,
+      version: 32,
       // editorMode 不持久化——每次启动默认关闭；reviewPanelOpened 现已作为布局偏好
       // 持久化（刷新后保持上次展开态，缺省与脏数据回落 false，见 merge 兜底）。
       // closedSessionTabIds 属于瞬态标记（只在路由切走前有效），同样不持久化。
@@ -1235,6 +1469,7 @@ export const useUIStateStore = create<UIStateStore>()(
         const {
           editorMode: _em,
           closedSessionTabIds: _cs,
+          closedTeamSessionTabIds: _ctcs,
           browserPreviewSurface: _bps,
           readIdentity: _ri,
           // 淘汰提示是「刚刚发生了什么的通报」，不是状态：持久化它会让下次启动
@@ -1289,6 +1524,18 @@ export const useUIStateStore = create<UIStateStore>()(
         );
         merged.editorMode = false;
         merged.closedSessionTabIds = [];
+        // 团队标签与 chat 标签同口径：结构校验 + 激活项兜底；关闭标记是瞬态。
+        merged.teamTabs = normalizePersistedTabs(
+          merged.teamTabs,
+          typeof merged.activeTeamTabId === 'string' ? merged.activeTeamTabId : null,
+        );
+        if (
+          typeof merged.activeTeamTabId !== 'string' ||
+          !merged.teamTabs.some((tab) => tab.id === merged.activeTeamTabId)
+        ) {
+          merged.activeTeamTabId = merged.teamTabs[0]?.id ?? null;
+        }
+        merged.closedTeamSessionTabIds = [];
         // 淘汰提示是「刚刚发生了什么」的一次性通报：无论存储里出现什么，启动态一律
         // 清空，避免下次启动弹出一颗与当下无关的「标签已被关闭」。
         merged.lastEvictedTab = null;
@@ -1649,6 +1896,12 @@ export const useUIStateStore = create<UIStateStore>()(
         // 旧键搬完即删，不再持久化（见 ui-state-types 的 @deprecated 说明）。
         delete nextState.quickTerminalActiveIdByWorkspace;
 
+        // v32：团队页顶部会话标签（与 chat 标签隔离）首次引入，初始化空集合。
+        if (version < 32) {
+          nextState.teamTabs = [];
+          nextState.activeTeamTabId = null;
+        }
+
         // v31：浏览器预览 URL 的粒度从 workspace 改为会话。
         //
         // 旧桶里以 workspace 路径为键的记录无法反推属于哪个会话——挑任意会话塞进去，
@@ -1688,6 +1941,17 @@ export const useUIStateStore = create<UIStateStore>()(
           !(nextState.tabs as SessionTab[]).some((tab) => tab.id === nextState.activeTabId)
         ) {
           nextState.activeTabId = (nextState.tabs as SessionTab[])[0]?.id ?? null;
+        }
+
+        nextState.teamTabs = normalizePersistedTabs(
+          nextState.teamTabs,
+          typeof nextState.activeTeamTabId === 'string' ? nextState.activeTeamTabId : null,
+        );
+        if (
+          typeof nextState.activeTeamTabId !== 'string' ||
+          !(nextState.teamTabs as SessionTab[]).some((tab) => tab.id === nextState.activeTeamTabId)
+        ) {
+          nextState.activeTeamTabId = (nextState.teamTabs as SessionTab[])[0]?.id ?? null;
         }
 
         nextState.sessionsListPaneWidth = clampSessionsListPaneWidth(

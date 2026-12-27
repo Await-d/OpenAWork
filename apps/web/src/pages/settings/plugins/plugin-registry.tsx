@@ -125,7 +125,7 @@ export const PLUGIN_REGISTRY: PluginDefinition[] = [
       {
         name: 'desktop_automation',
         summary:
-          '导航与点击、输入、按键、滚动、等待、内容读取、页面快照、截图；检查面含悬停、勾选、下拉选择、查找元素、iframe 列表、执行脚本、控制台读取。',
+          '导航与点击、输入、按键、滚动、等待、内容读取、页面快照、截图；检查面含悬停、勾选、下拉选择、查找元素、iframe 列表、执行脚本、控制台读取、网络请求读取。',
         params: [
           'action',
           'url',
@@ -139,14 +139,18 @@ export const PLUGIN_REGISTRY: PluginDefinition[] = [
           'args',
           'level',
           'clear',
+          'urlContains',
+          'method',
+          'requestId',
           'direction',
           'amount',
           'ms',
         ],
-        requirement: '需要桌面端 sidecar 提供 DESKTOP_AUTOMATION=1；纯 Web 或远程网关不可用。',
+        requirement:
+          '在设置中启用本插件，且运行机器有可用 Chromium（系统 Chrome/Edge，或 npx playwright install chromium）；未安装时可在插件页一键安装。',
       },
     ],
-    enabledHint: '后端会在本用户会话中注入 desktop_automation。',
+    enabledHint: '在浏览器可用的前提下，后端会在本用户会话中注入 desktop_automation。',
     disabledHint: '后端不会注入该工具，历史调用会被拒绝。',
     icon: (
       <Icon>

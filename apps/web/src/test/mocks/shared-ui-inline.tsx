@@ -93,8 +93,11 @@ export interface PermissionPromptProps {
   reason: string;
   riskLevel: 'low' | 'medium' | 'high';
   previewAction?: string;
+  codePreview?: string;
   always?: string[];
+  alwaysGroups?: Array<{ statement: string; partial: string; base: string }>;
   pendingDecision?: PermissionDecision | null;
+  deciding?: boolean;
   errorMessage?: string;
   onDecide: (
     requestId: string,
@@ -107,6 +110,9 @@ export interface PermissionPromptProps {
 }
 
 export function PermissionPrompt(props: PermissionPromptProps): ReactElement {
+  const disabled =
+    props.deciding === true ||
+    (props.pendingDecision !== null && props.pendingDecision !== undefined);
   return (
     <div>
       <div>{props.toolName}</div>
@@ -121,31 +127,32 @@ export function PermissionPrompt(props: PermissionPromptProps): ReactElement {
           <span>{props.sessionTitle}</span>
         )
       ) : null}
+      {props.deciding === true ? <div>父代理正在自动裁决，请稍候…</div> : null}
       {props.errorMessage ? <div>{props.errorMessage}</div> : null}
       <button
         type="button"
-        disabled={props.pendingDecision !== null && props.pendingDecision !== undefined}
+        disabled={disabled}
         onClick={() => props.onDecide(props.requestId, 'once')}
       >
         允许一次
       </button>
       <button
         type="button"
-        disabled={props.pendingDecision !== null && props.pendingDecision !== undefined}
+        disabled={disabled}
         onClick={() => props.onDecide(props.requestId, 'session')}
       >
         本会话允许
       </button>
       <button
         type="button"
-        disabled={props.pendingDecision !== null && props.pendingDecision !== undefined}
+        disabled={disabled}
         onClick={() => props.onDecide(props.requestId, 'permanent')}
       >
         永久允许
       </button>
       <button
         type="button"
-        disabled={props.pendingDecision !== null && props.pendingDecision !== undefined}
+        disabled={disabled}
         onClick={() => props.onDecide(props.requestId, 'reject')}
       >
         拒绝

@@ -14,6 +14,7 @@ import type {
 import { useSessionOptions } from './schedules/use-session-options.js';
 import { useSchedulesClock } from './schedules/use-schedules-clock.js';
 import { useAuthStore } from '../../stores/auth/auth.js';
+import { useLocalSavedWorkspacePaths } from '../../stores/ui/uiState.js';
 import { HISTORY_PANEL_LIMIT, useSchedulesPage } from './use-schedules-page.js';
 import './schedules/schedules-page.css';
 
@@ -93,7 +94,9 @@ function matchesStatusFilter(job: CronJobRecord, filter: SchedulesStatusFilter):
 
 function matchesKeyword(job: CronJobRecord, keyword: string): boolean {
   if (keyword.length === 0) return true;
-  const haystack = `${job.name} ${job.prompt} ${job.schedule_expr ?? ''}`.toLowerCase();
+  const workingFolder = typeof job['working_folder'] === 'string' ? job['working_folder'] : '';
+  const haystack =
+    `${job.name} ${job.prompt} ${job.schedule_expr ?? ''} ${workingFolder}`.toLowerCase();
   return haystack.includes(keyword.toLowerCase());
 }
 
@@ -141,6 +144,7 @@ export default function SchedulesPage() {
     handleDelete,
     handleRunNow,
     handleDeliveryChange,
+    handleWorkspaceChange,
     confirmSessionDelivery,
     cancelSessionDelivery,
     pendingSessionDelivery,
@@ -151,6 +155,7 @@ export default function SchedulesPage() {
   // 会话选择器的数据只在弹层打开时拉（`enabled`），页面本身不多一次请求。
   const gatewayUrl = useAuthStore((state) => state.gatewayUrl);
   const token = useAuthStore((state) => state.accessToken);
+  const savedWorkspacePaths = useLocalSavedWorkspacePaths();
   const {
     sessions,
     loading: sessionsLoading,
@@ -187,6 +192,9 @@ export default function SchedulesPage() {
     },
     onDeliveryChange: (jobId, mode) => {
       void handleDeliveryChange(jobId, mode);
+    },
+    onWorkspaceChange: (jobId, workingFolder) => {
+      void handleWorkspaceChange(jobId, workingFolder);
     },
     onOpenHistory: (jobId, jobName) => {
       // 同一个任务再点一次即收起：历史是内联展开的，不需要再请求一次。
@@ -329,6 +337,7 @@ export default function SchedulesPage() {
                   onOpenSession={(sessionId) => navigate(`/chat/${sessionId}`)}
                   emptyText={emptyText}
                   historyLimit={HISTORY_PANEL_LIMIT}
+                  workspacePaths={savedWorkspacePaths}
                   density={density}
                 />
               ) : (
@@ -341,6 +350,7 @@ export default function SchedulesPage() {
                   onOpenSession={(sessionId) => navigate(`/chat/${sessionId}`)}
                   emptyText={emptyText}
                   historyLimit={HISTORY_PANEL_LIMIT}
+                  workspacePaths={savedWorkspacePaths}
                 />
               )}
             </>

@@ -654,7 +654,7 @@ function matchesFilter(task: WorkbenchTask, filter: WorkbenchFilter): boolean {
 }
 
 function sortTasks(tasks: readonly WorkbenchTask[]): WorkbenchTask[] {
-  return [...tasks].sort((left, right) => {
+  return tasks.toSorted((left, right) => {
     const leftRunning = left.status === 'running' ? 1 : 0;
     const rightRunning = right.status === 'running' ? 1 : 0;
     if (leftRunning !== rightRunning) {

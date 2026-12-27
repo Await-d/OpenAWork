@@ -1,12 +1,13 @@
 import type { InputImageContent } from '@openAwork/shared';
 
 /**
- * 网关对 `inputParts[].imageUrl` 的长度上限（单位：字符）。
+ * 网关外部入口（WS / SSE，见 `createExternalStreamRequestSchema`）对
+ * `inputParts[].imageUrl` 的长度上限（单位：字符）。
  *
- * 与 `services/agent-gateway/src/routes/stream.ts` 中的
- * `imageUrl: z.string().trim().min(1).max(500_000).optional()` 保持一致。
- * 500_000 个字符约等于 366 KiB 原始图片——base64 会膨胀 4/3，还要再加上
- * `data:image/png;base64,` 前缀，因此稍大的截图就会超出该上限。
+ * 与 `services/agent-gateway/src/routes/stream.ts` 的
+ * `EXTERNAL_INPUT_IMAGE_URL_MAX_CHARS` 保持一致（内部渠道 / 团队入站请求
+ * 走更宽的上限，不经过这里）。500_000 个字符约等于 366 KiB 原始图片——base64
+ * 会膨胀 4/3，还要再加上 `data:image/png;base64,` 前缀，因此稍大的截图就会超出该上限。
  */
 export const MAX_GATEWAY_IMAGE_URL_CHARS = 500_000;
 

@@ -1,13 +1,32 @@
 import { useState, useCallback, useEffect, useMemo, useRef } from 'react';
 import { createWorkspaceClient } from '@openAwork/web-client';
 import { useAuthStore } from '../../stores/auth/auth.js';
-import { useUIStateStore, useWorkspaceReadIdentity } from '../../stores/ui/uiState.js';
+import {
+  useUIStateStore,
+  useWorkspaceReadIdentity,
+  type WorkspaceReadIdentity,
+} from '../../stores/ui/uiState.js';
 import { resolveBareFilename } from '../../components/chat/file-preview/resolve-bare-filename.js';
 import { getFilePreviewKind, isBinaryPreviewKind } from '../../utils/file/file-preview.js';
 import { loadPreviewContent } from '../../utils/file/load-preview-content.js';
 import { describeFileReadError } from '../../utils/file/file-too-large.js';
 import { resolvePreviewBoundaryRoot } from '../../utils/file/preview-read-identity.js';
-import { isPathWithinRoot } from '../../utils/workspace-path.js';
+import {
+  fetchWorkspaceFileStat,
+  isMissingFileError,
+} from '../../utils/file/workspace-file-stat.js';
+import {
+  WORKSPACE_FILE_ENTRY_EVENT,
+  type WorkspaceFileEntryChangeDetail,
+  type WorkspaceFileRenameMove,
+} from '../../utils/file/workspace-file-entry-events.js';
+import { isPathWithinRoot, rebasePath } from '../../utils/workspace-path.js';
+import {
+  useWorkspaceFileRevalidation,
+  type WorkspaceFileRevalidationOutcome,
+} from './use-workspace-file-revalidation.js';
+
+export type OpenFileSyncStatus = 'synced' | 'external-change' | 'missing';
 
 export interface OpenFile {
   path: string;
@@ -23,6 +42,12 @@ export interface OpenFile {
    * 必须拒绝写回（见 `saveFile`），否则一次普通保存就会把源文件永久截短。
    */
   truncated?: boolean;
+  /** 服务端弱 ETag；用于轮询判断磁盘内容是否变化。 */
+  etag?: string;
+  /** 每次成功从磁盘重新加载后递增，驱动 Office / HTML 等派生预览刷新。 */
+  revision?: number;
+  /** 与磁盘的同步状态；缺省视为 `synced`。 */
+  syncStatus?: OpenFileSyncStatus;
 }
 
 export interface FileEditorOptions {
@@ -171,6 +196,8 @@ async function loadRestoredOpenFileOnce(
         content: '',
         originalContent: '',
         language: 'plaintext',
+        revision: 0,
+        syncStatus: 'synced',
       };
     }
     const next = await loadPreview();
@@ -182,11 +209,103 @@ async function loadRestoredOpenFileOnce(
       language: getLanguage(path),
       disposeContent: next.dispose,
       truncated: next.truncated,
+      etag: next.etag,
+      revision: 0,
+      syncStatus: 'synced',
     };
   } catch (_e) {
     // 单个文件加载失败不阻塞其他文件
     return null;
   }
+}
+
+/** 用磁盘内容替换干净文件：旧 blob URL 先释放，revision 递增驱动派生预览刷新。 */
+function applyReloadedOpenFile(
+  file: OpenFile,
+  loaded: Awaited<ReturnType<typeof loadPreviewContent>>,
+  fallbackEtag?: string,
+): OpenFile {
+  file.disposeContent?.();
+  return {
+    ...file,
+    content: loaded.content,
+    originalContent: loaded.content,
+    disposeContent: loaded.dispose,
+    truncated: loaded.truncated,
+    etag: loaded.etag ?? fallbackEtag,
+    revision: (file.revision ?? 0) + 1,
+    syncStatus: 'synced',
+  };
+}
+
+/** 二进制预览（Office / PDF）不读正文：只更新指纹并递增 revision 触发重读。 */
+function applyBinaryRevision(file: OpenFile, etag?: string): OpenFile {
+  return {
+    ...file,
+    etag,
+    revision: (file.revision ?? 0) + 1,
+    syncStatus: 'synced',
+  };
+}
+
+function applyPathRenames(path: string, renames: readonly WorkspaceFileRenameMove[]): string {
+  for (const rename of renames) {
+    const rebased = rebasePath(path, rename.oldPath, rename.newPath);
+    if (rebased !== null) return rebased;
+  }
+  return path;
+}
+
+function remapOpenFilesForRenames(
+  files: OpenFile[],
+  renames: readonly WorkspaceFileRenameMove[],
+): OpenFile[] {
+  if (renames.length === 0) return files;
+  let changed = false;
+  const next = files.map((file) => {
+    const nextPath = applyPathRenames(file.path, renames);
+    if (nextPath === file.path) return file;
+    changed = true;
+    return {
+      ...file,
+      path: nextPath,
+      name: nextPath.split('/').pop() ?? nextPath,
+      language: getLanguage(nextPath),
+    };
+  });
+  return changed ? next : files;
+}
+
+function markDeletedOpenFiles(files: OpenFile[], deletedPaths: readonly string[]): OpenFile[] {
+  if (deletedPaths.length === 0) return files;
+  let changed = false;
+  const next = files.map((file) => {
+    if (file.syncStatus === 'missing') return file;
+    if (!deletedPaths.some((deletedPath) => isPathWithinRoot(file.path, deletedPath))) {
+      return file;
+    }
+    changed = true;
+    return { ...file, syncStatus: 'missing' as const, etag: undefined };
+  });
+  return changed ? next : files;
+}
+
+function isFileEntryEventRelevant(input: {
+  eventRoot: string | null | undefined;
+  workspaceRoot: string | null;
+  files: readonly OpenFile[];
+}): boolean {
+  const eventRoot = input.eventRoot;
+  if (!eventRoot) return true;
+  if (input.workspaceRoot) {
+    if (
+      isPathWithinRoot(eventRoot, input.workspaceRoot) &&
+      isPathWithinRoot(input.workspaceRoot, eventRoot)
+    ) {
+      return true;
+    }
+  }
+  return input.files.some((file) => isPathWithinRoot(file.path, eventRoot));
 }
 
 export function useFileEditor(
@@ -256,6 +375,8 @@ export function useFileEditor(
   const [revealTarget, setRevealTarget] = useState<RevealTarget | null>(null);
   const revealNonceRef = useRef(0);
   const openFilesRef = useRef(openFiles);
+  const reloadingPathsRef = useRef<Set<string>>(new Set());
+  const activeFile = openFiles.find((f) => f.path === activeFilePath) ?? null;
   // 渲染期直接写 ref 会被编译器判为 "Cannot update ref during render" 并放弃优化整个 hook，
   // 故改为 effect 同步；本 effect 声明在下面两个会读取该 ref 的 effect **之前**，同一次提交里
   // 先执行，读取到的仍是最新的 openFiles。
@@ -390,6 +511,8 @@ export function useFileEditor(
           content: '',
           originalContent: '',
           language: 'plaintext',
+          revision: 0,
+          syncStatus: 'synced',
         };
         setOpenFiles((prev) => [...prev, placeholder]);
         setActiveFilePath(resolvedPath);
@@ -420,6 +543,9 @@ export function useFileEditor(
             language: getLanguage(resolvedPath),
             disposeContent: loaded.dispose,
             truncated: loaded.truncated,
+            etag: loaded.etag,
+            revision: 0,
+            syncStatus: 'synced',
           };
           setOpenFiles((prev) => [...prev, file]);
           setActiveFilePath(resolvedPath);
@@ -572,13 +698,22 @@ export function useFileEditor(
         ...(boundaryRoot ? { workspaceRoot: boundaryRoot } : {}),
       };
       try {
-        await workspaceClient.writeFile(authToken, path, file.content, {
+        const result = await workspaceClient.writeFile(authToken, path, file.content, {
           ...writeIdentity,
           ...(saveOptions?.force ? { force: true } : {}),
         });
         setSaveConflictPath(null);
         setOpenFiles((prev) =>
-          prev.map((f) => (f.path === path ? { ...f, originalContent: f.content } : f)),
+          prev.map((f) =>
+            f.path === path
+              ? {
+                  ...f,
+                  originalContent: f.content,
+                  etag: result?.etag,
+                  syncStatus: 'synced',
+                }
+              : f,
+          ),
         );
       } catch (err) {
         setSaveConflictPath(
@@ -599,7 +734,202 @@ export function useFileEditor(
     [saveFile],
   );
 
-  const activeFile = openFiles.find((f) => f.path === activeFilePath) ?? null;
+  /**
+   * 从磁盘重新读取文件。
+   *
+   * 干净文件可被自动重校验调用；脏文件只在用户显式点击「重新加载」时才会走到这里
+   * （面板会按脏态调整按钮文案），因此不会出现后台静默覆盖未保存编辑。
+   */
+  const reloadFile = useCallback(
+    async (path: string, fallbackEtag?: string) => {
+      if (reloadingPathsRef.current.has(path)) return;
+      reloadingPathsRef.current.add(path);
+      const authToken = token ?? '';
+      if (!authToken) {
+        reloadingPathsRef.current.delete(path);
+        setSaveError('未登录，无法重新加载文件。');
+        return;
+      }
+      setSaveError(null);
+      setSaveConflictPath(null);
+      const previewKind = getFilePreviewKind(path);
+      if (isBinaryPreviewKind(previewKind)) {
+        try {
+          const stat = await fetchWorkspaceFileStat({
+            client: workspaceClient,
+            token: authToken,
+            path,
+            workspaceRoot: boundaryRoot,
+            identity: readIdentity,
+          });
+          reloadingPathsRef.current.delete(path);
+          setOpenFiles((prev) =>
+            prev.map((f) => (f.path === path ? applyBinaryRevision(f, stat.etag) : f)),
+          );
+        } catch (err) {
+          reloadingPathsRef.current.delete(path);
+          if (isMissingFileError(err)) {
+            setOpenFiles((prev) =>
+              prev.map((f) =>
+                f.path === path ? { ...f, syncStatus: 'missing', etag: undefined } : f,
+              ),
+            );
+            return;
+          }
+          setSaveError(describeFileReadError(err, '重新加载失败'));
+        }
+        return;
+      }
+      try {
+        const loaded = await loadPreviewContent({
+          client: workspaceClient,
+          token: authToken,
+          path,
+          workspaceRoot: boundaryRoot,
+          identity: readIdentity,
+          fresh: true,
+        });
+        reloadingPathsRef.current.delete(path);
+        setOpenFiles((prev) =>
+          prev.map((f) => (f.path === path ? applyReloadedOpenFile(f, loaded, fallbackEtag) : f)),
+        );
+      } catch (err) {
+        reloadingPathsRef.current.delete(path);
+        if (isMissingFileError(err)) {
+          setOpenFiles((prev) =>
+            prev.map((f) =>
+              f.path === path ? { ...f, syncStatus: 'missing', etag: undefined } : f,
+            ),
+          );
+          return;
+        }
+        setSaveError(describeFileReadError(err, '重新加载失败'));
+      }
+    },
+    [boundaryRoot, readIdentity, token, workspaceClient],
+  );
+
+  const handleRevalidationOutcome = useCallback(
+    (outcome: WorkspaceFileRevalidationOutcome) => {
+      if (outcome.kind === 'missing') {
+        setOpenFiles((prev) =>
+          prev.map((f) =>
+            f.path === outcome.path && f.syncStatus !== 'missing'
+              ? { ...f, syncStatus: 'missing', etag: undefined }
+              : f,
+          ),
+        );
+        return;
+      }
+
+      const file = openFilesRef.current.find((f) => f.path === outcome.path);
+      if (!file) return;
+
+      if (outcome.kind === 'baseline') {
+        // 缺失后重新出现（或 SSH 首次拿到指纹）：缺失态直接重读；脏文件只提示，不覆盖。
+        if (file.syncStatus === 'missing') {
+          if (file.content !== file.originalContent) {
+            setOpenFiles((prev) =>
+              prev.map((f) =>
+                f.path === outcome.path
+                  ? { ...f, etag: outcome.stat.etag, syncStatus: 'external-change' }
+                  : f,
+              ),
+            );
+            return;
+          }
+          void reloadFile(outcome.path, outcome.stat.etag);
+          return;
+        }
+        setOpenFiles((prev) =>
+          prev.map((f) =>
+            f.path === outcome.path && f.etag !== outcome.stat.etag
+              ? { ...f, etag: outcome.stat.etag }
+              : f,
+          ),
+        );
+        return;
+      }
+
+      // outcome.kind === 'changed'
+      if (file.content !== file.originalContent) {
+        setOpenFiles((prev) =>
+          prev.map((f) =>
+            f.path === outcome.path
+              ? { ...f, etag: outcome.stat.etag, syncStatus: 'external-change' }
+              : f,
+          ),
+        );
+        return;
+      }
+
+      if (isBinaryPreviewKind(getFilePreviewKind(outcome.path))) {
+        setOpenFiles((prev) =>
+          prev.map((f) =>
+            f.path === outcome.path ? applyBinaryRevision(f, outcome.stat.etag) : f,
+          ),
+        );
+        return;
+      }
+
+      // 干净文件：自动重新读取磁盘内容。
+      void reloadFile(outcome.path, outcome.stat.etag);
+    },
+    [reloadFile],
+  );
+
+  const handleWorkspaceFilesDirty = useCallback(() => {
+    if (!activeFilePath) return;
+    // HTML 预览会内联同工作区的脚本 / 样式；引用资源变化时文件本身指纹不变，
+    // 由脏标记递增 revision 触发重新内联。
+    if (getFilePreviewKind(activeFilePath) !== 'html') return;
+    setOpenFiles((prev) =>
+      prev.map((f) => (f.path === activeFilePath ? { ...f, revision: (f.revision ?? 0) + 1 } : f)),
+    );
+  }, [activeFilePath]);
+
+  useWorkspaceFileRevalidation({
+    enabled: restoreEnabled && activeFile !== null,
+    path: activeFile?.path ?? null,
+    etag: activeFile?.etag,
+    workspaceRoot: boundaryRoot,
+    onOutcome: handleRevalidationOutcome,
+    onWorkspaceChanged: handleWorkspaceFilesDirty,
+  });
+
+  // 文件树内重命名 / 移动 / 删除：精确重映射或标记缺失，不等待轮询。
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handler = (event: Event) => {
+      const detail = (event as CustomEvent<WorkspaceFileEntryChangeDetail>).detail;
+      if (!detail) return;
+      if (
+        !isFileEntryEventRelevant({
+          eventRoot: detail.workspaceRoot,
+          workspaceRoot: boundaryRoot,
+          files: openFilesRef.current,
+        })
+      ) {
+        return;
+      }
+      const renames = detail.renames ?? [];
+      const deletedPaths = detail.deletedPaths ?? [];
+      if (renames.length > 0) {
+        if (activeFilePath !== null) {
+          const nextActivePath = applyPathRenames(activeFilePath, renames);
+          if (nextActivePath !== activeFilePath) {
+            setActiveFilePath(nextActivePath);
+          }
+        }
+        setOpenFiles((prev) => remapOpenFilesForRenames(prev, renames));
+      }
+      if (deletedPaths.length > 0) {
+        setOpenFiles((prev) => markDeletedOpenFiles(prev, deletedPaths));
+      }
+    };
+    window.addEventListener(WORKSPACE_FILE_ENTRY_EVENT, handler);
+    return () => window.removeEventListener(WORKSPACE_FILE_ENTRY_EVENT, handler);
+  }, [activeFilePath, boundaryRoot, setActiveFilePath]);
 
   const isDirty = useCallback(
     (path: string) => {
@@ -627,6 +957,7 @@ export function useFileEditor(
     updateContent,
     saveFile,
     forceSaveFile,
+    reloadFile,
     reorderFiles,
     setActiveFilePath,
     isDirty,

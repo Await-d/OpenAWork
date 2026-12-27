@@ -199,6 +199,7 @@ export function FileEditorPanel({
   onClose,
   onChange,
   onSave,
+  onReload,
   onReorder,
   revealTarget,
   onRevealConsumed,
@@ -213,6 +214,8 @@ export function FileEditorPanel({
   /** 当前文件保存撞上了「自上次读取后被改动」的冲突；仅该路径显示强制覆盖入口。 */
   saveConflictPath?: string | null;
   onForceSave?: (path: string) => void;
+  /** 手动从磁盘重新加载当前文件（外部修改 / 缺失态下也作为重试入口）。 */
+  onReload?: (path: string) => void;
   theme?: 'dark' | 'light';
   onActivate: (path: string) => void;
   onClose: (path: string) => void;
@@ -350,6 +353,9 @@ export function FileEditorPanel({
     [activeFile],
   );
   const isPreviewOnly = isNonTextPreviewKind(activePreviewKind);
+  const activeDirty = activeFile ? isDirty(activeFile.path) : false;
+  const activeSyncStatus = activeFile?.syncStatus;
+  const hasSyncIssue = activeSyncStatus === 'external-change' || activeSyncStatus === 'missing';
 
   // Track the last file path we auto-applied a default panel mode for.
   // We only want to auto-switch to preview when the user opens a NEW
@@ -825,6 +831,40 @@ export function FileEditorPanel({
                   {`文件超过 ${FILE_PREVIEW_MAX_LABEL} 预览上限,预览已截断 · 保存已禁用`}
                 </span>
               )}
+              {activeSyncStatus === 'external-change' && (
+                <span role="status" style={{ fontSize: 11, color: 'var(--warning)' }}>
+                  磁盘文件已在外部修改
+                </span>
+              )}
+              {activeSyncStatus === 'missing' && (
+                <span role="status" style={{ fontSize: 11, color: 'var(--danger)' }}>
+                  文件已删除或重命名
+                </span>
+              )}
+              {onReload && (hasSyncIssue || !activeDirty) && (
+                <button
+                  type="button"
+                  onClick={() => onReload(activeFile.path)}
+                  title={
+                    hasSyncIssue && activeDirty
+                      ? '放弃当前未保存修改并重新加载磁盘内容'
+                      : '重新加载磁盘内容'
+                  }
+                  style={{
+                    height: 24,
+                    padding: '0 8px',
+                    borderRadius: 6,
+                    border: '1px solid var(--border-subtle)',
+                    background: 'transparent',
+                    color: 'var(--fg-muted)',
+                    fontSize: 11,
+                    fontWeight: 500,
+                    cursor: 'pointer',
+                  }}
+                >
+                  重新加载
+                </button>
+              )}
               {/* blame 开关：只在代码视图可用（预览视图没有行号，标了也没处挂）。 */}
               {effectivePanelMode === 'code' && (
                 <button
@@ -917,6 +957,7 @@ export function FileEditorPanel({
                   path={activeFile.path}
                   content={activeFile.content}
                   workspaceRoot={workspacePath}
+                  refreshToken={activeFile.revision ?? 0}
                 />
               </ContentContextMenuHost>
             ) : (

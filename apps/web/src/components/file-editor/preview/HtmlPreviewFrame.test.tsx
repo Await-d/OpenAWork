@@ -16,9 +16,13 @@ vi.mock('../../../stores/auth/auth.js', () => ({
     }),
 }));
 
-vi.mock('../../../stores/ui/uiState.js', () => ({
-  useWorkspaceReadIdentity: () => ({ sessionId: null, sshConnectionId: null, remote: false }),
-}));
+vi.mock('../../../stores/ui/uiState.js', () => {
+  // 真实 store 返回稳定引用；mock 每次新建对象会让 effect 依赖变化而重复内联。
+  const identity = { sessionId: null, sshConnectionId: null, remote: false };
+  return {
+    useWorkspaceReadIdentity: () => identity,
+  };
+});
 
 vi.mock('@openAwork/web-client', async (original) => ({
   ...(await original<typeof import('@openAwork/web-client')>()),
@@ -96,6 +100,44 @@ describe('HtmlPreviewFrame', () => {
       const srcdoc = container.querySelector('iframe')?.getAttribute('srcdoc') ?? '';
       expect(srcdoc).toContain('原文仍在');
     });
+  });
+
+  it('refreshToken 变化时重新读取引用资源并强制回源', async () => {
+    mocks.readFileBinary
+      .mockResolvedValueOnce(payloadFor('window.version = 1;'))
+      .mockResolvedValueOnce(payloadFor('window.version = 2;'));
+
+    const { container, rerender } = render(
+      <HtmlPreviewFrame
+        path="/workspace/demo/index.html"
+        content={'<script src="./app.js"></script><p>ok</p>'}
+        refreshToken={0}
+      />,
+    );
+
+    await waitFor(() => {
+      const srcdoc = container.querySelector('iframe')?.getAttribute('srcdoc') ?? '';
+      expect(srcdoc).toContain('window.version = 1;');
+    });
+    expect(mocks.readFileBinary).toHaveBeenCalledWith(
+      'jwt-token',
+      '/workspace/demo/app.js',
+      expect.objectContaining({ fresh: true }),
+    );
+
+    rerender(
+      <HtmlPreviewFrame
+        path="/workspace/demo/index.html"
+        content={'<script src="./app.js"></script><p>ok</p>'}
+        refreshToken={1}
+      />,
+    );
+
+    await waitFor(() => {
+      const srcdoc = container.querySelector('iframe')?.getAttribute('srcdoc') ?? '';
+      expect(srcdoc).toContain('window.version = 2;');
+    });
+    expect(mocks.readFileBinary).toHaveBeenCalledTimes(2);
   });
 
   it('未登录时不发起网关读取，直接渲染内容', async () => {

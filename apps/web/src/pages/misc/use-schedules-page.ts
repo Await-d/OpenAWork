@@ -14,6 +14,7 @@ import {
   type ScheduleFormDraft,
 } from '../../components/schedules/schedule-form-utils.js';
 import { useAuthStore } from '../../stores/auth/auth.js';
+import { useLocalSavedWorkspacePaths, useUIStateStore } from '../../stores/ui/uiState.js';
 
 /** 历史面板最多展示条数（网关只对最近若干条生成产出摘要）。 */
 export const HISTORY_PANEL_LIMIT = 5;
@@ -142,6 +143,8 @@ export interface SchedulesPageActions {
   handleRunNow: (jobId: string) => Promise<void>;
   /** `mode === 'session'` 时**不落库**，只挂起等待选择器（见 `pendingSessionDelivery`）。 */
   handleDeliveryChange: (jobId: string, mode: ScheduleDeliveryMode) => Promise<void>;
+  /** 修改某条任务绑定的工作区（传 null 表示解绑 / 使用网关默认工作区）。 */
+  handleWorkspaceChange: (jobId: string, workingFolder: string | null) => Promise<void>;
   /** 选择器确认：把挂起的任务改成投递到该会话。 */
   confirmSessionDelivery: (sessionId: string) => Promise<void>;
   /** 选择器取消：清掉挂起状态，不做任何写入。 */
@@ -167,7 +170,31 @@ export function useSchedulesPage(): SchedulesPageState & SchedulesPageActions {
   const [busyJobId, setBusyJobId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [showForm, setShowForm] = useState(false);
-  const [draft, setDraft] = useState<ScheduleFormDraft>(() => emptyScheduleDraft());
+  const selectedWorkspacePath = useUIStateStore((s) => s.selectedWorkspacePath);
+  const selectedSshConnectionId = useUIStateStore((s) => s.selectedSshConnectionId);
+  const savedWorkspacePaths = useLocalSavedWorkspacePaths();
+  const defaultWorkingFolder =
+    selectedSshConnectionId !== null
+      ? ''
+      : selectedWorkspacePath !== null
+        ? selectedWorkspacePath
+        : (savedWorkspacePaths[0] ?? '');
+  const [draft, setDraft] = useState<ScheduleFormDraft>(() =>
+    emptyScheduleDraft(defaultWorkingFolder),
+  );
+  // 页面常驻（keep-alive）时用户可能在别处切换工作区，或 store 在挂载后才水合完成。
+  // 默认工作区变化时同步尚未被用户改过的草稿，避免新任务绑到上一个 / 空的工作区。
+  const previousDefaultWorkingFolderRef = useRef(defaultWorkingFolder);
+  useEffect(() => {
+    const previous = previousDefaultWorkingFolderRef.current;
+    previousDefaultWorkingFolderRef.current = defaultWorkingFolder;
+    if (previous === defaultWorkingFolder) return;
+    setDraft((current) => {
+      const currentFolder = current.workingFolder.trim();
+      if (currentFolder.length > 0 && currentFolder !== previous) return current;
+      return { ...current, workingFolder: defaultWorkingFolder };
+    });
+  }, [defaultWorkingFolder]);
   const [submitting, setSubmitting] = useState(false);
   const [historyJobId, setHistoryJobId] = useState<string | null>(null);
   /** 执行历史面板（含产出摘要与「查看执行现场」跳转）。 */
@@ -351,7 +378,7 @@ export function useSchedulesPage(): SchedulesPageState & SchedulesPageActions {
       await client.create(token, input);
       await reload();
       setShowForm(false);
-      setDraft(emptyScheduleDraft());
+      setDraft(emptyScheduleDraft(defaultWorkingFolder));
       setError(null);
       toast('已创建定时任务', 'success');
     } catch (reason) {
@@ -362,7 +389,7 @@ export function useSchedulesPage(): SchedulesPageState & SchedulesPageActions {
       toast(failure.message, 'error');
     }
     setSubmitting(false);
-  }, [client, draft, reload, token]);
+  }, [client, defaultWorkingFolder, draft, reload, token]);
 
   /**
    * 把一条投递方式补丁真正写回网关（成功提示由调用方决定）。
@@ -370,11 +397,12 @@ export function useSchedulesPage(): SchedulesPageState & SchedulesPageActions {
    * 抽出来是因为「选完会话」与「切换到通知我 / 不投递」走的是同一条写入路径，
    * 之前 `prompt` 分支把这两件事揉在一个函数里，导致选择器的接入无处落脚。
    */
-  const applyDeliveryPatch = useCallback(
+  const applyJobPatch = useCallback(
     async (
       jobId: string,
       patch: Parameters<CronClient['update']>[2],
       successText: string,
+      failureFallback = '修改投递方式失败',
     ): Promise<void> => {
       if (!token) return;
       setBusyJobId(jobId);
@@ -382,7 +410,7 @@ export function useSchedulesPage(): SchedulesPageState & SchedulesPageActions {
       try {
         await client.update(token, jobId, patch);
       } catch (reason) {
-        failure = reason instanceof Error ? reason : new Error('修改投递方式失败');
+        failure = reason instanceof Error ? reason : new Error(failureFallback);
       }
       setBusyJobId(null);
       if (failure) {
@@ -410,13 +438,13 @@ export function useSchedulesPage(): SchedulesPageState & SchedulesPageActions {
         setPendingSessionDelivery({ jobId, jobName: job?.name ?? jobId });
         return;
       }
-      await applyDeliveryPatch(
+      await applyJobPatch(
         jobId,
         { delivery_mode: mode },
         mode === 'none' ? '已改为不投递（产出仍可在执行历史查看）' : '投递方式已更新',
       );
     },
-    [applyDeliveryPatch, jobs, token],
+    [applyJobPatch, jobs, token],
   );
 
   const confirmSessionDelivery = useCallback(
@@ -424,16 +452,29 @@ export function useSchedulesPage(): SchedulesPageState & SchedulesPageActions {
       const pending = pendingSessionDelivery;
       if (pending === null) return;
       setPendingSessionDelivery(null);
-      await applyDeliveryPatch(
+      await applyJobPatch(
         pending.jobId,
         { delivery_mode: 'session', delivery_target: sessionId },
         '投递方式已更新',
       );
     },
-    [applyDeliveryPatch, pendingSessionDelivery],
+    [applyJobPatch, pendingSessionDelivery],
   );
 
   const cancelSessionDelivery = useCallback(() => setPendingSessionDelivery(null), []);
+
+  const handleWorkspaceChange = useCallback(
+    async (jobId: string, workingFolder: string | null): Promise<void> => {
+      const normalized = workingFolder?.trim() ?? '';
+      await applyJobPatch(
+        jobId,
+        { working_folder: normalized.length > 0 ? normalized : null },
+        normalized.length > 0 ? '工作区已更新' : '已改为默认工作区（未绑定）',
+        '修改工作区失败',
+      );
+    },
+    [applyJobPatch],
+  );
 
   const handleHistory = useCallback(
     async (jobId: string, jobName: string): Promise<void> => {
@@ -464,7 +505,16 @@ export function useSchedulesPage(): SchedulesPageState & SchedulesPageActions {
     [client, token],
   );
 
-  const toggleForm = useCallback(() => setShowForm((value) => !value), []);
+  const toggleForm = useCallback(() => {
+    if (!showForm) {
+      setDraft((current) =>
+        current.workingFolder.trim().length > 0
+          ? current
+          : { ...current, workingFolder: defaultWorkingFolder },
+      );
+    }
+    setShowForm((value) => !value);
+  }, [defaultWorkingFolder, showForm]);
   const closeHistory = useCallback(() => setHistoryView(null), []);
 
   const handleEnable = useCallback(
@@ -538,6 +588,7 @@ export function useSchedulesPage(): SchedulesPageState & SchedulesPageActions {
     handleDelete,
     handleRunNow,
     handleDeliveryChange,
+    handleWorkspaceChange,
     confirmSessionDelivery,
     cancelSessionDelivery,
     handleHistory,

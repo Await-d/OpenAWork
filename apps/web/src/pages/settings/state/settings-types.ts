@@ -27,6 +27,8 @@ export interface SubagentLimitsRef {
   maxActivePerRoot: number;
   /** 子代理嵌套深度上限，主会话深度 0（默认 1）。 */
   maxNestingDepth: number;
+  /** 团队执行层（executor/reviewer）独立并发上限（默认 8，1–16），与 chat 子代理上限分开。 */
+  maxActiveTeamExecutors: number;
 }
 
 export interface ProviderEditData {

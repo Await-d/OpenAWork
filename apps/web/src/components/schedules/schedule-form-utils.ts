@@ -1,4 +1,5 @@
 import type { CreateCronJobInput, CronScheduleKind } from '@openAwork/web-client';
+import { isAbsolutePath } from '../../utils/workspace-path.js';
 
 /**
  * `/schedules` 页新建表单的纯逻辑，抽出来便于单测（页面本身只做渲染与派发）。
@@ -27,6 +28,8 @@ export interface ScheduleFormDraft {
   deliveryMode: ScheduleDeliveryMode;
   /** `deliveryMode === 'session'` 时的目标会话 id。 */
   deliveryTarget: string;
+  /** 任务执行绑定的工作区绝对路径；空串表示使用网关默认工作区。 */
+  workingFolder: string;
 }
 
 const UNIT_MS: Readonly<Record<ScheduleFormDraft['everyUnit'], number>> = {
@@ -44,7 +47,7 @@ export function resolveBrowserTimeZone(): string {
   }
 }
 
-export function emptyScheduleDraft(): ScheduleFormDraft {
+export function emptyScheduleDraft(workingFolder = ''): ScheduleFormDraft {
   return {
     name: '',
     kind: 'cron',
@@ -56,7 +59,23 @@ export function emptyScheduleDraft(): ScheduleFormDraft {
     prompt: '',
     deliveryMode: 'desktop',
     deliveryTarget: '',
+    workingFolder: workingFolder.trim(),
   };
+}
+
+/**
+ * 校验并归一化工作区路径：空串 = 不绑定（null）；非空必须是绝对路径。
+ * 与网关 `working_folder` 的「绝对路径」约束保持一致，避免到点执行时才发现。
+ */
+export function resolveScheduleWorkingFolder(
+  draft: Pick<ScheduleFormDraft, 'workingFolder'>,
+): string | null {
+  const workingFolder = draft.workingFolder.trim();
+  if (workingFolder.length === 0) return null;
+  if (!isAbsolutePath(workingFolder)) {
+    throw new Error('工作区路径必须是绝对路径（以 / 或盘符开头）。');
+  }
+  return workingFolder;
 }
 
 /** 把 `datetime-local` 值（本地墙上时间）转成 epoch 毫秒；无效返回 `null`。 */
@@ -86,11 +105,13 @@ export function toCreateJobInput(draft: ScheduleFormDraft): CreateCronJobInput {
     ...(draft.deliveryMode === 'session' ? { delivery_target: deliveryTarget } : {}),
   };
 
+  const workingFolder = resolveScheduleWorkingFolder(draft);
   const base = {
     name,
     prompt,
     enabled: true,
     schedule_tz: draft.tz.trim() || 'UTC',
+    working_folder: workingFolder,
     ...delivery,
   };
 

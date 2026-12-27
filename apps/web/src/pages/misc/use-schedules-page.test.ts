@@ -7,6 +7,7 @@ import {
   SCHEDULES_POLL_INTERVAL_MS,
   useSchedulesPage,
 } from './use-schedules-page.js';
+import { useUIStateStore } from '../../stores/ui/uiState.js';
 
 type FakeClient = CronClient & {
   list: ReturnType<typeof vi.fn>;
@@ -128,6 +129,7 @@ function job(overrides: Partial<CronJobRecord> = {}): CronJobRecord {
     schedule_expr: '0 9 * * *',
     schedule_tz: 'Asia/Shanghai',
     prompt: '同步',
+    working_folder: null,
     enabled: true,
     delete_after_run: false,
     delivery_mode: 'desktop',
@@ -174,6 +176,10 @@ afterEach(() => {
   vi.clearAllMocks();
   vi.useRealTimers();
   vi.unstubAllGlobals();
+  useUIStateStore.setState({
+    selectedWorkspacePath: null,
+    selectedSshConnectionId: null,
+  });
 });
 
 /** 首屏加载完成（loading 从 true 回到 false）。 */
@@ -608,5 +614,37 @@ describe('useSchedulesPage', () => {
     const second = MockEventSource.instances[1];
     if (!second) throw new Error('新 EventSource 未被构造');
     expect(second.url).toBe('http://other-host:3000/cron/events?token=token');
+  });
+
+  it('新建表单默认绑定当前工作区，切换工作区后同步未编辑的草稿', async () => {
+    useUIStateStore.setState({
+      selectedWorkspacePath: '/workspace/alpha',
+      selectedSshConnectionId: null,
+    });
+    client.list.mockResolvedValue([job()]);
+    const { result } = renderHook(() => useSchedulesPage());
+    await waitFor(() => expect(result.current.loading).toBe(false));
+
+    act(() => result.current.toggleForm());
+    expect(result.current.draft.workingFolder).toBe('/workspace/alpha');
+
+    act(() => {
+      useUIStateStore.setState({
+        selectedWorkspacePath: '/workspace/beta',
+        selectedSshConnectionId: null,
+      });
+    });
+    expect(result.current.draft.workingFolder).toBe('/workspace/beta');
+
+    act(() =>
+      result.current.setDraft({ ...result.current.draft, workingFolder: '/workspace/custom' }),
+    );
+    act(() => {
+      useUIStateStore.setState({
+        selectedWorkspacePath: '/workspace/gamma',
+        selectedSshConnectionId: null,
+      });
+    });
+    expect(result.current.draft.workingFolder).toBe('/workspace/custom');
   });
 });

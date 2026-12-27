@@ -101,6 +101,22 @@ describe('buildPreviewReadAttempts', () => {
       buildPreviewReadAttempts('/work', identity({ sessionId: 'same', sshConnectionId: 'same' })),
     ).toEqual([{ workspaceRoot: '/work', sessionId: 'same' }]);
   });
+
+  it('allowOutsideWorkspace 选项透传到每个候选，缺省不添加该字段', () => {
+    expect(
+      buildPreviewReadAttempts(
+        '/work',
+        identity({ sessionId: 'sess-1', sshConnectionId: 'conn-1', remote: true }),
+        { allowOutsideWorkspace: true },
+      ),
+    ).toEqual([
+      { workspaceRoot: '/work', allowOutsideWorkspace: true, sessionId: 'sess-1' },
+      { workspaceRoot: '/work', allowOutsideWorkspace: true, sshConnectionId: 'conn-1' },
+    ]);
+    expect(buildPreviewReadAttempts('/work', EMPTY_READ_IDENTITY, {})).toEqual([
+      { workspaceRoot: '/work' },
+    ]);
+  });
 });
 
 describe('runWithReadIdentityFallback', () => {

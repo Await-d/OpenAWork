@@ -2650,9 +2650,13 @@ select.form-input {
   inset: 0;
   z-index: 9999;
   display: flex;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
   padding: 24px;
+  /* 与 ModalShell 同口径：内容高于视口时遮罩可整体滚动，否则顶部会被裁掉。 */
+  overflow-y: auto;
+  overscroll-behavior: contain;
   background: color-mix(in oklch, var(--bg-base) 75%, transparent);
   backdrop-filter: blur(16px) saturate(140%);
   -webkit-backdrop-filter: blur(16px) saturate(140%);
@@ -2674,6 +2678,13 @@ select.form-input {
     var(--shadow-lg),
     0 0 0 1px var(--border-invisible);
   animation: onboarding-modal-enter 0.5s cubic-bezier(0.16, 1, 0.3, 1) both;
+  /* 小屏（尤其带浏览器工具栏的 375×600）上这份内容会超过视口：给高度上限 + 整体滚动。
+     auto margin 居中——内容高于视口时 auto margin 归零，卡片回到顶部、可完整滚到。 */
+  margin: auto;
+  max-height: calc(100vh - 48px);
+  max-height: calc(100dvh - 48px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .onboarding-modal--wide {
@@ -3058,6 +3069,8 @@ select.form-input {
   .onboarding-modal {
     padding: 28px 22px 22px;
     border-radius: 18px;
+    max-height: calc(100vh - 32px);
+    max-height: calc(100dvh - 32px);
   }
 
   .onboarding-grid {

@@ -6,6 +6,7 @@ import {
   JobHistoryList,
   JobStatusBadge,
   ScheduleKindTag,
+  WorkspaceControl,
 } from './schedules-shared-ui.js';
 import type { SchedulesDensity, SchedulesViewCommonProps } from './schedules-view-types.js';
 import { formatRelativeToNow, formatScheduleText } from './schedules-view-utils.js';
@@ -36,6 +37,7 @@ export function SchedulesCardGrid({
   onOpenSession,
   emptyText,
   historyLimit,
+  workspacePaths,
   density,
 }: SchedulesCardGridProps) {
   if (jobs.length === 0) {
@@ -97,6 +99,17 @@ export function SchedulesCardGrid({
                       <span className="sch-muted">{formatTimestamp(job.lastFiredAt)}</span>
                     </>
                   )}
+                </dd>
+              </div>
+              <div>
+                <dt>工作区</dt>
+                <dd>
+                  <WorkspaceControl
+                    job={job}
+                    disabled={actions.busyJobId === job.id}
+                    workspacePaths={workspacePaths}
+                    onChange={actions.onWorkspaceChange}
+                  />
                 </dd>
               </div>
               <div>

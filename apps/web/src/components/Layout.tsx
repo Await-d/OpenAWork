@@ -15,9 +15,9 @@ export interface LayoutProps {
 
 export default function Layout({ theme = 'dark', onToggleTheme }: LayoutProps = {}) {
   const shared = useLayoutShared(theme, onToggleTheme);
-  useSessionListRevalidation(
-    Boolean(shared.accessToken) && Boolean(shared.gatewayUrl) && !shared.hideGlobalSidebar,
-  );
+  // 会话列表在所有布局 / 视口下都可用（team 路由 + 窄视口下全局侧栏改为抽屉形态，
+  // 不再被隐藏），因此只要登录就持续后台刷新会话列表。
+  useSessionListRevalidation(Boolean(shared.accessToken) && Boolean(shared.gatewayUrl));
 
   return (
     <>

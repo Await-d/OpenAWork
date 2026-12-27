@@ -15,8 +15,12 @@ import { SkillsPageHeader } from '../src/components/skills/skills-page-header.js
 import { MARKET_DETAIL, MARKET_ROWS, MARKET_TOTAL } from './skills-console-fixtures.js';
 import '../src/index.css';
 import '../src/styles/layout-tokens.css';
-import '../src/styles/console-surfaces.css';
+// 刻意把页面 CSS 放在共享 `console-surfaces.css` 之前：生产构建里共享样式在独立
+// chunk 中、晚于页面 chunk 加载，两者同特异性时后者会反超前者（曾经把
+// `.skills-search` 的 `flex: none` 压成 `flex: 1 1 220px`，列表只剩 4 行）。
+// 这里按生产顺序加载，真机验收才能捕获“改回单类名”的回归。
 import '../src/components/skills/skills-page.css';
+import '../src/styles/console-surfaces.css';
 
 document.documentElement.dataset.theme = 'carbon';
 document.documentElement.dataset.mode = new URLSearchParams(location.search).get('mode') ?? 'dark';

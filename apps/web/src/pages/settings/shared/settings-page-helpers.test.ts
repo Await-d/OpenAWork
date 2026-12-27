@@ -51,10 +51,12 @@ describe('normalizeSubagentLimits', () => {
     expect(normalizeSubagentLimits(undefined)).toEqual({
       maxActivePerRoot: 4,
       maxNestingDepth: 1,
+      maxActiveTeamExecutors: 8,
     });
     expect(normalizeSubagentLimits('bad')).toEqual({
       maxActivePerRoot: 4,
       maxNestingDepth: 1,
+      maxActiveTeamExecutors: 8,
     });
   });
 
@@ -64,13 +66,18 @@ describe('normalizeSubagentLimits', () => {
         maxActivePerRoot: 6,
         maxNestingDepth: 2,
       }),
-    ).toEqual({ maxActivePerRoot: 6, maxNestingDepth: 2 });
+    ).toEqual({
+      maxActivePerRoot: 6,
+      maxNestingDepth: 2,
+      maxActiveTeamExecutors: 8,
+    });
   });
 
   it('部分字段缺失时逐项回落默认值', () => {
     expect(normalizeSubagentLimits({ maxActivePerRoot: 8 })).toEqual({
       maxActivePerRoot: 8,
       maxNestingDepth: 1,
+      maxActiveTeamExecutors: 8,
     });
   });
 
@@ -80,13 +87,18 @@ describe('normalizeSubagentLimits', () => {
         maxActivePerRoot: 999,
         maxNestingDepth: 99,
       }),
-    ).toEqual({ maxActivePerRoot: 16, maxNestingDepth: 8 });
+    ).toEqual({
+      maxActivePerRoot: 16,
+      maxNestingDepth: 8,
+      maxActiveTeamExecutors: 8,
+    });
   });
 
   it('历史键 maxRunningPerRoot 回落为活跃上限', () => {
     expect(normalizeSubagentLimits({ maxRunningPerRoot: 8, maxTotalPerRoot: 30 })).toEqual({
       maxActivePerRoot: 8,
       maxNestingDepth: 1,
+      maxActiveTeamExecutors: 8,
     });
   });
 
@@ -94,6 +106,7 @@ describe('normalizeSubagentLimits', () => {
     expect(normalizeSubagentLimits({ maxActivePerRoot: 5, maxRunningPerRoot: 12 })).toEqual({
       maxActivePerRoot: 5,
       maxNestingDepth: 1,
+      maxActiveTeamExecutors: 8,
     });
   });
 });

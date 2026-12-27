@@ -22,6 +22,11 @@
 import { useEffect } from 'react';
 import { createSettingsClient } from '@openAwork/web-client';
 import type { SettingsWorkspaceStatePayload } from '@openAwork/web-client';
+import {
+  TEAM_STATE_APPLIED_EVENT,
+  TEAM_STATE_CHANGED_EVENT,
+  notifyTeamStateApplied,
+} from '../../utils/team/team-state-events.js';
 
 import { useAuthStore } from '../auth/auth.js';
 import {
@@ -183,6 +188,95 @@ function applyBrowserTabsByWorkspace(
 }
 
 /**
+ * 团队页本地现场键（`teamV2.*`）的同步范围。
+ *
+ * 与 chat 的 uiState 现场对齐：团队页把「打开了什么 / 面板与抽屉的打开状态 /
+ * 每会话的视图记忆 / 画布与 3D 停靠布局」也记到后台，换端 / 刷新后可恢复。
+ *
+ * 刻意排除：
+ * - `teamV2.inboundComposer.enabled` 是调试开关，不是现场；
+ * - `teamV2.paused` 是运行时暂停标记，跨端同步会把另一端也按在暂停态。
+ */
+const TEAM_STATE_EXACT_KEYS = new Set<string>([
+  'teamV2.sessionViewState',
+  'teamV2.leftSidebar.collapsed',
+  'teamV2.leftSidebar.width',
+  'teamV2.office3d.chatOpen',
+  'teamV2.office3d.chatWidth',
+  'teamV2.workflowCanvas.chatOpen',
+  'teamV2.workflowCanvas.chatWidth',
+  'teamV2.workflowCanvas.feedHeight',
+  'teamV2.workflowCanvas.layout',
+  'teamV2.workflowCanvas.view',
+]);
+const TEAM_STATE_PREFIXES = ['teamV2.cardWall.expanded.'] as const;
+const TEAM_STATE_EXCLUDED_KEYS = new Set<string>([
+  'teamV2.inboundComposer.enabled',
+  'teamV2.paused',
+]);
+
+function isTeamStateStorageKey(key: string): boolean {
+  if (TEAM_STATE_EXCLUDED_KEYS.has(key)) return false;
+  if (TEAM_STATE_EXACT_KEYS.has(key)) return true;
+  return TEAM_STATE_PREFIXES.some((prefix) => key.startsWith(prefix));
+}
+
+/** 收集本机团队现场（键排序保证序列化稳定，避免同一内容反复判定为有变化）。 */
+export function collectTeamLocalState(): Record<string, string> {
+  const result: Record<string, string> = {};
+  if (typeof window === 'undefined') return result;
+  try {
+    const keys: string[] = [];
+    for (let index = 0; index < window.localStorage.length; index += 1) {
+      const key = window.localStorage.key(index);
+      if (key !== null && isTeamStateStorageKey(key)) keys.push(key);
+    }
+    keys.sort();
+    for (const key of keys) {
+      const value = window.localStorage.getItem(key);
+      if (value !== null) result[key] = value;
+    }
+  } catch {
+    return result;
+  }
+  return result;
+}
+
+/**
+ * 把远端团队现场写回 localStorage。
+ *
+ * 整体替换语义（与整包快照一致）：先清掉本机所有团队现场键，再写远端给出的条目，
+ * 这样远端删掉的键（例如画布高度恢复自动）不会在本机残留。
+ */
+function applyTeamLocalState(teamState: Record<string, string> | undefined): boolean {
+  if (!teamState || typeof window === 'undefined') return false;
+  let changed = false;
+  try {
+    const localKeys: string[] = [];
+    for (let index = 0; index < window.localStorage.length; index += 1) {
+      const key = window.localStorage.key(index);
+      if (key !== null && isTeamStateStorageKey(key)) localKeys.push(key);
+    }
+    for (const key of localKeys) {
+      if (!Object.prototype.hasOwnProperty.call(teamState, key)) {
+        window.localStorage.removeItem(key);
+        changed = true;
+      }
+    }
+    for (const [key, value] of Object.entries(teamState)) {
+      if (!isTeamStateStorageKey(key) || typeof value !== 'string') continue;
+      if (window.localStorage.getItem(key) !== value) {
+        window.localStorage.setItem(key, value);
+        changed = true;
+      }
+    }
+  } catch {
+    return changed;
+  }
+  return changed;
+}
+
+/**
  * 不进「工作台现场」整包快照的字段：语义不是「这一端的现场」。
  *
  * 这份快照是**整包 LWW**（谁最后推谁赢），下面三类键放进去都会出问题：
@@ -201,8 +295,12 @@ function applyBrowserTabsByWorkspace(
  *   display 通道的订阅把它当成「用户刚改了布局」→ `schedulePush` 置 `localDirty`。
  *   于是一次正常的启动回灌就能把显示偏好同步推进「本地优先」分支，而新设备的
  *   本地值是出厂默认 —— 它随后会覆盖服务端的置顶与全部偏好。
+ * - `leftSidebarOpen` 是**按视口语义**的本端状态：桌面端 true = Rail + Panel 常驻
+ *   展开，紧凑视口（≤640）true = 模态抽屉打开。桌面把它推上去后，手机登录回灌会
+ *   把「进入紧凑视口自动收起」刚按掉的抽屉重新打开——整页被抽屉盖住，用户看到的
+ *   就不是工作台。
  *
- * 三者仍留在本端 localStorage（`uiState` 的 partialize 照旧保留，刷新后生效），
+ * 上述键仍留在本端 localStorage（`uiState` 的 partialize 照旧保留，刷新后生效），
  * 只是不再出现在 `/settings/workspace-state` 的读写两侧：
  * - 写侧（`buildSnapshot`）：不推送，避免被另一端覆盖；
  * - 读侧（`applySnapshot`）：回灌前剔除，避免**历史快照**里的旧值覆盖本端当前值
@@ -218,6 +316,11 @@ const UI_STATE_KEYS_OUTSIDE_WORKSPACE_SNAPSHOT = [
   'titlebarTabSortMode',
   'reviewPanelOpened',
   'workbenchLayoutMode',
+  // 侧栏开合是**按视口语义**的本端状态：桌面端 true = Rail + Panel 常驻展开，
+  // 紧凑视口（≤640）true = 模态抽屉打开。桌面把它推上去后，手机登录回灌会把
+  // 刚被「进入紧凑视口自动收起」按掉的抽屉重新打开——整页被抽屉盖住，用户看到的
+  // 就不是工作台。它和 reviewPanelOpened 一样属于本端意图，不进整包 LWW 快照。
+  'leftSidebarOpen',
 ] as const;
 
 function stripPerDeviceUiState(state: Record<string, unknown>): Record<string, unknown> {
@@ -239,6 +342,7 @@ function buildSnapshot(): SettingsWorkspaceStatePayload {
     uiState: stripPerDeviceUiState(state),
     bookmarks: loadBookmarks(),
     browserTabsByWorkspace: collectBrowserTabsByWorkspace(),
+    teamState: collectTeamLocalState(),
   };
 }
 
@@ -247,10 +351,14 @@ async function applySnapshot(payload: SettingsWorkspaceStatePayload): Promise<vo
   try {
     saveBookmarks(payload.bookmarks);
     applyBrowserTabsByWorkspace(payload.browserTabsByWorkspace);
+    applyTeamLocalState(payload.teamState);
     await applyPersistedUiStateSnapshot(
       stripPerDeviceUiState(payload.uiState),
       payload.uiStateVersion,
     );
+    if (payload.teamState !== undefined) {
+      notifyTeamStateApplied();
+    }
   } finally {
     applyingRemote = false;
   }
@@ -486,6 +594,9 @@ useUIStateStore.subscribe(() => {
 
 if (typeof window !== 'undefined') {
   window.addEventListener(BROWSER_STATE_CHANGED_EVENT, () => {
+    schedulePush();
+  });
+  window.addEventListener(TEAM_STATE_CHANGED_EVENT, () => {
     schedulePush();
   });
   window.addEventListener('pagehide', flushPendingPush);

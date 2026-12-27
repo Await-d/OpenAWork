@@ -5,6 +5,7 @@ import {
   FileIconThemeProvider,
   FileTypeIcon,
   FolderTypeIcon,
+  isImeComposingKeyboardEvent,
   type FileIconThemeId,
 } from '@openAwork/shared-ui';
 import { SS, ST, IS, BS_GHOST } from '../shared/settings-section-styles.js';
@@ -27,7 +28,7 @@ import {
   type MetaLineScope,
   TOOL_EXPAND_CATEGORY_LABELS,
 } from '../../../stores/settings/display-preferences.js';
-import { DIALOGUE_MODE_OPTIONS } from '../../../pages/chat-page/mode/dialogue-mode.js';
+import { DIALOGUE_MODE_OPTIONS } from '../../../utils/chat/dialogue-mode.js';
 import { useUIStateStore } from '../../../stores/ui/uiState.js';
 import type { TitlebarTabSortMode, WorkbenchLayoutMode } from '../../../stores/ui/uiState.js';
 import { SettingsSegmentedRow } from '../shared/settings-segmented-row.js';
@@ -1221,6 +1222,7 @@ function ChatColumnWidthSection() {
               onChange={(event) => setDraftPx(event.target.value)}
               onBlur={(event) => commitPx(event.target.value)}
               onKeyDown={(event) => {
+                if (isImeComposingKeyboardEvent(event)) return;
                 if (event.key === 'Enter') commitPx(event.currentTarget.value);
               }}
               style={{ ...IS, width: 96 }}

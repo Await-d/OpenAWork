@@ -1,8 +1,14 @@
 import { createPermissionsClient } from '@openAwork/web-client';
 import type { PermissionDecision } from '@openAwork/web-client';
 import { requestSessionStreamResumeAttach } from '../session/session-stream-resume-events.js';
+import {
+  isPermissionRequestLocallyResolved,
+  markPermissionRequestResolved,
+} from './permission-resolved-registry.js';
 
-export async function replyPermissionRequest(input: {
+const inFlightPermissionReplies = new Map<string, Promise<void>>();
+
+export function replyPermissionRequest(input: {
   alwaysOverride?: string[];
   decision: PermissionDecision;
   feedback?: string;
@@ -11,15 +17,43 @@ export async function replyPermissionRequest(input: {
   sessionId: string;
   token: string;
 }): Promise<void> {
-  await createPermissionsClient(input.gatewayUrl).reply(input.token, input.sessionId, {
-    requestId: input.requestId,
-    decision: input.decision,
-    ...(input.alwaysOverride ? { alwaysOverride: input.alwaysOverride } : {}),
-    ...(input.decision === 'reject' && input.feedback ? { feedback: input.feedback } : {}),
-  });
-  if (input.decision !== 'reject') {
-    requestSessionStreamResumeAttach(input.sessionId);
+  if (isPermissionRequestLocallyResolved(input.requestId)) {
+    return Promise.resolve();
   }
+
+  const inFlight = inFlightPermissionReplies.get(input.requestId);
+  if (inFlight) {
+    return inFlight;
+  }
+
+  const reply = (async () => {
+    try {
+      await createPermissionsClient(input.gatewayUrl).reply(input.token, input.sessionId, {
+        requestId: input.requestId,
+        decision: input.decision,
+        ...(input.alwaysOverride ? { alwaysOverride: input.alwaysOverride } : {}),
+        ...(input.decision === 'reject' && input.feedback ? { feedback: input.feedback } : {}),
+      });
+    } catch (error) {
+      if (isPermissionReplyAlreadyHandled(error)) {
+        markPermissionRequestResolved(input.requestId);
+      }
+      throw error;
+    }
+    markPermissionRequestResolved(input.requestId);
+    if (input.decision !== 'reject') {
+      requestSessionStreamResumeAttach(input.sessionId);
+    }
+  })();
+
+  inFlightPermissionReplies.set(input.requestId, reply);
+  const clearInFlight = () => {
+    if (inFlightPermissionReplies.get(input.requestId) === reply) {
+      inFlightPermissionReplies.delete(input.requestId);
+    }
+  };
+  void reply.then(clearInFlight, clearInFlight);
+  return reply;
 }
 
 export function getPermissionReplySuccessMessage(decision: PermissionDecision): string {

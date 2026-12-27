@@ -28,6 +28,8 @@ export interface SchedulesJobActions {
   onRunNow: (jobId: string) => void;
   onDelete: (jobId: string) => void;
   onDeliveryChange: (jobId: string, mode: ScheduleDeliveryMode) => void;
+  /** 修改任务绑定的工作区；`null` 表示解绑 / 回落到网关默认工作区。 */
+  onWorkspaceChange?: (jobId: string, workingFolder: string | null) => void;
   /** 请求某任务的执行历史（页面调 `handleHistory`，结果回落到 `historyView`）。 */
   onOpenHistory: (jobId: string, jobName: string) => void;
 }
@@ -59,4 +61,6 @@ export interface SchedulesViewCommonProps extends SchedulesClock {
   emptyText: string;
   /** 网关只为最近若干条执行生成产出摘要；内联历史区据此出条数说明。 */
   historyLimit: number;
+  /** 可选工作区列表（已保存的本地工作区），用于就地改绑工作区。 */
+  workspacePaths?: readonly string[];
 }

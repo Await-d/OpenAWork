@@ -26,7 +26,6 @@ function SkillRowButton({
       type="button"
       className={`console-row skills-row${active ? ' is-active' : ''}`}
       aria-current={active ? 'true' : undefined}
-      title={row.description || row.name}
       onClick={() => onSelect(row.id)}
     >
       <span className="skills-row__name">
@@ -37,7 +36,11 @@ function SkillRowButton({
         ) : null}
         {/* 名字必须带自己的类名：`.skills-row__name > span:first-child` 在带 ✓ 徽章时
             命中的是徽章，单行省略会落错元素，长名字于是折成两行（行高 70px）。 */}
-        <span className="skills-row__label">{row.name}</span>
+        {/* title 只挂在名字上：整行的 description tooltip 会在 hover 时盖住相邻行
+            （现场截图），完整描述在详情列已经可见。 */}
+        <span className="skills-row__label" title={row.name}>
+          {row.name}
+        </span>
       </span>
       <span className="skills-row__ver">
         {row.hasUpdate && row.latestVersion ? (
@@ -59,9 +62,7 @@ function SkillRowButton({
           <span className="console-badge">已安装</span>
         ) : null}
         {row.enabled === false ? <span className="console-badge">已禁用</span> : null}
-        <span className="skills-row__src" title={row.source}>
-          {formatSourceLabel(row.source)}
-        </span>
+        <span className="skills-row__src">{formatSourceLabel(row.source)}</span>
       </span>
     </button>
   );

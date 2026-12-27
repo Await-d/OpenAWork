@@ -411,6 +411,11 @@ const containerStyle: CSSProperties = {
   background: 'var(--bg-overlay)',
   border: '1px solid var(--border-default)',
   boxShadow: 'var(--shadow-lg)',
+  // 小屏（尤其带浏览器工具栏的 375×600）上题目 + 选项会超过视口：给高度上限 + 整体滚动，
+  // 否则底部提交按钮被裁到屏幕外、无法作答。内联只能写一个单位，用全平台可用的 vh。
+  maxHeight: 'calc(100vh - 48px)',
+  overflowY: 'auto',
+  overscrollBehavior: 'contain',
 };
 
 const progressBarWrapperStyle: CSSProperties = {

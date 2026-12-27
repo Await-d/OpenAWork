@@ -55,6 +55,7 @@ export interface EditorBrowserWorkspaceProps {
     setActiveFilePath: (path: string | null) => void;
     closeFile: (path: string) => void;
     updateContent: (path: string, content: string) => void;
+    reloadFile?: (path: string) => void | Promise<void>;
     reorderFiles?: (fromIndex: number, toIndex: number) => void;
     revealTarget?: RevealTarget | null;
     clearRevealTarget?: () => void;
@@ -468,6 +469,7 @@ export function EditorBrowserWorkspace({
             onClose={fileEditor.closeFile}
             onChange={fileEditor.updateContent}
             onSave={handleSaveFile}
+            onReload={fileEditor.reloadFile}
             onReorder={fileEditor.reorderFiles}
             revealTarget={fileEditor.revealTarget ?? null}
             onRevealConsumed={fileEditor.clearRevealTarget}

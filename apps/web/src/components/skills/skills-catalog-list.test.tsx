@@ -89,6 +89,16 @@ describe('SkillsCatalogList 行结构', () => {
       '42crunch-api-security-testing',
     );
   });
+
+  it('整行不挂描述 tooltip，title 只落在名字上（避免 hover 盖住相邻行）', () => {
+    const { container } = renderList();
+
+    expect(container.querySelector('.skills-row')?.getAttribute('title')).toBeNull();
+    expect(container.querySelector('.skills-row__label')?.getAttribute('title')).toBe(
+      '42crunch-api-security-testing',
+    );
+    expect(container.querySelector('.skills-row__src')?.getAttribute('title')).toBeNull();
+  });
 });
 
 describe('SkillsCatalogList 分页条', () => {

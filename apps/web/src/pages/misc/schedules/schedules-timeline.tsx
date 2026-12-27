@@ -6,6 +6,7 @@ import {
   JobHistoryList,
   JobStatusBadge,
   ScheduleKindTag,
+  WorkspaceControl,
 } from './schedules-shared-ui.js';
 import type { SchedulesViewCommonProps } from './schedules-view-types.js';
 import {
@@ -39,6 +40,7 @@ export function SchedulesTimeline({
   onOpenSession,
   emptyText,
   historyLimit,
+  workspacePaths,
 }: SchedulesViewCommonProps) {
   const groups = groupByDay(jobs, nowMs);
   if (groups.length === 0) {
@@ -113,6 +115,15 @@ export function SchedulesTimeline({
                             <span className="sch-muted">{formatTimestamp(job.lastFiredAt)}</span>
                           </>
                         )}
+                      </span>
+                      <span>
+                        工作区：
+                        <WorkspaceControl
+                          job={job}
+                          disabled={actions.busyJobId === job.id}
+                          workspacePaths={workspacePaths}
+                          onChange={actions.onWorkspaceChange}
+                        />
                       </span>
                       <span>
                         投递方式：

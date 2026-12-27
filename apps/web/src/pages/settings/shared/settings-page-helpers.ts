@@ -88,11 +88,13 @@ export const DEFAULT_SUBAGENT_MODEL_POLICY: SubagentModelPolicyRef = { modelMode
 export const SUBAGENT_LIMITS_GUARDRAILS = {
   maxActivePerRoot: { min: 1, max: 16 },
   maxNestingDepth: { min: 1, max: 8 },
+  maxActiveTeamExecutors: { min: 1, max: 16 },
 } as const;
 
 export const DEFAULT_SUBAGENT_LIMITS: SubagentLimitsRef = {
   maxActivePerRoot: 4,
   maxNestingDepth: 1,
+  maxActiveTeamExecutors: 8,
 };
 
 export const DEFAULT_IMAGE_GENERATION_DEFAULTS: ImageGenerationDefaultsRef = {
@@ -231,10 +233,16 @@ export function normalizeSubagentLimits(value: unknown): SubagentLimitsRef {
     SUBAGENT_LIMITS_GUARDRAILS.maxNestingDepth,
     DEFAULT_SUBAGENT_LIMITS.maxNestingDepth,
   );
+  const maxActiveTeamExecutors = readBoundedInteger(
+    record['maxActiveTeamExecutors'],
+    SUBAGENT_LIMITS_GUARDRAILS.maxActiveTeamExecutors,
+    DEFAULT_SUBAGENT_LIMITS.maxActiveTeamExecutors,
+  );
 
   return {
     maxActivePerRoot,
     maxNestingDepth,
+    maxActiveTeamExecutors,
   };
 }
 

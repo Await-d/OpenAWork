@@ -39,7 +39,9 @@ export function matchPendingPermissionForNotification(
     return undefined;
   }
 
-  const pendingOnly = pendingRequests.filter((request) => request.status === 'pending');
+  const pendingOnly = pendingRequests.filter(
+    (request) => request.status === 'pending' || request.status === 'deciding',
+  );
   if (pendingOnly.length === 0) {
     return undefined;
   }

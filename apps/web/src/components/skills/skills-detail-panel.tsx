@@ -33,9 +33,8 @@ function OverviewDoc({
 }) {
   return (
     <div className="skills-doc">
-      <h3>简介</h3>
-      <p>{detail?.description || row.description || '该技能未提供说明。'}</p>
-
+      {/* 描述已经在头部 `.skills-detail__subtitle` 里展示；这里不再重复「简介」块
+          （现场截图里同一段英文在头部与概览各出现一次）。 */}
       {detailLoading ? <p className="console-statline">正在读取技能详情…</p> : null}
 
       <h3>基本信息</h3>

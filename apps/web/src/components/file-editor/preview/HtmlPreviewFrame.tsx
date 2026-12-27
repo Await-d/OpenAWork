@@ -26,6 +26,8 @@ export interface HtmlPreviewFrameProps {
    * 避免预览面板在加载瞬间跳一下。
    */
   readonly minHeight?: number;
+  /** 磁盘版本令牌：变化时重新内联引用的脚本 / 样式 / 图片。 */
+  readonly refreshToken?: number;
 }
 
 /**
@@ -50,6 +52,7 @@ export function HtmlPreviewFrame({
   workspaceRoot = null,
   testId = 'file-editor-preview-frame',
   minHeight = 320,
+  refreshToken = 0,
 }: HtmlPreviewFrameProps) {
   const token = useAuthStore((s) => s.accessToken);
   const gatewayUrl = useAuthStore((s) => s.gatewayUrl);
@@ -69,13 +72,15 @@ export function HtmlPreviewFrame({
       if (!token) {
         return buildPlain();
       }
-      const attempts = buildPreviewReadAttempts(workspaceRoot, identity);
+      const attempts = buildPreviewReadAttempts(workspaceRoot, identity, {
+        allowOutsideWorkspace: true,
+      });
       const inlined = await inlinePreviewResources(content, {
         documentPath: path,
         workspaceRoot,
         readAsset: async (absolutePath) => {
           const data = await runWithReadIdentityFallback(attempts, (options) =>
-            client.readFileBinary(token, absolutePath, options),
+            client.readFileBinary(token, absolutePath, { ...options, fresh: true }),
           );
           return { buffer: data.buffer, contentType: data.contentType };
         },
@@ -95,7 +100,7 @@ export function HtmlPreviewFrame({
     return () => {
       cancelled = true;
     };
-  }, [client, content, identity, path, token, workspaceRoot]);
+  }, [client, content, identity, path, refreshToken, token, workspaceRoot]);
 
   const frameStyle = useMemo(
     () => ({

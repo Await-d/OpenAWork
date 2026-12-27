@@ -1,5 +1,6 @@
 import type { PendingPermissionRequest } from '@openAwork/web-client';
 import { findFirstPendingPermission } from '@openAwork/web-client';
+import { isPermissionRequestLocallyResolved } from './permission-resolved-registry.js';
 
 export interface SessionPendingPermissionState extends Pick<
   PendingPermissionRequest,
@@ -15,6 +16,8 @@ export interface SessionPendingPermissionState extends Pick<
   | 'alwaysGroups'
 > {
   targetSessionId: string;
+  /** 权限请求状态（`pending` / `deciding` 等）。旧快照可能缺省，按 `pending` 处理。 */
+  status?: PendingPermissionRequest['status'];
   /** Resolved session title — filled in asynchronously after the event arrives. */
   sessionTitle?: string;
 }
@@ -34,6 +37,7 @@ export function toSessionPendingPermissionStateFromRequest(
     requestId: request.requestId,
     riskLevel: request.riskLevel,
     scope: request.scope,
+    status: request.status,
     targetSessionId: request.sessionId,
     toolName: request.toolName,
     ...(request.always && request.always.length > 0 ? { always: request.always } : {}),
@@ -65,7 +69,9 @@ export function toSessionPendingPermissionStates(
 ): SessionPendingPermissionState[] {
   const states: SessionPendingPermissionState[] = [];
   for (const request of pendingPermissions) {
-    if (request.status !== 'pending') {
+    // `deciding` 是父代理自动裁决的中间态：请求仍存活，必须保留在待审批列表里
+    // （UI 展示为「正在裁决」且不可操作），不能当成已消解过滤掉。
+    if (request.status !== 'pending' && request.status !== 'deciding') {
       continue;
     }
     const state = toSessionPendingPermissionStateFromRequest(request);
@@ -74,6 +80,35 @@ export function toSessionPendingPermissionStates(
     }
   }
   return states;
+}
+
+/**
+ * 把 /status 或 /recovery 的待审批快照与本地列表对账。
+ *
+ * - `startIds` 是请求发起时本地已有的 requestId 集合；
+ * - 响应里没有、但发起时也不在本地（= 请求在途期间新到达）的条目必须保留；
+ * - 响应里没有、发起时已存在 → 视为已被处理，允许移除；
+ * - 本地已确认处理（resolved registry）的条目永远不恢复。
+ */
+export function reconcilePendingPermissionsSnapshot(input: {
+  previous: readonly PendingPermissionRequest[];
+  incoming: readonly PendingPermissionRequest[];
+  startIds: ReadonlySet<string> | null;
+}): PendingPermissionRequest[] {
+  const incomingIds = new Set(input.incoming.map((item) => item.requestId));
+  const preserved =
+    input.startIds === null
+      ? []
+      : input.previous.filter(
+          (item) =>
+            !input.startIds!.has(item.requestId) &&
+            !incomingIds.has(item.requestId) &&
+            !isPermissionRequestLocallyResolved(item.requestId),
+        );
+  if (preserved.length === 0) {
+    return [...input.incoming];
+  }
+  return [...input.incoming, ...preserved];
 }
 
 /**

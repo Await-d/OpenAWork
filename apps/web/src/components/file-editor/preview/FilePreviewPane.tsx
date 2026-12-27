@@ -61,11 +61,14 @@ export function FilePreviewPane({
   content,
   path,
   workspaceRoot = null,
+  refreshToken = 0,
 }: {
   content: string;
   path: string;
   /** 会话绑定的工作区根；html 预览据它解析同目录相对引用。 */
   workspaceRoot?: string | null;
+  /** 磁盘版本令牌：变化时让 Office / HTML 等派生预览重新读取。 */
+  refreshToken?: number;
 }) {
   const previewKind = getFilePreviewKind(path);
 
@@ -95,7 +98,7 @@ export function FilePreviewPane({
   if (previewKind === 'binary-office' || previewKind === 'binary-pdf') {
     return (
       <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
-        <OfficePreview path={path} />
+        <OfficePreview path={path} refreshToken={refreshToken} />
       </div>
     );
   }
@@ -208,7 +211,12 @@ export function FilePreviewPane({
         // html 预览需要先读同目录资源（脚本 / 样式 / 图片），交给
         // HtmlPreviewFrame 处理；css / js 预览是「把这段代码跑一下」，
         // 不存在外部引用，仍用下面的直接 srcDoc 路径。
-        <HtmlPreviewFrame path={path} content={content} workspaceRoot={workspaceRoot} />
+        <HtmlPreviewFrame
+          path={path}
+          content={content}
+          workspaceRoot={workspaceRoot}
+          refreshToken={refreshToken}
+        />
       ) : (
         <iframe
           data-testid="file-editor-preview-frame"

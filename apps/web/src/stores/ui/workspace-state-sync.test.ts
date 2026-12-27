@@ -14,7 +14,9 @@ const settingsMocks = vi.hoisted(() => ({
   putWorkspaceState: vi.fn(),
 }));
 
+let randomUuidCounter = 0;
 vi.mock('@openAwork/web-client', () => ({
+  createRandomUuid: () => `uuid-${(randomUuidCounter += 1)}`,
   createSettingsClient: () => ({
     getWorkspaceState: settingsMocks.getWorkspaceState,
     putWorkspaceState: settingsMocks.putWorkspaceState,
@@ -111,6 +113,34 @@ describe('collectBrowserTabsByWorkspace', () => {
   });
 });
 
+describe('collectTeamLocalState', () => {
+  it('收集 teamV2 打开状态与布局键，排除调试开关与运行时暂停标记', async () => {
+    localStorage.setItem(
+      'teamV2.sessionViewState',
+      JSON.stringify({ 'team-1': { middleTab: 'graph' } }),
+    );
+    localStorage.setItem('teamV2.leftSidebar.collapsed', '1');
+    localStorage.setItem('teamV2.cardWall.expanded.team-1', JSON.stringify(['card-a']));
+    localStorage.setItem('teamV2.workflowCanvas.layout', JSON.stringify({ a: { x: 1, y: 2 } }));
+    localStorage.setItem('teamV2.inboundComposer.enabled', '0');
+    localStorage.setItem('teamV2.paused', '1');
+    localStorage.setItem('unrelated-key', 'keep-out');
+
+    const { sync } = await loadHarness();
+    const collected = sync.collectTeamLocalState();
+
+    expect(collected['teamV2.sessionViewState']).toBe(
+      JSON.stringify({ 'team-1': { middleTab: 'graph' } }),
+    );
+    expect(collected['teamV2.leftSidebar.collapsed']).toBe('1');
+    expect(collected['teamV2.cardWall.expanded.team-1']).toBe(JSON.stringify(['card-a']));
+    expect(collected['teamV2.workflowCanvas.layout']).toBe(JSON.stringify({ a: { x: 1, y: 2 } }));
+    expect(collected).not.toHaveProperty('teamV2.inboundComposer.enabled');
+    expect(collected).not.toHaveProperty('teamV2.paused');
+    expect(collected).not.toHaveProperty('unrelated-key');
+  });
+});
+
 describe('workspace state bootstrap', () => {
   it('服务端无记录时以本地现场为种子推送', async () => {
     settingsMocks.getWorkspaceState.mockResolvedValue({ state: null, updatedAt: null });
@@ -177,6 +207,47 @@ describe('workspace state bootstrap', () => {
 
     // 回灌不等于需要回推：远端内容刚写回本地，不应立刻再 PUT 一次。
     expect(settingsMocks.putWorkspaceState).not.toHaveBeenCalled();
+  });
+
+  it('团队本地现场随快照推送，远端回灌时整体写回并派发重新读取事件', async () => {
+    settingsMocks.getWorkspaceState.mockResolvedValue({
+      state: {
+        version: 1,
+        uiStateVersion: 32,
+        uiState: {},
+        bookmarks: [],
+        browserTabsByWorkspace: {},
+        teamState: {
+          'teamV2.sessionViewState': JSON.stringify({ 'team-1': { middleTab: 'graph' } }),
+          'teamV2.leftSidebar.collapsed': '1',
+        },
+      },
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    });
+    localStorage.setItem('teamV2.workflowCanvas.layout', JSON.stringify({ stale: true }));
+
+    const { sync } = await loadHarness();
+    let appliedEvents = 0;
+    const handler = () => {
+      appliedEvents += 1;
+    };
+    window.addEventListener('openawork:team-state-applied', handler);
+    try {
+      renderHook(() => sync.useWorkspaceStateSyncBootstrap(true));
+
+      await waitFor(() =>
+        expect(localStorage.getItem('teamV2.sessionViewState')).toBe(
+          JSON.stringify({ 'team-1': { middleTab: 'graph' } }),
+        ),
+      );
+      expect(localStorage.getItem('teamV2.leftSidebar.collapsed')).toBe('1');
+      // 整体替换：远端没有的团队现场键会被清掉。
+      expect(localStorage.getItem('teamV2.workflowCanvas.layout')).toBeNull();
+      expect(appliedEvents).toBeGreaterThan(0);
+      expect(settingsMocks.putWorkspaceState).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener('openawork:team-state-applied', handler);
+    }
   });
 
   it('本地改动经去抖合并后推送，内容未变不重复 PUT', async () => {
@@ -354,6 +425,7 @@ describe('workspace state bootstrap', () => {
       ui.useUIStateStore.getState().togglePinSession('session-keep');
       ui.useUIStateStore.getState().setReviewPanelOpened(true);
       ui.useUIStateStore.getState().setWorkbenchLayoutMode('classic');
+      ui.useUIStateStore.getState().setLeftSidebarOpen(true);
     });
     renderHook(() => sync.useWorkspaceStateSyncBootstrap(true));
 
@@ -365,6 +437,9 @@ describe('workspace state bootstrap', () => {
     // 否则另一端的任意一次 UI 变化就会把它们覆盖成旧值。
     expect(payload.uiState).not.toHaveProperty('pinnedSessions');
     expect(payload.uiState).not.toHaveProperty('reviewPanelOpened');
+    // 侧栏开合按视口语义：桌面端 true = 侧栏常驻展开，紧凑视口 true = 模态抽屉打开。
+    // 跨端同步会让手机登录回灌后抽屉重新盖住工作台。
+    expect(payload.uiState).not.toHaveProperty('leftSidebarOpen');
     // 工作台布局同样由显示偏好通道负责。留在整包快照里会变成「两条通道写同一个键」：
     // 现场回灌会改掉它，display 通道的订阅又把它当成用户改动，把同步推进「本地优先」
     // 分支——新设备随后就会用默认值覆盖服务端的置顶与全部偏好。
@@ -374,7 +449,7 @@ describe('workspace state bootstrap', () => {
   });
 
   it('回灌历史快照时不得覆盖本端的置顶、面板开关与工作台布局', async () => {
-    // 服务端记录是逐版本累积的：旧快照里仍然带着这三个键。
+    // 服务端记录是逐版本累积的：旧快照里仍然带着这几个键。
     settingsMocks.getWorkspaceState.mockResolvedValue({
       state: {
         version: 1,
@@ -384,6 +459,7 @@ describe('workspace state bootstrap', () => {
           pinnedSessions: ['session-from-old-snapshot'],
           reviewPanelOpened: true,
           workbenchLayoutMode: 'classic',
+          leftSidebarOpen: true,
         },
         bookmarks: [],
         browserTabsByWorkspace: {},
@@ -395,6 +471,8 @@ describe('workspace state bootstrap', () => {
     act(() => {
       ui.useUIStateStore.getState().togglePinSession('session-local');
       ui.useUIStateStore.getState().setReviewPanelOpened(false);
+      // 紧凑视口刚被「自动收起」按成 false 的侧栏。
+      ui.useUIStateStore.getState().setLeftSidebarOpen(false);
     });
 
     renderHook(() => sync.useWorkspaceStateSyncBootstrap(true));
@@ -408,6 +486,8 @@ describe('workspace state bootstrap', () => {
     // 置顶 / 面板开关保留本端值，不被历史快照回滚。
     expect(ui.useUIStateStore.getState().pinnedSessions).toEqual(['session-local']);
     expect(ui.useUIStateStore.getState().reviewPanelOpened).toBe(false);
+    // 侧栏开合同理：手机端抽屉不得被桌面推上去的 true 重新打开。
+    expect(ui.useUIStateStore.getState().leftSidebarOpen).toBe(false);
     // 布局同理：权威是显示偏好通道，历史现场快照不能把它改回 classic。
     expect(ui.useUIStateStore.getState().workbenchLayoutMode).toBe('fusion');
   });

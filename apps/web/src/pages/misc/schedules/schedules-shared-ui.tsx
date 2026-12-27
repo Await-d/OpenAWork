@@ -109,6 +109,59 @@ export function DeliveryControl({
   );
 }
 
+/**
+ * 工作区绑定控件：展示并可切换任务绑定的工作区。
+ *
+ * 已绑定路径不在已保存工作区列表里时仍保留为当前选项（避免历史任务被显示成
+ * 「未绑定」）；空值表示不绑定 / 使用网关默认工作区。
+ */
+export function WorkspaceControl({
+  job,
+  disabled,
+  workspacePaths = [],
+  onChange,
+}: {
+  job: CronJobRecord;
+  disabled: boolean;
+  workspacePaths?: readonly string[];
+  onChange?: (jobId: string, workingFolder: string | null) => void;
+}) {
+  const raw = job['working_folder'];
+  const current = typeof raw === 'string' ? raw.trim() : '';
+  const options: string[] = [];
+  if (current.length > 0) options.push(current);
+  for (const path of workspacePaths) {
+    if (path.trim().length > 0 && !options.includes(path)) options.push(path);
+  }
+  if (!onChange) {
+    return (
+      <span className="sch-mono" title={current || '默认工作区'}>
+        {current || '默认工作区'}
+      </span>
+    );
+  }
+  return (
+    <select
+      className="sch-select"
+      aria-label="绑定工作区"
+      title={current ? `工作区：${current}` : '默认工作区（未绑定）'}
+      value={current}
+      disabled={disabled}
+      onChange={(event) => {
+        const next = event.target.value.trim();
+        onChange(job.id, next.length > 0 ? next : null);
+      }}
+    >
+      <option value="">默认工作区（未绑定）</option>
+      {options.map((path) => (
+        <option key={path} value={path}>
+          {path}
+        </option>
+      ))}
+    </select>
+  );
+}
+
 /** 行内动作组：立即运行 / 启停 / 执行历史（可选） / 删除。 */
 export function JobActionButtons({
   job,

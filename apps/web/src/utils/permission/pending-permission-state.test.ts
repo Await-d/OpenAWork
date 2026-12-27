@@ -57,6 +57,16 @@ describe('pending-permission-state', () => {
     expect(states[0]?.alwaysGroups).toEqual(alwaysGroups);
   });
 
+  it('toSessionPendingPermissionStates 保留 deciding（父代理裁决中）并透传 status', () => {
+    const states = toSessionPendingPermissionStates([
+      makeRequest({ requestId: 'perm-deciding', status: 'deciding' }),
+    ]);
+
+    expect(states).toHaveLength(1);
+    expect(states[0]?.requestId).toBe('perm-deciding');
+    expect(states[0]?.status).toBe('deciding');
+  });
+
   it('toSessionPendingPermissionState 仍只取第一条 pending（兼容旧消费者）', () => {
     const state = toSessionPendingPermissionState([
       makeRequest({ requestId: 'perm-done', status: 'rejected', decision: 'reject' }),

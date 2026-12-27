@@ -109,13 +109,27 @@ export function resolvePreviewBoundaryRoot(
  * 兜底逻辑收口在 `resolvePreviewBoundaryRoot`：过滤候选的调用方必须共用它，
  * 否则就会重演「不过滤却带根」的 403。
  */
+export interface PreviewReadAttemptOptions {
+  /**
+   * 允许目标落在边界根之外（仅只读预览使用）。
+   *
+   * 工具卡缩略图 / 悬浮预览的路径来自会话转录，可能指向另一个项目目录；网关
+   * 仍会执行全局白名单、用户 allowlist、ignore 规则与体积上限。缺省不传，请求
+   * 参数保持逐字节一致（严格按 `workspaceRoot` 收窄）。
+   */
+  readonly allowOutsideWorkspace?: boolean;
+}
+
 export function buildPreviewReadAttempts(
   workspaceRoot: string | null | undefined,
   identity: WorkspaceReadIdentity | null | undefined,
+  options?: PreviewReadAttemptOptions,
 ): WorkspaceFileReadOptions[] {
   const effectiveRoot = resolvePreviewBoundaryRoot(workspaceRoot, identity);
-  const base: WorkspaceFileReadOptions =
-    effectiveRoot !== null ? { workspaceRoot: effectiveRoot } : {};
+  const base: WorkspaceFileReadOptions = {
+    ...(effectiveRoot !== null ? { workspaceRoot: effectiveRoot } : {}),
+    ...(options?.allowOutsideWorkspace === true ? { allowOutsideWorkspace: true } : {}),
+  };
 
   const sessionId = identity?.sessionId ?? null;
   const sshConnectionId = identity?.sshConnectionId ?? null;

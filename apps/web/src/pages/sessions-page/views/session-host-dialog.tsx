@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useModalFocusManagement } from '@openAwork/shared-ui';
 import {
   createHostsClient,
   HttpError,
@@ -42,6 +43,9 @@ const PANEL_STYLE: React.CSSProperties = {
   minHeight: 0,
   overflowY: 'auto',
   overscrollBehavior: 'contain',
+  // auto margin：内容高于可视视口时归零、面板回到顶部，否则 flex 居中会把顶部裁掉。
+  marginTop: 'auto',
+  marginBottom: 'auto',
   background: 'var(--bg-overlay)',
   border: '1px solid var(--border-default)',
   borderRadius: 10,
@@ -180,6 +184,8 @@ export function SessionHostDialog({
   const [workingDirectoryDraft, setWorkingDirectoryDraft] = useState(currentWorkingDirectory ?? '');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useModalFocusManagement(dialogRef, isOpen);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -285,9 +291,12 @@ export function SessionHostDialog({
 
   return (
     <div
+      ref={dialogRef}
       style={OVERLAY_STYLE}
       role="dialog"
       aria-modal="true"
+      aria-label="切换会话 Host"
+      tabIndex={-1}
       onClick={(event) => {
         if (event.target === event.currentTarget && !submitting) onClose();
       }}

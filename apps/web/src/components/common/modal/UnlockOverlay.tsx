@@ -157,6 +157,9 @@ export function UnlockOverlay({ onUnlocked }: { onUnlocked: () => void }) {
           maxHeight: 'calc(100vh - 48px)',
           overflowY: 'auto',
           overscrollBehavior: 'contain',
+          // auto margin：内容高于可视视口时归零、卡片回到顶部，否则 flex 居中会把顶部裁掉。
+          marginTop: 'auto',
+          marginBottom: 'auto',
         }}
         onClick={(e) => e.stopPropagation()}
       >

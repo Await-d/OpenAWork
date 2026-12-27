@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import type { CSSProperties, ReactElement } from 'react';
 import type { DialogueMode } from '@openAwork/shared';
 import { useAuthStore } from '../../../stores/auth/auth.js';
-import { DIALOGUE_MODE_OPTIONS } from '../../../pages/chat-page/mode/dialogue-mode.js';
+import { DIALOGUE_MODE_OPTIONS } from '../../../utils/chat/dialogue-mode.js';
 import { BS_GHOST, SS, ST } from '../shared/settings-section-styles.js';
 import { useDialogueModePromptOverrides } from './use-dialogue-mode-prompt-overrides.js';
 

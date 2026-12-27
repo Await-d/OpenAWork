@@ -506,7 +506,8 @@ const DEFAULTS: DisplayPreferenceValues = {
   reasoningExpandedByDefault: false,
   toolCallsExpandedByDefault: false,
   toolExpandedOverrides: { ...DEFAULT_TOOL_EXPAND_OVERRIDES },
-  defaultDialogueMode: 'coding',
+  // 新对话默认先澄清/讨论方案，避免只是聊方案就直接落盘改动；需要快速实现可在顶栏切换编程模式。
+  defaultDialogueMode: 'clarify',
   showComposerStatsBar: true,
   showVoiceInputButton: true,
   showCommandPaletteButton: true,

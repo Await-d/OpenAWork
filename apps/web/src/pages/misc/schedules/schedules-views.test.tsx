@@ -28,6 +28,7 @@ function job(overrides: Partial<CronJobRecord> = {}): CronJobRecord {
     schedule_expr: '0 9 * * *',
     schedule_tz: 'Asia/Shanghai',
     prompt: '同步今天的待办',
+    working_folder: null,
     enabled: true,
     delete_after_run: false,
     delivery_mode: 'desktop',

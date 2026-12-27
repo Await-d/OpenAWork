@@ -22,6 +22,13 @@ export interface SessionTab {
   readonly sessionId?: string;
   readonly title: string;
   readonly workspacePath?: string;
+  /**
+   * 团队会话标签所属的团队工作区 id（chat 标签不填）。
+   *
+   * 团队会话的 URL 需要 `/team/:teamWorkspaceId?sessionId=...` 两段信息，
+   * 只存 sessionId 无法在切换 / 刷新后还原路由，故随标签一起持久化。
+   */
+  readonly teamWorkspaceId?: string;
   readonly createdAt: number;
   readonly streaming?: boolean;
   /**
@@ -185,6 +192,29 @@ export interface UIStateStore {
    */
   lastEvictedTab: EvictedTitlebarTabNotice | null;
   clearLastEvictedTab: () => void;
+
+  // 团队页顶部会话标签（与 chat 标签隔离，共用同一套打开/切换/关闭语义）
+  teamTabs: SessionTab[];
+  activeTeamTabId: string | null;
+  addTeamSessionTab: (sessionId: string, title: string, teamWorkspaceId?: string | null) => string;
+  closeTeamTab: (tabId: string) => SessionTab | null;
+  closeTeamTabs: (tabIds: readonly string[]) => SessionTab | null;
+  closeTeamSessionTabs: (sessionIds: readonly string[]) => SessionTab | null;
+  /**
+   * 最近被关闭（含会话被删除）但团队路由可能仍停留在其上的会话 id。
+   * 与 chat 的 `closedSessionTabIds` 同语义，纯瞬态、不持久化。
+   */
+  closedTeamSessionTabIds: string[];
+  clearClosedTeamSessionTabIds: () => void;
+  selectTeamTab: (tabId: string) => SessionTab | null;
+  selectAdjacentTeamTab: (direction: 'previous' | 'next') => SessionTab | null;
+  reorderTeamTabs: (fromIndex: number, toIndex: number) => void;
+  applyTeamTabOrder: (orderedTabIds: readonly string[]) => void;
+  updateTeamTabTitle: (tabId: string, title: string) => void;
+  syncTeamTabTitles: (titles: ReadonlyMap<string, string>) => void;
+  updateTeamTabStreaming: (sessionId: string, streaming: boolean) => void;
+  /** 更新团队标签绑定的工作区（会话归属被修正 / 反查得到时补齐）。 */
+  updateTeamTabWorkspace: (tabId: string, teamWorkspaceId: string | null) => void;
 
   teamNewSessionSignal: { teamWorkspaceId: string; nonce: number } | null;
   triggerTeamNewSession: (teamWorkspaceId: string) => void;

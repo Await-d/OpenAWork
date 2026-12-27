@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { formatSessionTime, formatSessionTimeTitle } from './format-session-time.js';
+import {
+  formatSessionTime,
+  formatSessionTimeTitle,
+  resolveSessionTimeDate,
+} from './format-session-time.js';
 
 // 2026-09-13 是周日，便于断言「周X」分支。
 const NOW = new Date(2026, 8, 13, 15, 30, 0);
@@ -44,6 +48,15 @@ describe('formatSessionTime', () => {
     expect(formatSessionTime(null)).toBe('');
     expect(formatSessionTime(undefined)).toBe('');
     expect(formatSessionTime('not-a-date')).toBe('');
+  });
+
+  it('无时区后缀的 SQLite UTC 字符串按 UTC 解析（与 chat 列表一致）', () => {
+    expect(resolveSessionTimeDate('2026-09-13 09:05:00')?.getTime()).toBe(
+      Date.UTC(2026, 8, 13, 9, 5, 0),
+    );
+    expect(
+      formatSessionTime('2026-09-13 09:05:00', new Date(Date.UTC(2026, 8, 13, 9, 30, 0))),
+    ).toBe('25分钟前');
   });
 
   it('未来时间不产生负数文案', () => {

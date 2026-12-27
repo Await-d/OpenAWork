@@ -4,7 +4,7 @@ import { useSessions } from '../../../hooks/workspace/useSessions.js';
 import { useTeamSidebarSessions } from '../../../hooks/workspace/useTeamSidebarSessions.js';
 import { useUIStateStore } from '../../../stores/ui/uiState.js';
 import { toast } from '../../../components/common/feedback/ToastNotification.js';
-import { HomeWorkbenchHeader } from './HomeWorkbenchHeader.js';
+import { HomeWorkbenchHeader, HomeWorkbenchTopbar } from './HomeWorkbenchHeader.js';
 import { HomeWorkbenchColumns, HomeWorkbenchLoading } from './HomeWorkbenchColumns.js';
 import { HomeWorkbenchComposer } from './HomeWorkbenchComposer.js';
 import { HomeWorkbenchMinimap } from './HomeWorkbenchMinimap.js';
@@ -149,19 +149,22 @@ export default function HomeWorkbenchPage() {
   return (
     <section className="wb-home" aria-label="工作台首页">
       <div className="wb-scroll" ref={scrollRef}>
-        <HomeWorkbenchHeader
+        <HomeWorkbenchTopbar
           counts={filtered.counts}
-          filter={filter}
-          projectKey={projectKey}
-          projects={data.projects}
           search={search}
           searchInputRef={searchInputRef}
           onSearchChange={setSearch}
-          onFilterChange={setFilter}
-          onProjectChange={setProjectKey}
           onPendingClick={handlePendingClick}
         />
         <div className="wb-canvas">
+          <HomeWorkbenchHeader
+            counts={filtered.counts}
+            filter={filter}
+            projectKey={projectKey}
+            projects={data.projects}
+            onFilterChange={setFilter}
+            onProjectChange={setProjectKey}
+          />
           {loadError && hasAnyTasks ? (
             <div className="wb-error" role="alert">
               <div className="wb-error-copy">
