@@ -46,6 +46,7 @@ export interface HandoffRecord {
   failureReason: string | null;
   retryCount: number;
   idempotencyKey?: string | null;
+  clientRequestId?: string | null;
   paused?: boolean;
   pausedAt?: string | null;
   pausedByUserId?: string | null;
