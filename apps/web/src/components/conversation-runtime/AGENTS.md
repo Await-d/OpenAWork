@@ -20,6 +20,7 @@ conversation-runtime/
 ├── terminals/     终端（terminals-api / use-session-terminals）
 ├── attachments/   附件 / 检测（attachment-upload / dev-server-detect）
 └── views/         共享视图组件（scroll-bottom-button / stream-error-bar / session-run-state-bar / todo-bar /
+                   history-edit-dialog + history-edit-attachments + history-edit-inline-editor.css / retry-mode-dialog /
                    pinned-question-*：顶部「当前提问」固定条，判据在 pinned-question-geometry.ts（纯函数、零 DOM；
                    零锚点挂载时用宿主 resolveMessageOrder 走「已遮住行→其前最近一轮」兜底），
                    测量与跳转在 use-pinned-question-turn.ts，挂载壳是 chat-pinned-question-layer.tsx）
@@ -31,7 +32,7 @@ conversation-runtime/
 - ❌ **禁止** import `pages/team/conversation/**`（产品装配层）
 - ❌ **禁止** import `pages/team/runtime/**`（team 业务壳）
 - ✅ **允许** import `@openAwork/*`（平台层）、React、本目录内其他模块
-- ⚠️ **type-only** 例外：可保留对 `pages/dialogue-mode.ts` 的 type 引用（DialogueMode 是普适 string union）
+- ⚠️ **utils/chat** 共享纯逻辑（如 `DialogueMode`）可引，禁止反向依赖产品 pages
 - ⚠️ **utils 例外**：可引 `utils/pending-permission-state`、`utils/chat-session-defaults` 等纯 utils
 
 ## 不变量（改动前必读）

@@ -59,7 +59,7 @@ import type {
 } from '../../../components/conversation-runtime/session/session-runtime.js';
 import type { ChatBackendUsageSnapshot } from '../../../components/conversation-runtime/stream/stream-usage.js';
 import type { StreamingThinkingBlock } from '../../../components/conversation-runtime/stream/streaming-thinking.js';
-import type { DialogueMode } from '../mode/dialogue-mode.js';
+import type { DialogueMode } from '../../../utils/chat/dialogue-mode.js';
 import type { ReasoningEffort } from '../../../components/conversation-runtime/messages/support.js';
 import {
   loadSavedChatSessionDefaults,

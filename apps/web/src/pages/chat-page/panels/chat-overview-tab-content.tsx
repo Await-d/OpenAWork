@@ -25,7 +25,7 @@ import type {
   ChatMessage,
   WorkspaceFileMentionItem,
 } from '../../../components/conversation-runtime/messages/support.js';
-import type { DialogueMode } from '../mode/dialogue-mode.js';
+import type { DialogueMode } from '../../../utils/chat/dialogue-mode.js';
 
 /** 概览行的简写文案；与顶栏的 `DIALOGUE_MODE_OPTIONS` 标签刻意不同（这里更短）。 */
 const DIALOGUE_MODE_LABELS: Record<DialogueMode, string> = {

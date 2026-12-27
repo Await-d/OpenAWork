@@ -167,6 +167,17 @@ describe('clearResolvedPendingPermissionFromMessage', () => {
     expect(cleared?.parts?.[1]).toBe(message.parts?.[2]);
     expect(parseAssistantTraceContent(cleared?.content ?? '')?.toolCalls).toHaveLength(1);
   });
+
+  it('清理待审批标记时一并清掉 tool_permission 停止原因', () => {
+    const message: ChatMessage = {
+      ...buildTraceMessage([PENDING_TOOL_CALL]),
+      stopReason: 'tool_permission',
+    };
+    const cleared = clearResolvedPendingPermissionFromMessage(message, 'req-1');
+
+    expect(cleared).not.toBeNull();
+    expect(cleared?.stopReason).toBeUndefined();
+  });
 });
 
 describe('applyPermissionDecisionToLocalAssistantMessages', () => {
@@ -210,6 +221,24 @@ describe('applyPermissionDecisionToLocalAssistantMessages', () => {
     expect(toolCall?.isError).toBe(false);
     expect(toolCall?.output).toBeUndefined();
     expect(toolCall).not.toHaveProperty('pendingPermissionRequestId');
+  });
+
+  it('批准后清掉消息上的 tool_permission 停止原因（否则界面一直显示等待权限）', () => {
+    const messages: ChatMessage[] = [
+      { ...buildTraceMessage([PENDING_TOOL_CALL]), stopReason: 'tool_permission' },
+    ];
+    const next = applyPermissionDecisionToLocalAssistantMessages(messages, 'req-1', 'session');
+
+    expect(next[0]?.stopReason).toBeUndefined();
+  });
+
+  it('其他停止原因不被误清', () => {
+    const messages: ChatMessage[] = [
+      { ...buildTraceMessage([PENDING_TOOL_CALL]), stopReason: 'max_tokens' },
+    ];
+    const next = applyPermissionDecisionToLocalAssistantMessages(messages, 'req-1', 'once');
+
+    expect(next[0]?.stopReason).toBe('max_tokens');
   });
 
   it('parts 同步更新为运行态且无关分片保持引用', () => {
@@ -333,6 +362,23 @@ describe('applyToolResultToLocalAssistantMessages', () => {
     const toolCall = parseAssistantTraceContent(next[0]?.content ?? '')?.toolCalls[0];
     expect(toolCall).toMatchObject({ status: 'completed', resumedAfterApproval: true });
     expect(toolCall).not.toHaveProperty('pendingPermissionRequestId');
+  });
+
+  it('续跑结果落定后清掉 tool_permission 停止原因', () => {
+    const message: ChatMessage = {
+      ...buildTraceMessage([PENDING_TOOL_CALL]),
+      stopReason: 'tool_permission',
+    };
+    const next = applyToolResultToLocalAssistantMessages(
+      [message],
+      toolResultEvent({
+        output: 'done',
+        pendingPermissionRequestId: 'req-1',
+        resumedAfterApproval: true,
+      }),
+    );
+
+    expect(next[0]?.stopReason).toBeUndefined();
   });
 
   it('无匹配 toolCallId 时返回原数组', () => {

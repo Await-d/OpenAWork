@@ -6,14 +6,14 @@ import { copyTextToClipboard } from '../../../components/layout/file-tree/file-t
 import {
   buildArtifactImageGallery,
   type ArtifactImageGallery,
-} from '../../artifacts/views/artifact-image-gallery.js';
-import { ArtifactPreviewSurface } from '../../artifacts/views/artifact-preview-surface.js';
+} from '../../../pages/artifacts/views/artifact-image-gallery.js';
+import { ArtifactPreviewSurface } from '../../../pages/artifacts/views/artifact-preview-surface.js';
 import {
   buildArtifactVirtualPath,
   canPreviewArtifact,
   formatArtifactTimestamp,
   formatArtifactTypeLabel,
-} from '../../artifacts/workspace/artifact-workbench-utils.js';
+} from '../../../pages/artifacts/workspace/artifact-workbench-utils.js';
 import {
   buildReviewPanelArtifactsWorkspaceHref,
   type ReviewPanelArtifactsState,

@@ -31,6 +31,7 @@ const startWorkDoneCommand: CommandDescriptor = {
   contexts: ['composer'],
   execution: 'server',
   action: { kind: 'submit_start_work_done_claim' },
+  hidden: true,
 };
 
 const startWorkReviewCommand: CommandDescriptor = {
@@ -40,6 +41,7 @@ const startWorkReviewCommand: CommandDescriptor = {
   contexts: ['composer'],
   execution: 'server',
   action: { kind: 'review_start_work_done_claim' },
+  hidden: true,
 };
 
 const compactCommand: CommandDescriptor = {
@@ -81,7 +83,7 @@ describe('server composer slash commands', () => {
     });
   });
 
-  it('把 start-work gate 命令转换成可展示的 composer slash 项', async () => {
+  it('start-work gate 命令可转换但作为隐藏指令不进入菜单候选', async () => {
     const directItem = createServerSlashCommandItem(startWorkDoneCommand);
     const menuItems = buildComposerSlashItems({
       commandDescriptors: startWorkGateCommands,
@@ -98,7 +100,7 @@ describe('server composer slash commands', () => {
       insertText: '/start-work-done ',
     });
     await expect(directItem.onSelect()).resolves.toBeUndefined();
-    expect(menuItems.map((item) => item.label)).toEqual(['/start-work-done', '/start-work-review']);
+    expect(menuItems).toEqual([]);
   });
 
   it('用用户输入的第一个 token 匹配 start-work gate server slash 命令', () => {

@@ -4,6 +4,11 @@ import type {
   StreamQuestionAskedChunk,
   StreamQuestionRepliedChunk,
 } from '@openAwork/shared';
+import {
+  isPermissionRequestLocallyResolved,
+  markPermissionRequestResolved,
+} from '../../../../utils/permission/permission-resolved-registry.js';
+import { isPermissionReplyAlreadyHandled } from '../../../../utils/permission/permission-reply.js';
 
 export type PendingInteractionEventLike =
   | StreamPermissionAskedChunk
@@ -63,6 +68,9 @@ export function handlePendingInteractionEvent(
   } = options;
 
   if (event.type === 'permission_asked') {
+    if (isPermissionRequestLocallyResolved(event.requestId)) {
+      return { handled: true, pausedForPermission, pausedForQuestion };
+    }
     if (token && isAutoAcceptEnabled(sessionId)) {
       void replyPermissionRequest({
         decision: 'once',
@@ -70,7 +78,10 @@ export function handlePendingInteractionEvent(
         requestId: event.requestId,
         sessionId,
         token,
-      }).catch(() => {
+      }).catch((error) => {
+        if (isPermissionReplyAlreadyHandled(error)) {
+          return;
+        }
         onPermissionAskedAutoReplyFallback(event);
       });
 
@@ -83,6 +94,7 @@ export function handlePendingInteractionEvent(
   }
 
   if (event.type === 'permission_replied') {
+    markPermissionRequestResolved(event.requestId);
     onPermissionReplied(event);
     refreshCurrentSession?.();
     return { handled: true, pausedForPermission, pausedForQuestion };

@@ -29,6 +29,7 @@ describe('naturalLanguageSummary — 管理类工具', () => {
     );
     expect(naturalLanguageSummary('memory_manage', { action: 'update' })).toBe('已更新了记忆');
     expect(naturalLanguageSummary('skill_manage', { action: 'install' })).toBe('已安装了技能');
+    expect(naturalLanguageSummary('skill_manage', { action: 'resync' })).toBe('已同步了技能');
     expect(naturalLanguageSummary('plugin_manage', { action: 'disable' })).toBe('已停用了插件');
     expect(naturalLanguageSummary('schedule_manage', { action: 'run' })).toBe('已运行了定时任务');
     expect(naturalLanguageSummary('agent_manage', { action: 'create' })).toBe('已创建了子代理');

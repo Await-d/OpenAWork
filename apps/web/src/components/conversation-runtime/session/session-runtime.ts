@@ -273,7 +273,9 @@ export function shouldPollSessionRuntime(options: {
     options.sessionStateStatus === 'paused' ||
     options.sessionStateStatus === 'running' ||
     hasActiveSessionTasks(options.sessionTasks) ||
-    options.pendingPermissions.some((permission) => permission.status === 'pending')
+    options.pendingPermissions.some(
+      (permission) => permission.status === 'pending' || permission.status === 'deciding',
+    )
   );
 }
 

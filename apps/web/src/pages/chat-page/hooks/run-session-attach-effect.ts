@@ -25,6 +25,7 @@ import {
   dismissPermissionEventMessage,
   hasActivePendingPermissionRequest,
   parseToolCallInputText,
+  reconcileSnapshotChatMessages,
   upsertPermissionEventMessage,
 } from '../../../components/conversation-runtime/messages/support.js';
 import type {
@@ -59,6 +60,7 @@ import {
   appendStreamingThinkingDelta,
   applyToolProgressToStreamingSegment,
   markStreamingReasoningSegmentEnded,
+  settleRunningToolSegments,
   upsertStreamingToolSegment,
 } from '../../../components/conversation-runtime/stream/streaming-segments.js';
 import {
@@ -95,7 +97,10 @@ import {
 } from '.././conversation/render/apply-stream-tool-event.js';
 import { buildAssistantTraceToolCalls } from '.././conversation/render/build-assistant-trace-tool-calls.js';
 import { buildStreamAssistantTrace } from '.././conversation/render/build-stream-assistant-trace.js';
-import { isImmediatelyRenderableStructuredContent } from '.././conversation/render/chat-page-utils.js';
+import {
+  isImmediatelyRenderableStructuredContent,
+  prepareSessionRecoveryState,
+} from '.././conversation/render/chat-page-utils.js';
 import type { LiveToolCallState } from '.././conversation/render/chat-page-utils.js';
 import { commitStreamingRound } from '.././conversation/render/commit-streaming-round.js';
 import { detectTerminalDevServer } from '.././conversation/render/detect-terminal-dev-server.js';
@@ -947,13 +952,60 @@ export function runSessionAttachEffect(deps: SessionAttachDeps): (() => void) | 
     return commitRoundIndex;
   };
 
+  /**
+   * 把本轮仍停在 `running` / `streaming` 的工具收口为终态（与主链路同口径）。
+   *
+   * 网关推进到下一轮 / 本轮正常收尾时，上一轮的工具不可能还在跑；仍停在运行中
+   * 只可能是 `tool_result` 丢失。收口后另发一次快照对账补回真实输出。
+   */
+  const settleLingeringRunningTools = (): boolean => {
+    let settled = false;
+    for (const [toolCallId, toolCall] of liveToolCalls) {
+      if (toolCall.status !== 'streaming') continue;
+      if (toolCall.pendingPermissionRequestId !== undefined) continue;
+      liveToolCalls.set(toolCallId, {
+        ...toolCall,
+        status: toolCall.isError === true ? 'error' : 'completed',
+        completedAt: toolCall.completedAt ?? Date.now(),
+      });
+      settled = true;
+    }
+    const nextSegments = settleRunningToolSegments(accumulatedSegments);
+    if (nextSegments !== accumulatedSegments) {
+      accumulatedSegments = nextSegments;
+      settled = true;
+    }
+    return settled;
+  };
+
+  /**
+   * 补回丢失的结果：只读拉一次 recovery 快照并合流消息。
+   *
+   * 不走 `loadCurrentSessionSnapshot`：它会同步全局恢复态并成为 attach effect 的
+   * 依赖，流式期间触发会重跑 attach、冲掉当前实时分段。
+   */
+  const backfillMissedToolResults = () => {
+    if (!token) return;
+    void createSessionsClient(gatewayUrl)
+      .getRecovery(token, sid, { messageLimit: INITIAL_TURN_LIMIT })
+      .then((recovery) => {
+        if (!isCurrentSessionRequest(sid, attachSessionViewEpoch)) return;
+        const prepared = prepareSessionRecoveryState(recovery);
+        setMessages((previous) =>
+          reconcileSnapshotChatMessages(previous, prepared.normalizedMessages),
+        );
+      })
+      .catch(() => undefined);
+  };
+
   /** attach 链路上与主链路等价的网关驱动轮次边界（见 `closeRoundIfGatewayAdvanced`）。 */
   const closeRoundIfGatewayAdvanced = (options?: { gatewayOnly?: boolean }) => {
+    const gatewayAdvanced = hasGatewayAdvancedRound({
+      currentRoundIndex,
+      lastCompletedRound: lastCompletedRoundIndex,
+    });
     const boundary = options?.gatewayOnly
-      ? hasGatewayAdvancedRound({
-          currentRoundIndex,
-          lastCompletedRound: lastCompletedRoundIndex,
-        })
+      ? gatewayAdvanced
       : shouldStartNewRound({
           currentRoundIndex,
           lastCompletedRound: lastCompletedRoundIndex,
@@ -962,6 +1014,7 @@ export function runSessionAttachEffect(deps: SessionAttachDeps): (() => void) | 
     if (!boundary) {
       return;
     }
+    const settledLingeringTools = gatewayAdvanced ? settleLingeringRunningTools() : false;
     const boundaryAt = Date.now();
     // 必须用**实际提交**的轮次号推进，而不是推进 `currentRoundIndex`：
     // `closeCurrentAttachRoundIntoMessage` 内部走 `resolveCommitRoundIndex()`
@@ -969,6 +1022,9 @@ export function runSessionAttachEffect(deps: SessionAttachDeps): (() => void) | 
     // 提交号可能大于 `currentRoundIndex`。按后者推进会让下一轮取到历史里
     // **已存在**的号，那条消息随即在去重时被当成同一回合顶掉。
     const committedRoundIndex = closeCurrentAttachRoundIntoMessage(boundaryAt);
+    if (settledLingeringTools) {
+      backfillMissedToolResults();
+    }
     setActiveStreamRoundStartedAt(boundaryAt);
     currentRoundIndex = resolveNextRoundIndex({
       currentRoundIndex: committedRoundIndex ?? currentRoundIndex,
@@ -1640,6 +1696,13 @@ export function runSessionAttachEffect(deps: SessionAttachDeps): (() => void) | 
             : resolvedStopReason === 'error'
               ? 'error'
               : 'completed';
+          if (
+            messageStatus === 'completed' &&
+            !isPausedForPermission &&
+            settleLingeringRunningTools()
+          ) {
+            backfillMissedToolResults();
+          }
           /**
            * **纯重放不提交（收尾出口）。**
            *

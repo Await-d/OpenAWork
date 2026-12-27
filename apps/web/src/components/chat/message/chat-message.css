@@ -5,6 +5,7 @@
 @import '../tool-call/css/batch.css';
 @import '../tool-call/css/run-code.css';
 @import '../tool-call/css/web-search.css';
+@import '../tool-call/css/team-instruction.css';
 @import '../tool-call/css/shared.css';
 @import '../tool-call/css/image-preview.css';
 @import '../tool-call/css/previews.css';
@@ -2639,6 +2640,31 @@
   font-weight: 500;
   letter-spacing: 0.02em;
   white-space: nowrap;
+}
+
+/* 交接事件卡在团队主会话里是连续的过程行：时间分隔条沿用普通消息的上下
+ * margin 时，相邻卡片之间会被撑到 40px 以上，看起来像断开了。这里保留时间
+ * 提示，但把它压成紧凑一行，让卡片间距回落到普通组间距。 */
+.chat-message-group[data-group-kind='handoff-event'] {
+  gap: 0;
+}
+
+/* 画布右侧对话面板（`.team-chat-dock`）会把普通消息行加回 8px 上下 padding；
+ * 交接卡自身已有内边距，这里保持清零，避免两套 padding 叠加。 */
+.chat-message-group[data-group-kind='handoff-event'] .chat-message-row--notice {
+  padding: 0;
+}
+
+.chat-message-group[data-group-kind='handoff-event'] .chat-time-divider {
+  margin: 0 0 2px;
+  gap: 8px;
+  padding: 0 4px;
+}
+
+.chat-message-group[data-group-kind='handoff-event'] .chat-time-divider-label {
+  padding: 0 8px;
+  font-size: 10px;
+  line-height: 1.4;
 }
 
 /* ── Hover popover for inline path references ────────────────────────

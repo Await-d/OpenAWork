@@ -14,7 +14,11 @@ import { act, render } from '@testing-library/react';
 import { useRef } from 'react';
 import type { RunEvent } from '@openAwork/shared';
 import type { RecoveredActiveAssistantStream } from '../../../../components/conversation-runtime/stream/stream-recovery.js';
-import type { Session, SessionRecoveryReadModel } from '@openAwork/web-client';
+import type {
+  PendingPermissionRequest,
+  Session,
+  SessionRecoveryReadModel,
+} from '@openAwork/web-client';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const getRecovery = vi.fn();
@@ -52,6 +56,7 @@ function makeRecovery(input: {
   lastSeq: number;
   runEventCursor?: number | null;
   runEvents: RunEvent[];
+  pendingPermissions?: PendingPermissionRequest[];
 }): SessionRecoveryReadModel {
   return {
     activeStream: {
@@ -62,7 +67,7 @@ function makeRecovery(input: {
       startedAtMs: 0,
     },
     children: [],
-    pendingPermissions: [],
+    pendingPermissions: input.pendingPermissions ?? [],
     pendingQuestions: [],
     ratings: [],
     runEventCursor: input.runEventCursor ?? null,
@@ -70,6 +75,28 @@ function makeRecovery(input: {
     tasks: [],
     todoLanes: { main: [], temp: [] },
   };
+}
+
+function makePendingPermission(requestId: string): PendingPermissionRequest {
+  return {
+    requestId,
+    sessionId: SESSION_ID,
+    toolName: 'bash',
+    scope: 'ls -la',
+    reason: '需要执行工作区命令',
+    riskLevel: 'medium',
+    previewAction: 'ls -la',
+    status: 'pending',
+    createdAt: '2026-12-25T00:00:00.000Z',
+  };
+}
+
+function createDeferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
 }
 
 function createSetters() {
@@ -95,6 +122,9 @@ function createSetters() {
 
 function mountLoader() {
   const setters = createSetters();
+  const pendingPermissionsRef = {
+    current: [] as import('@openAwork/web-client').PendingPermissionRequest[],
+  };
   let loader: SessionSnapshotLoaderReturn | null = null;
 
   function Harness() {
@@ -104,14 +134,14 @@ function mountLoader() {
       'http://gateway.test',
       TOKEN,
       () => true,
-      { currentSessionViewRef, streamingRef },
+      { currentSessionViewRef, streamingRef, pendingPermissionsRef },
       setters,
     );
     return null;
   }
 
   render(<Harness />);
-  return { loader: loader as SessionSnapshotLoaderReturn | null, setters };
+  return { loader: loader as SessionSnapshotLoaderReturn | null, setters, pendingPermissionsRef };
 }
 
 function optionsOf(callIndex: number): Record<string, unknown> {
@@ -267,5 +297,79 @@ describe('useSessionSnapshotLoader 增量续读接线', () => {
     expect(getRecovery).toHaveBeenCalledTimes(2);
     expect(optionsOf(0)).not.toHaveProperty('runEventAfterSeq');
     expect(optionsOf(1)).not.toHaveProperty('runEventAfterSeq');
+  });
+
+  it('/recovery 旧快照不删除请求期间新到达的待审批权限', async () => {
+    const deferred = createDeferred<SessionRecoveryReadModel>();
+    getRecovery.mockReturnValueOnce(deferred.promise);
+    const { loader, setters, pendingPermissionsRef } = mountLoader();
+
+    const existing = makePendingPermission('perm-old');
+    const arrived = makePendingPermission('perm-new');
+    let pendingState: PendingPermissionRequest[] = [existing];
+    pendingPermissionsRef.current = pendingState;
+    setters.setPendingPermissions.mockImplementation((value: unknown) => {
+      pendingState =
+        typeof value === 'function'
+          ? (value as (prev: PendingPermissionRequest[]) => PendingPermissionRequest[])(
+              pendingState,
+            )
+          : (value as PendingPermissionRequest[]);
+      pendingPermissionsRef.current = pendingState;
+    });
+
+    const loading = loader?.loadCurrentSessionSnapshot(SESSION_ID, { messageLimit: 10 });
+    await Promise.resolve();
+    // 请求在途期间实时 permission_asked 到达（旧快照响应里没有它）。
+    pendingState = [existing, arrived];
+    pendingPermissionsRef.current = pendingState;
+    deferred.resolve(
+      makeRecovery({ clientRequestId: 'req-1', lastSeq: 1, runEvents: [], pendingPermissions: [] }),
+    );
+    await act(async () => {
+      await loading;
+    });
+
+    expect(pendingState.map((item) => item.requestId)).toEqual(['perm-new']);
+  });
+
+  it('/status 旧快照不删除请求期间新到达的待审批权限', async () => {
+    const deferred = createDeferred<unknown>();
+    getStatus.mockReturnValueOnce(deferred.promise);
+    const { loader, setters, pendingPermissionsRef } = mountLoader();
+
+    const existing = makePendingPermission('perm-old');
+    const arrived = makePendingPermission('perm-new');
+    let pendingState: PendingPermissionRequest[] = [existing];
+    pendingPermissionsRef.current = pendingState;
+    setters.setPendingPermissions.mockImplementation((value: unknown) => {
+      pendingState =
+        typeof value === 'function'
+          ? (value as (prev: PendingPermissionRequest[]) => PendingPermissionRequest[])(
+              pendingState,
+            )
+          : (value as PendingPermissionRequest[]);
+      pendingPermissionsRef.current = pendingState;
+    });
+
+    const loading = loader?.loadSessionRuntimeSnapshot(SESSION_ID);
+    await Promise.resolve();
+    pendingState = [existing, arrived];
+    pendingPermissionsRef.current = pendingState;
+    deferred.resolve({
+      activeStream: null,
+      children: [],
+      pendingPermissions: [],
+      pendingQuestions: [],
+      stateStatus: 'idle',
+      tasks: [],
+      todoLanes: { main: [], temp: [] },
+      runQueue: null,
+    });
+    await act(async () => {
+      await loading;
+    });
+
+    expect(pendingState.map((item) => item.requestId)).toEqual(['perm-new']);
   });
 });

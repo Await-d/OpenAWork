@@ -10,10 +10,27 @@ vi.mock('../cards/batch-tool-call-card.js', () => ({
   BatchToolCallCard: () => <div data-testid="batch-card" />,
 }));
 vi.mock('../cards/generate-image-tool-card.js', () => ({
-  GenerateImageToolCard: () => <div data-testid="generate-image-card" />,
+  GenerateImageToolCard: ({ input }: { input: Record<string, unknown> }) => (
+    <div
+      data-testid="generate-image-card"
+      data-prompt={typeof input.prompt === 'string' ? input.prompt : ''}
+    />
+  ),
 }));
 vi.mock('../cards/convert-media-tool-card.js', () => ({
-  ConvertMediaToolCard: () => <div data-testid="convert-media-card" />,
+  ConvertMediaToolCard: ({
+    input,
+    output,
+  }: {
+    input: Record<string, unknown>;
+    output?: unknown;
+  }) => (
+    <div
+      data-testid="convert-media-card"
+      data-target-format={typeof input.targetFormat === 'string' ? input.targetFormat : ''}
+      data-output={typeof output === 'string' ? output : ''}
+    />
+  ),
 }));
 vi.mock('../cards/generate-audio-tool-card.js', () => ({
   GenerateAudioToolCard: () => <div data-testid="generate-audio-card" />,
@@ -29,11 +46,28 @@ vi.mock('../cards/computer-use-tool-card.js', () => ({
 vi.mock('../cards/desktop-tool-card.js', () => ({
   DesktopToolCard: () => <div data-testid="desktop-tool-card" />,
 }));
+vi.mock('../cards/team-instruction-tool-card.js', () => ({
+  TeamInstructionToolCard: ({
+    toolName,
+    input,
+  }: {
+    toolName: string;
+    input: Record<string, unknown>;
+  }) => (
+    <div
+      data-testid="team-instruction-card"
+      data-tool-name={toolName}
+      data-text={typeof input.text === 'string' ? input.text : ''}
+    />
+  ),
+}));
 vi.mock('./inline-tool-call.js', () => ({
   InlineToolCall: () => <div data-testid="inline-tool-call" />,
 }));
 vi.mock('./block-tool-call.js', () => ({
-  BlockToolCall: () => <div data-testid="block-tool-call" />,
+  BlockToolCall: ({ toolName }: { toolName: string }) => (
+    <div data-testid="block-tool-call" data-tool-name={toolName} />
+  ),
 }));
 
 import { ToolCallDisplay } from './tool-call-display.js';
@@ -81,6 +115,21 @@ describe('ToolCallDisplay 路由', () => {
 
     expect(screen.getByTestId('inline-tool-call')).toBeTruthy();
     expect(screen.queryByTestId('block-tool-call')).toBeNull();
+  });
+
+  it('团队内置指令（reply_direct / dispatch_package 等）走 TeamInstructionToolCard', () => {
+    for (const [toolName, input] of [
+      ['reply_direct', { text: '你好' }],
+      ['dispatch_package', { taskId: 'T001', goal: '实现接口' }],
+      ['submit_execution_result', { taskId: 'T001', summary: '完成' }],
+      ['submit_review_report', { verdict: 'pass' }],
+    ] as const) {
+      render(<ToolCallDisplay toolName={toolName} input={input} status="completed" />);
+      const card = screen.getByTestId('team-instruction-card');
+      expect(card.getAttribute('data-tool-name')).toBe(toolName);
+      expect(screen.queryByTestId('block-tool-call')).toBeNull();
+      cleanup();
+    }
   });
 
   it('未登记的工具仍走 BlockToolCall 兜底', () => {
@@ -169,6 +218,86 @@ describe('ToolCallDisplay 路由', () => {
     render(<ToolCallDisplay toolName="desktop_control" input={{ action: 'screenshot' }} />);
     expect(screen.getByTestId('desktop-tool-card')).toBeTruthy();
     expect(screen.queryByTestId('block-tool-call')).toBeNull();
+  });
+});
+
+/**
+ * `tool_invoke` 的呈报名是外层工具名，但网关实际执行的是内层折叠工具。
+ * 路由层必须先把内层三件套解出来，否则折叠工具（媒体族 / computer_use / desktop…）
+ * 永远落到 BlockToolCall 的通用字段表：图片转出来没有预览、生图看不到图。
+ */
+describe('ToolCallDisplay 的 tool_invoke 归一', () => {
+  it('tool_invoke(convert_media) 走 ConvertMediaToolCard，并拿到内层入参与输出', () => {
+    render(
+      <ToolCallDisplay
+        toolName="tool_invoke"
+        input={{ tool: 'convert_media', arguments: { source: 'a.png', targetFormat: 'png' } }}
+        output={JSON.stringify({ success: true, artifactId: 'art-1', mimeType: 'image/png' })}
+        status="completed"
+      />,
+    );
+
+    const card = screen.getByTestId('convert-media-card');
+    expect(card.getAttribute('data-target-format')).toBe('png');
+    expect(card.getAttribute('data-output')).toContain('art-1');
+    expect(screen.queryByTestId('block-tool-call')).toBeNull();
+  });
+
+  it('tool_invoke(generate_image) 走 GenerateImageToolCard，提示词取自 arguments', () => {
+    render(
+      <ToolCallDisplay
+        toolName="tool_invoke"
+        input={{ tool: 'generate_image', arguments: { prompt: '一只猫' } }}
+        output={'{}'}
+        status="completed"
+      />,
+    );
+
+    expect(screen.getByTestId('generate-image-card').getAttribute('data-prompt')).toBe('一只猫');
+    expect(screen.queryByTestId('block-tool-call')).toBeNull();
+  });
+
+  it('arguments 是 JSON 字符串时同样解出内层入参', () => {
+    render(
+      <ToolCallDisplay
+        toolName="tool_invoke"
+        input={{ tool: 'convert_media', arguments: '{"source":"a.png","targetFormat":"webp"}' }}
+        output={'{}'}
+        status="completed"
+      />,
+    );
+
+    expect(screen.getByTestId('convert-media-card').getAttribute('data-target-format')).toBe(
+      'webp',
+    );
+  });
+
+  it('外层入参未收全（raw）仍先走骨架占位，不提前按内层渲染', () => {
+    const { container } = render(
+      <ToolCallDisplay
+        toolName="tool_invoke"
+        input={{ raw: '{"tool":"convert_media"' }}
+        status="running"
+      />,
+    );
+
+    expect(container.querySelector('.tool-call-pending')).not.toBeNull();
+    expect(screen.queryByTestId('convert-media-card')).toBeNull();
+  });
+
+  it('内层无专属卡片的折叠工具解出后仍交给 BlockToolCall，且工具名已归一', () => {
+    render(
+      <ToolCallDisplay
+        toolName="tool_invoke"
+        input={{ tool: 'session_list', arguments: {} }}
+        output={'[]'}
+        status="completed"
+      />,
+    );
+
+    expect(screen.getByTestId('block-tool-call').getAttribute('data-tool-name')).toBe(
+      'session_list',
+    );
   });
 });
 

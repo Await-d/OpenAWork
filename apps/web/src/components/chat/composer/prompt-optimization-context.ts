@@ -1,4 +1,4 @@
-import type { DialogueMode } from '../../../pages/chat-page/mode/dialogue-mode.js';
+import type { DialogueMode } from '../../../utils/chat/dialogue-mode.js';
 import type { ReasoningEffort } from '../../conversation-runtime/messages/support.js';
 import { formatReasoningEffortLabel } from './reasoning-effort-label.js';
 

@@ -125,7 +125,45 @@
 
 /* ── textarea ───────────────────────────────────────────────── */
 
+.composer-input-surface {
+  position: relative;
+}
+
+/* 输入框高亮层：与 textarea 完全重叠、只负责绘制 token 背景高亮。
+   textarea 文字仍保持可见（正常颜色 + 光标 / 选区 / 输入法组字都不受影响），
+   高亮层文字设为透明，仅让 token 背后的强调底色透出来。 */
+.composer-highlight-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  overflow: hidden;
+  pointer-events: none;
+  user-select: none;
+  color: transparent;
+  font-size: 13px;
+  font-family: inherit;
+  line-height: 1.6;
+  letter-spacing: normal;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  word-break: break-word;
+  transition:
+    font-size 220ms ease,
+    line-height 220ms ease;
+}
+
+.composer-slash-token-highlight {
+  color: transparent;
+  background: color-mix(in oklch, var(--accent) 16%, transparent);
+  border-radius: 5px;
+  box-shadow: inset 0 0 0 1px color-mix(in oklch, var(--accent) 32%, transparent);
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+}
+
 .chat-composer__textarea {
+  position: relative;
+  z-index: 1;
   width: 100%;
   /* 高度上限只有一份真相：这个变量。断点改它，
      use-composer-textarea-autosize.ts 读它，两边不会脱节。
@@ -148,6 +186,14 @@
     min-height 220ms ease,
     font-size 220ms ease,
     max-height 220ms ease;
+}
+
+/* 现代引擎（Chrome 123+ / Safari 26.2+ / Firefox 152+）由原生 field-sizing 接管高度；
+   JS 侧用 CSS.supports('field-sizing', 'content') 跳过内联 height，老引擎继续走量取。 */
+@supports (field-sizing: content) {
+  .chat-composer__textarea {
+    field-sizing: content;
+  }
 }
 
 /* ── 拖拽提示遮罩 ───────────────────────────────────────────── */
@@ -362,6 +408,11 @@
     /* 小屏纵向空间更贵：280px 在 375×667 上占掉四成屏高，
        输入框一长就看不见消息。 */
     --composer-textarea-max-height: 200px;
+  }
+
+  .composer-highlight-layer {
+    font-size: 12px !important;
+    line-height: 1.5 !important;
   }
 
   .chat-composer__right-slot {
@@ -1461,6 +1512,51 @@
   color: var(--warning);
 }
 
+/* @ 菜单头部的手动刷新按钮：与右侧 @query 徽标并排，加载中图标旋转并禁用。 */
+.composer-menu-refresh-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--fg-muted);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition:
+    color 150ms ease,
+    background 150ms ease,
+    border-color 150ms ease;
+}
+
+.composer-menu-refresh-btn:hover:not(:disabled) {
+  color: var(--fg-strong);
+  border-color: var(--border-emphasis);
+  background: var(--bg-raised);
+}
+
+.composer-menu-refresh-btn:active:not(:disabled) {
+  background: var(--bg-overlay);
+}
+
+.composer-menu-refresh-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 4px var(--accent-subtle);
+}
+
+.composer-menu-refresh-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.composer-menu-refresh-btn svg[data-refreshing='true'] {
+  animation: spin 0.7s linear infinite;
+}
+
 /* 审批档位触发器的窄屏收敛已并入文件上方的 520 / 420 断点块：
    同一断点分散在两处时，后定义的那份会静默压掉前一份（两者特异性相同），
    而这类规则失效没有任何报错，只有 375 屏上才看得出来。 */
@@ -1473,7 +1569,8 @@
   .composer-permission-trigger,
   .composer-permission-menu,
   .composer-permission-menu__item,
-  .composer-permission-menu__confirm-button {
+  .composer-permission-menu__confirm-button,
+  .composer-menu-refresh-btn {
     transition: none;
     animation: none;
   }

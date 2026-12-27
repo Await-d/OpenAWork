@@ -7,6 +7,7 @@ import type {
   ReasoningEffort,
   SlashCommandItem,
 } from '../../conversation-runtime/messages/support.js';
+import { splitComposerSlashHighlightSegments } from '../../conversation-runtime/messages/support.js';
 import type {
   PromptCandidate,
   PromptEvaluationResponse,
@@ -140,11 +141,18 @@ interface ChatComposerProps {
   showVoice: boolean;
   composerMenu: ComposerMenuState;
   slashCommandItems: SlashCommandItem[];
+  /**
+   * 输入框中需要高亮强调的斜杠 token（如 `/git-master`）。
+   * 由 `useUnifiedComposerState` 从完整斜杠目录导出；缺省不高亮。
+   */
+  slashHighlightTokens?: readonly string[];
   mentionItems: MentionItem[];
   /** 工作区是否已索引出文件；用于 @ 菜单区分「无文件」与「无匹配」。 */
   hasWorkspaceFiles?: boolean;
   mentionLoading?: boolean;
   mentionError?: string | null;
+  /** @ 菜单手动刷新工作区文件索引。 */
+  onRefreshMention?: () => void;
   textareaRef: React.RefObject<HTMLTextAreaElement | null>;
   fileInputRef: React.RefObject<HTMLInputElement | null>;
   agentOptions: Array<{ id: string; label: string }>;
@@ -288,10 +296,12 @@ export function ChatComposer({
   showVoice,
   composerMenu,
   slashCommandItems,
+  slashHighlightTokens = [],
   mentionItems,
   hasWorkspaceFiles = false,
   mentionLoading = false,
   mentionError = null,
+  onRefreshMention,
   textareaRef,
   fileInputRef,
   agentOptions,
@@ -372,8 +382,21 @@ export function ChatComposer({
 
   const composerListRef = useRef<HTMLDivElement | null>(null);
   const composerItemRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const highlightLayerRef = useRef<HTMLDivElement | null>(null);
 
   const currentItems = composerMenu?.type === 'slash' ? slashCommandItems : mentionItems;
+  const slashHighlightSegments = useMemo(
+    () =>
+      splitComposerSlashHighlightSegments(
+        input,
+        slashHighlightTokens,
+        composerMenu?.type === 'slash'
+          ? { start: composerMenu.start, end: composerMenu.end }
+          : null,
+      ),
+    [composerMenu, input, slashHighlightTokens],
+  );
+  const hasSlashHighlight = slashHighlightSegments.some((segment) => segment.highlighted);
   const lastEscapeKeyAtRef = useRef(0);
 
   const agentCycleList = useMemo(
@@ -395,7 +418,9 @@ export function ChatComposer({
   const messageOverHardLimit =
     messageHardLimit !== undefined && messageCharacterCount > messageHardLimit;
 
-  const slashIncludesWorkspaceCatalog = slashCommandItems.some((item) => item.source !== 'command');
+  const slashIncludesWorkspaceCatalog = slashCommandItems.some(
+    (item) => item.source !== 'command' && item.source !== 'quick',
+  );
   const canSubmit = imageGenerationMode
     ? input.trim().length > 0 || pasteCollapsed !== null
     : input.trim().length > 0 || attachedFiles.length > 0 || pasteCollapsed !== null;
@@ -731,6 +756,7 @@ export function ChatComposer({
             hasWorkspaceFiles={hasWorkspaceFiles}
             mentionLoading={mentionLoading}
             mentionError={mentionError}
+            onRefreshMention={onRefreshMention}
           />
         )}
 
@@ -838,27 +864,53 @@ export function ChatComposer({
                     onDiscard={clearPaste}
                   />
                 )}
-                <textarea
-                  className="chat-composer__textarea"
-                  ref={textareaRef}
-                  value={input}
-                  onChange={onInputChange}
-                  onSelect={onInputSelect}
-                  onPaste={wrappedOnPaste}
-                  onKeyDown={wrappedOnKeyDown}
-                  onFocus={composerPlaceholder.onFocus}
-                  onBlur={composerPlaceholder.onBlur}
-                  placeholder={composerPlaceholder.placeholder}
-                  aria-label="消息输入框"
-                  aria-keyshortcuts={composerKeyboardShortcuts}
-                  rows={3}
-                />
-                {/* 仅在接近上下文上限时提示，避免常驻噪音。 */}
-                {input.length > 0 && characterCount.tone !== 'normal' && (
-                  <span className={`composer-char-counter composer-char-${characterCount.tone}`}>
-                    {characterCount.label}
-                  </span>
-                )}
+                <div className="composer-input-surface">
+                  {hasSlashHighlight && (
+                    <div
+                      className="composer-highlight-layer"
+                      aria-hidden="true"
+                      ref={highlightLayerRef}
+                    >
+                      {slashHighlightSegments.map((segment, index) =>
+                        segment.highlighted ? (
+                          <span key={index} className="composer-slash-token-highlight">
+                            {segment.text}
+                          </span>
+                        ) : (
+                          <span key={index}>{segment.text}</span>
+                        ),
+                      )}
+                      {'\n'}
+                    </div>
+                  )}
+                  <textarea
+                    className="chat-composer__textarea"
+                    ref={textareaRef}
+                    value={input}
+                    onChange={onInputChange}
+                    onSelect={onInputSelect}
+                    onPaste={wrappedOnPaste}
+                    onKeyDown={wrappedOnKeyDown}
+                    onScroll={(e) => {
+                      const layer = highlightLayerRef.current;
+                      if (layer) {
+                        layer.scrollTop = e.currentTarget.scrollTop;
+                      }
+                    }}
+                    onFocus={composerPlaceholder.onFocus}
+                    onBlur={composerPlaceholder.onBlur}
+                    placeholder={composerPlaceholder.placeholder}
+                    aria-label="消息输入框"
+                    aria-keyshortcuts={composerKeyboardShortcuts}
+                    rows={3}
+                  />
+                  {/* 仅在接近上下文上限时提示，避免常驻噪音。 */}
+                  {input.length > 0 && characterCount.tone !== 'normal' && (
+                    <span className={`composer-char-counter composer-char-${characterCount.tone}`}>
+                      {characterCount.label}
+                    </span>
+                  )}
+                </div>
               </div>
 
               <ComposerThinkHint

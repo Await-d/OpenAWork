@@ -2,6 +2,8 @@ import type { SessionReviewCommentView } from '@openAwork/web-client';
 
 export interface ReviewPanelCommentListProps {
   readonly busy: boolean;
+  /** 是否允许把评论发送到会话（默认允许）；能力关闭时按钮置灰。 */
+  readonly canSend?: boolean;
   readonly comments: readonly SessionReviewCommentView[];
   readonly onDelete: (commentId: string) => void;
   readonly onReopen: (commentId: string) => void;
@@ -13,6 +15,7 @@ export interface ReviewPanelCommentListProps {
 
 export function ReviewPanelCommentList({
   busy,
+  canSend = true,
   comments,
   onDelete,
   onReopen,
@@ -36,7 +39,7 @@ export function ReviewPanelCommentList({
         {onSend !== undefined && (
           <button
             className="review-panel-comment-list__send"
-            disabled={busy || sending || openCount === 0}
+            disabled={busy || sending || openCount === 0 || !canSend}
             onClick={onSend}
             type="button"
           >

@@ -42,10 +42,24 @@ export interface UseReviewPanelFileActionsInput {
   readonly gatewayUrl: string;
   readonly groups: readonly ReviewPanelFileGroup[];
   readonly onRefetch: () => void;
+  /** 提交审查决定的实现；缺省走会话 owner 端点（Chat / Team owner）。 */
+  readonly reviewFileChange?: ReviewPanelReviewFileChange;
   readonly revision: number;
   readonly sessionId: string | null;
   readonly token: string | null;
 }
+
+/** 提交一条审查决定的实现（共享会话的 `operate` 权限走 shared 端点）。 */
+export type ReviewPanelReviewFileChange = (
+  token: string,
+  sessionId: string,
+  input: {
+    decision: SessionFileReviewDecision;
+    filePath: string;
+    forceConflicts?: boolean;
+    requestId: string;
+  },
+) => Promise<unknown>;
 
 export interface UseReviewPanelFileActionsResult {
   readonly acceptAll: () => void;
@@ -155,6 +169,7 @@ export function useReviewPanelFileActions({
   gatewayUrl,
   groups,
   onRefetch,
+  reviewFileChange,
   revision,
   sessionId,
   token,
@@ -222,7 +237,15 @@ export function useReviewPanelFileActions({
       }),
       onFinally: () => undefined,
       run: async () => {
-        await createSessionsClient(gatewayUrl).reviewFileChange(token, sessionId, {
+        const submit =
+          reviewFileChange ??
+          ((submitToken, submitSessionId, submitInput) =>
+            createSessionsClient(gatewayUrl).reviewFileChange(
+              submitToken,
+              submitSessionId,
+              submitInput,
+            ));
+        await submit(token, sessionId, {
           decision,
           filePath: target.filePath,
           requestId: target.requestId,

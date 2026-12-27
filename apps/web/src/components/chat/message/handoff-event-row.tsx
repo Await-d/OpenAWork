@@ -21,6 +21,15 @@ const STATE_LABEL: Record<ChatHandoffEventState, string> = {
   cancelled: '已取消',
 };
 
+const STATE_ICON: Record<ChatHandoffEventState, string> = {
+  pending: '○',
+  claimed: '◐',
+  running: '◔',
+  completed: '✅',
+  failed: '❌',
+  cancelled: '⊘',
+};
+
 const STATE_COLOR: Record<ChatHandoffEventState, string> = {
   pending: 'var(--warning)',
   claimed: 'var(--accent)',
@@ -31,11 +40,11 @@ const STATE_COLOR: Record<ChatHandoffEventState, string> = {
 };
 
 const ROW_STYLE: CSSProperties = {
-  display: 'grid',
-  gridTemplateColumns: '20px minmax(0, 1fr) auto',
+  display: 'flex',
   alignItems: 'center',
   gap: 8,
-  padding: '8px 10px',
+  minWidth: 0,
+  padding: '5px 10px',
   border: '1px solid color-mix(in srgb, var(--accent) 18%, transparent)',
   borderRadius: 8,
   background: 'color-mix(in srgb, var(--accent) 6%, transparent)',
@@ -43,21 +52,41 @@ const ROW_STYLE: CSSProperties = {
   lineHeight: 1.5,
 };
 
-const BODY_STYLE: CSSProperties = {
-  minWidth: 0,
+const ICON_STYLE: CSSProperties = {
+  flexShrink: 0,
+  width: 16,
+  textAlign: 'center',
+  fontSize: 13,
+  lineHeight: 1,
 };
 
-const TITLE_ROW_STYLE: CSSProperties = {
+const BODY_STYLE: CSSProperties = {
+  flex: 1,
+  minWidth: 0,
   display: 'flex',
   alignItems: 'baseline',
-  flexWrap: 'wrap',
   gap: 6,
+  whiteSpace: 'nowrap',
+  overflow: 'hidden',
+};
+
+const TITLE_STYLE: CSSProperties = {
+  flexShrink: 0,
+  color: 'var(--fg-strong)',
+  fontWeight: 600,
+};
+
+const STATE_STYLE: CSSProperties = {
+  flexShrink: 0,
+  fontWeight: 600,
 };
 
 const DETAIL_STYLE: CSSProperties = {
-  marginTop: 2,
-  whiteSpace: 'pre-wrap',
-  wordBreak: 'break-word',
+  flex: 1,
+  minWidth: 0,
+  overflow: 'hidden',
+  textOverflow: 'ellipsis',
+  whiteSpace: 'nowrap',
 };
 
 export function HandoffEventRow({ event }: { event: ChatHandoffEvent }): ReactElement {
@@ -78,25 +107,24 @@ export function HandoffEventRow({ event }: { event: ChatHandoffEvent }): ReactEl
         background: `color-mix(in srgb, ${color} 6%, transparent)`,
       }}
     >
-      <span aria-hidden="true" style={{ color, fontSize: 14, textAlign: 'center' }}>
-        ↗
+      <span aria-hidden="true" style={{ ...ICON_STYLE, color }}>
+        {STATE_ICON[event.state] ?? '•'}
       </span>
       <div style={BODY_STYLE}>
-        <div style={TITLE_ROW_STYLE}>
-          <strong style={{ color: 'var(--fg-strong)', fontWeight: 600 }}>
-            {event.fromLabel} → {event.toLabel}
-          </strong>
-          <span style={{ color, fontWeight: 600 }}>{label}</span>
-        </div>
+        <strong style={TITLE_STYLE}>
+          {event.fromLabel} → {event.toLabel}
+        </strong>
+        <span style={{ ...STATE_STYLE, color }}>{label}</span>
         {detail ? (
-          <div
+          <span
+            title={detail}
             style={{
               ...DETAIL_STYLE,
               color: event.state === 'failed' ? 'var(--danger)' : 'var(--fg-muted)',
             }}
           >
             {detail}
-          </div>
+          </span>
         ) : null}
       </div>
     </div>

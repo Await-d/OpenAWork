@@ -3,7 +3,7 @@ import type { SessionCheckpointFrameValue } from '@openAwork/web-client';
 import DialogueModeToggle from '../../../pages/chat-page/mode/DialogueModeToggle.js';
 import RunCodeToggle from '../../../pages/chat-page/mode/RunCodeToggle.js';
 import DialogueModeSwitchButton from '../../../pages/chat-page/mode/DialogueModeSwitchButton.js';
-import type { DialogueMode } from '../../../pages/chat-page/mode/dialogue-mode.js';
+import type { DialogueMode } from '../../../utils/chat/dialogue-mode.js';
 import type { ComposerPermissionMode } from '../composer/ComposerPermissionModeSelect.js';
 import {
   ChatTodoFloatingPanel,

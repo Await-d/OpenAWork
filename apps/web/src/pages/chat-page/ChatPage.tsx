@@ -1,7 +1,12 @@
 import { SubagentProgressProvider } from '../../components/chat/subagent-progress.js';
 import type { InputImageContent, SubagentNotice } from '@openAwork/shared';
 import type { AttachmentItem } from '@openAwork/shared-ui';
-import type { Session, SessionRunQueueState, SessionTask } from '@openAwork/web-client';
+import type {
+  PendingPermissionRequest,
+  Session,
+  SessionRunQueueState,
+  SessionTask,
+} from '@openAwork/web-client';
 import {
   createDispatchesClient,
   createQuestionsClient,
@@ -51,7 +56,7 @@ import { useChatSessionRuntimeView } from './hooks/use-chat-session-runtime-view
 import { useHistoryScrollAnchor } from './hooks/use-history-scroll-anchor.js';
 import { useRollbackDerivedCleanup } from './hooks/use-rollback-derived-cleanup.js';
 import { useMcpServerRetry } from './hooks/use-mcp-server-retry.js';
-import { useProviderFastMode } from './hooks/use-provider-fast-mode.js';
+import { useProviderFastMode } from '../../hooks/chat/useProviderFastMode.js';
 import { useRenderMessageActions } from './hooks/use-render-message-actions.js';
 import { useEnsureMessageVisible } from './hooks/use-ensure-message-visible.js';
 import { useSessionTurnIndex } from './hooks/use-session-turn-index.js';
@@ -194,13 +199,13 @@ import { useSessionHistoryLoader } from './conversation/snapshot/use-session-his
 import { useStaleRunningResync } from '../../components/conversation-runtime/session/use-stale-running-resync.js';
 
 import { useStreamAttachRetry } from '../../components/conversation-runtime/attach/use-stream-attach-retry.js';
-import { normalizeChatThinkingState } from './conversation/settings/resolve-chat-thinking-request.js';
+import { normalizeChatThinkingState } from '../../utils/chat/resolve-chat-thinking-request.js';
 import { createInitialChatRightPanelState, getToolCallCards } from './state/chat-stream-state.js';
 import {
   DIALOGUE_MODE_OPTIONS,
   type DialogueMode,
   getDefaultAgentForDialogueMode,
-} from './mode/dialogue-mode.js';
+} from '../../utils/chat/dialogue-mode.js';
 import { useDialogueModeSwitch } from './mode/use-dialogue-mode-switch.js';
 import { useDisplayPreferencesStore } from '../../stores/settings/display-preferences.js';
 
@@ -544,6 +549,15 @@ export default function ChatPage() {
     requestSessionListRefresh,
   });
   const devServerDetectedTerminalIdsRef = useRef<Set<string>>(new Set());
+  /**
+   * `pendingPermissions` 的 ref 镜像：供 `/status`、`/recovery` 快照在请求发起时
+   * 记录当时的待审批 id 集合，响应回来只移除「发起时就存在、响应里已消失」的条目，
+   * 避免旧快照清掉请求期间新到达的权限（浮窗一闪而过）。
+   */
+  const pendingPermissionsRef = useRef<PendingPermissionRequest[]>([]);
+  useEffect(() => {
+    pendingPermissionsRef.current = pendingPermissions;
+  }, [pendingPermissions]);
   const [isSessionSnapshotReady, setIsSessionSnapshotReady] = useState(false);
   const sessionMetadataDirtyRef = useRef(false);
   const draftThinkingOverrideRef = useRef(false);
@@ -658,12 +672,13 @@ export default function ChatPage() {
   // 精确对应(useWorkspace 内该方法为 useCallback,引用身份与原先完全一致)。
   const { searchFileIndex } = workspace;
   const searchMentionFiles = useMemo<MentionFileSearchFn>(
-    () => (query, signal) =>
+    () => (query, signal, options) =>
       fileBrowseRoot
         ? searchFileIndex(fileBrowseRoot, {
             query,
             limit: MENTION_SEARCH_LIMIT,
             signal,
+            ...(options?.refresh ? { refresh: true } : {}),
             // SSH 会话必须带上身份，网关才能解析远端工作区，否则 Windows 网关
             // 会直接拒绝 POSIX 路径。已有会话传当前会话 id（网关沿父会话链找
             // 连接）；草稿态尚无会话，只能传草稿选中的 SSH 连接 id。
@@ -1257,6 +1272,58 @@ export default function ChatPage() {
     devServerDetectedTerminalIdsRef.current = new Set();
   }, [currentSessionId, resetBrowserPreviewView]);
 
+  // ─── 会话结束 / 页面回到前台时的快照与差异刷新 ─────────────────────────
+  //
+  // 会话停止后不再有周期 recovery 轮询（只剩 15s 的 /status 轻量探测，不拉消息
+  // 与文件变更投影），而审查面板的刷新 revision 过去只在「本端流式从 true 变
+  // false」时自增。两条路径因此会停在旧数据上，只有整页刷新才恢复：
+  // 1. keep-alive 路由下离开 ChatPage 再切回（sessionId 未变，切换 effect 不重跑）；
+  // 2. 会话在别端 / attach 链路里结束（本端 streaming 从未由 true 转 false）。
+  // 这里统一补口：页面重新激活 / 浏览器标签回到前台时补拉一次当前会话快照并
+  // 递增审查 revision；会话状态从 running/paused 落到 idle 时同样递增 revision；
+  // 切换会话也递增（classic 布局的快照时间线按 revision 刷新）。
+  const previousPageActiveForRefreshRef = useRef(isPageActive);
+  useEffect(() => {
+    const wasActive = previousPageActiveForRefreshRef.current;
+    previousPageActiveForRefreshRef.current = isPageActive;
+    if (!isPageActive || wasActive) return;
+    if (!currentSessionId || !hasSessionToken || streamingRef.current) return;
+    setReviewRefreshRevision((revision) => revision + 1);
+    requestCurrentSessionRefresh(currentSessionId);
+  }, [currentSessionId, hasSessionToken, isPageActive, setReviewRefreshRevision, streamingRef]);
+
+  useEffect(() => {
+    if (!isPageActive || !currentSessionId || !hasSessionToken) return undefined;
+    if (typeof document === 'undefined') return undefined;
+    const handleVisibilityChange = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (streamingRef.current) return;
+      setReviewRefreshRevision((revision) => revision + 1);
+      requestCurrentSessionRefresh(currentSessionId);
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [currentSessionId, hasSessionToken, isPageActive, setReviewRefreshRevision, streamingRef]);
+
+  const previousSessionStateStatusForReviewRef = useRef(sessionStateStatus);
+  useEffect(() => {
+    const previousStatus = previousSessionStateStatusForReviewRef.current;
+    previousSessionStateStatusForReviewRef.current = sessionStateStatus;
+    if (previousStatus !== 'running' && previousStatus !== 'paused') return;
+    if (sessionStateStatus !== 'idle') return;
+    setReviewRefreshRevision((revision) => revision + 1);
+  }, [sessionStateStatus, setReviewRefreshRevision]);
+
+  const previousSessionIdForReviewRef = useRef<string | null>(currentSessionId);
+  useEffect(() => {
+    const previousSessionId = previousSessionIdForReviewRef.current;
+    previousSessionIdForReviewRef.current = currentSessionId;
+    if (previousSessionId === currentSessionId || !currentSessionId) return;
+    setReviewRefreshRevision((revision) => revision + 1);
+  }, [currentSessionId, setReviewRefreshRevision]);
+
   useEffect(() => {
     setFileTreeRootPath(effectiveWorkingDirectory ?? null);
   }, [effectiveWorkingDirectory, setFileTreeRootPath]);
@@ -1642,7 +1709,7 @@ export default function ChatPage() {
       gatewayUrl,
       token,
       isCurrentSessionView,
-      { currentSessionViewRef, streamingRef },
+      { currentSessionViewRef, streamingRef, pendingPermissionsRef },
       {
         setMessages,
         setMessageRatings,
@@ -4086,6 +4153,7 @@ export default function ChatPage() {
             contentArtifactCount={contentArtifactCount}
             contentArtifactCountStatus={contentArtifactCountStatus}
             currentSessionId={currentSessionId}
+            reviewRevision={reviewRefreshRevision}
             dialogueMode={dialogueModeLabel === null ? undefined : dialogueMode}
             effectiveWorkingDirectory={effectiveWorkingDirectory}
             effectiveContextMessageCount={effectiveContextMessageCount}

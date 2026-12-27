@@ -46,7 +46,7 @@ import {
   shouldSaveSessionViewCache,
 } from '.././conversation/snapshot/session-reload-transition.js';
 import type { SessionViewStreamingSnapshot } from '../conversation/snapshot/use-session-view-cache.js';
-import type { DialogueMode } from '.././mode/dialogue-mode.js';
+import type { DialogueMode } from '../../../utils/chat/dialogue-mode.js';
 import {
   createInitialChatRightPanelState,
   getToolCallCards,

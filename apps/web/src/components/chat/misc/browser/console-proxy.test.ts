@@ -102,6 +102,19 @@ describe('buildConsoleProxyScript', () => {
     expect(script).toContain('navigator.sendBeacon = newSendBeacon');
   });
 
+  it('同步 pushState / replaceState / popstate 与 hashchange 导航', () => {
+    expect(script).toContain("['pushState', 'replaceState'].forEach");
+    expect(script).toContain("window.addEventListener('popstate'");
+    expect(script).toContain("window.addEventListener('hashchange'");
+    expect(script).toContain('notify(method)');
+  });
+
+  it('把 target=_blank 和 window.open 转发为宿主新标签请求', () => {
+    expect(script).toContain("anchor.target !== '_blank'");
+    expect(script).toContain("type: 'oaw-open-tab'");
+    expect(script).toContain('window.open = function(url)');
+  });
+
   /**
    * 这条断言守的是一个**刻意的设计取舍**，不是实现细节。
    *

@@ -168,6 +168,30 @@ describe('BranchDrawer', () => {
     expect(props.onCreate).toHaveBeenCalledWith('feat/new');
   });
 
+  it('输入法组合态下 Enter 只确认候选词，不创建分支', () => {
+    const { props } = renderDrawer();
+    const input = screen.getByLabelText('新分支名');
+    fireEvent.change(input, { target: { value: 'feat/new' } });
+    fireEvent.keyDown(input, { key: 'Enter', isComposing: true });
+    expect(props.onCreate).not.toHaveBeenCalled();
+  });
+
+  it('keyCode 229 的 Enter 同样不创建分支（Chromium 候选词确认）', () => {
+    const { props } = renderDrawer();
+    const input = screen.getByLabelText('新分支名');
+    fireEvent.change(input, { target: { value: 'feat/new' } });
+    fireEvent.keyDown(input, { key: 'Process', keyCode: 229 });
+    expect(props.onCreate).not.toHaveBeenCalled();
+  });
+
+  it('普通 Enter 仍创建分支', () => {
+    const { props } = renderDrawer();
+    const input = screen.getByLabelText('新分支名');
+    fireEvent.change(input, { target: { value: 'feat/new' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(props.onCreate).toHaveBeenCalledWith('feat/new');
+  });
+
   it('与已有分支重名时不调用创建，并给出提示', () => {
     const { props } = renderDrawer();
     fireEvent.change(screen.getByLabelText('新分支名'), { target: { value: 'main' } });

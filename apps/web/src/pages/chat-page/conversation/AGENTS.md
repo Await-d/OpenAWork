@@ -1,6 +1,8 @@
 # chat-page/conversation · chat 端对话装配
 
-> chat 产品独占的对话视图 + state hook + chat-only chrome（history-edit / retry / image-edit-reference / queued composer 等）。
+> chat 产品独占的对话视图 + state hook + chat-only chrome（image-edit-reference / queued composer 等）。
+>
+> 共享对话框（`history-edit-dialog` / `retry-mode-dialog`，含 `history-edit-attachments` 与样式）已下沉到 `components/conversation-runtime/views/`（TB-007），chat / team 共用。
 
 ## 产权
 
@@ -35,17 +37,14 @@ chat-page/conversation/
 │   └── use-model-prices.ts
 ├── data/                                 数据加载
 │   └── use-chat-data-loaders.ts
-├── composer/                             composer 装配 / 队列
-│   ├── use-composer-callbacks.ts
-│   ├── use-composer-menu-items.ts
-│   ├── use-composer-queue.ts
-│   ├── queued-composer-state.ts
-│   ├── queued-composer-file-store.ts
-│   ├── composer-slash-items.ts
-│   └── server-command-item.ts
-└── views/                                chat-only 对话框
-    ├── history-edit-dialog.tsx
-    └── retry-mode-dialog.tsx
+└── composer/                             composer 装配 / 队列
+    ├── use-composer-callbacks.ts
+    ├── use-composer-menu-items.ts
+    ├── use-composer-queue.ts
+    ├── queued-composer-state.ts
+    ├── queued-composer-file-store.ts
+    ├── composer-slash-items.ts
+    └── server-command-item.ts
 ```
 
 ## 长内容折叠与虚拟列表不变量

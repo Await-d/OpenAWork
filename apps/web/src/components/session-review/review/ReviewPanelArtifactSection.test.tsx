@@ -12,7 +12,7 @@ import type {
 const toastMock = vi.hoisted(() => vi.fn());
 const copyTextToClipboardMock = vi.hoisted(() => vi.fn(() => Promise.resolve()));
 
-vi.mock('../../artifacts/views/artifact-preview-surface.js', () => ({
+vi.mock('../../../pages/artifacts/views/artifact-preview-surface.js', () => ({
   ArtifactPreviewSurface: (props: {
     readonly artifact: ArtifactRecord;
     readonly content: string;

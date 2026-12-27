@@ -21,8 +21,8 @@ import { createSessionMetadataSnapshot } from '.././conversation/render/chat-pag
 import { resolveModelSelectionSourceFromMetadata } from '.././conversation/settings/model-selection-source.js';
 import type { ModelSelectionSource } from '.././conversation/settings/model-selection-source.js';
 import { resolveEffectiveChatModelSelection } from '.././conversation/settings/resolve-effective-chat-model-selection.js';
-import { normalizeChatThinkingState } from '.././conversation/settings/resolve-chat-thinking-request.js';
-import type { ResolvedChatThinkingRequest } from '.././conversation/settings/resolve-chat-thinking-request.js';
+import { normalizeChatThinkingState } from '../../../utils/chat/resolve-chat-thinking-request.js';
+import type { ResolvedChatThinkingRequest } from '../../../utils/chat/resolve-chat-thinking-request.js';
 import { createSessionsClient } from '@openAwork/web-client';
 
 import type { Dispatch, MutableRefObject, RefObject, SetStateAction } from 'react';

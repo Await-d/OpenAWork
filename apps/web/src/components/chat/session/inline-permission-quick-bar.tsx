@@ -68,7 +68,7 @@ export interface InlinePermissionQuickBarProps {
   }>;
   resolveActions: ResolveInlinePermissionActionsFn;
   /**
-   * 紧凑模式：去掉为「对话气泡左侧头像列」预留的 40px 缩进。
+   * 紧凑模式：去掉为「对话气泡左侧头像列」预留的列骨架。
    * 卡片墙等窄容器（<280px）里必须开 —— 否则可用宽度被白白吃掉六分之一。
    */
   dense?: boolean;
@@ -81,14 +81,13 @@ export function InlinePermissionQuickBar({
 }: InlinePermissionQuickBarProps) {
   if (permissions.length === 0) return null;
 
-  return (
+  const list = (
     <div
       data-testid="inline-permission-quick-bar"
       style={{
         display: 'flex',
         flexDirection: 'column',
         gap: 5,
-        paddingLeft: dense ? 0 : 40,
       }}
     >
       {permissions.map((permission) => {
@@ -206,6 +205,22 @@ export function InlinePermissionQuickBar({
           </div>
         );
       })}
+    </div>
+  );
+
+  if (dense) {
+    return list;
+  }
+
+  // 复用消息行的列骨架（占位头像 + 同一条 flex gap），保证权限条与相邻消息的
+  // **内容列**左对齐；窄屏下 gap 收窄也自动跟随。写死 40px 缩进会在 ≤640px 或
+  // compact 布局下与消息正文错位。
+  return (
+    <div className="chat-message-row chat-message-row--notice" data-role="synthetic">
+      <div className="chat-message-avatar-frame" aria-hidden="true">
+        <div className="chat-message-avatar-spacer" />
+      </div>
+      <div className="chat-message-main">{list}</div>
     </div>
   );
 }

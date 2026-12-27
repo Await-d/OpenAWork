@@ -1157,3 +1157,156 @@ describe('ChatPage — 会话切换', () => {
     );
   });
 });
+
+describe('ChatPage — 页面重新激活与会话结束后的快照刷新', () => {
+  it('离开 ChatPage 再切回（keep-alive）时重新拉取当前会话快照', async () => {
+    let recovery = buildRecovery('session-a', {
+      messages: [{ content: SESSION_A_MESSAGE, id: 'msg-a-1', role: 'user' }],
+    });
+    getRecoveryMock.mockImplementation(async (_token: string, sessionId: string) => {
+      if (sessionId === 'session-a') return recovery;
+      return buildRecovery(sessionId, { messages: [] });
+    });
+    const router = createMemoryRouter(
+      [
+        {
+          element: <Layout />,
+          children: [
+            { path: '/chat/:sessionId?', element: <ChatPage /> },
+            { path: '/other', element: <div>other-page</div> },
+          ],
+        },
+      ],
+      { initialEntries: ['/chat/session-a'] },
+    );
+    render(<RouterProvider router={router} />);
+
+    await waitFor(
+      () => {
+        expect(readRenderedMessageGroupTexts().join('\n')).toContain(SESSION_A_MESSAGE);
+      },
+      { timeout: 5000 },
+    );
+
+    await switchToSession(router, '/other');
+    await waitFor(() => {
+      expect(screen.queryByText('other-page')).not.toBeNull();
+    });
+
+    recovery = buildRecovery('session-a', {
+      messages: [
+        { content: SESSION_A_MESSAGE, id: 'msg-a-1', role: 'user' },
+        { content: '切回后最新内容-9f2a', id: 'msg-a-2', role: 'assistant' },
+      ],
+    });
+
+    await switchToSession(router, '/chat/session-a');
+    await waitFor(
+      () => {
+        expect(readRenderedMessageGroupTexts().join('\n')).toContain('切回后最新内容-9f2a');
+      },
+      { timeout: 5000 },
+    );
+  });
+
+  it('attach 流收到事件后会话结束，最新快照仍会合入消息列表', async () => {
+    const active = (sessionId: string) => ({
+      clientRequestId: `request-${sessionId}`,
+      sessionId,
+      startedAtMs: 100,
+      lastSeq: 1,
+    });
+    let running = true;
+    getRecoveryMock.mockImplementation(async (_token: string, sessionId: string) => {
+      if (sessionId !== 'session-a') {
+        return buildRecovery(sessionId, { messages: [] });
+      }
+      const result = buildRecovery(sessionId, {
+        messages: [{ content: SESSION_A_MESSAGE, id: 'msg-a-1', role: 'user' }],
+      });
+      if (running) {
+        return {
+          ...result,
+          activeStream: active(sessionId),
+          session: { ...result.session, state_status: 'running' },
+        };
+      }
+      return {
+        ...result,
+        activeStream: null,
+        session: {
+          ...result.session,
+          state_status: 'idle',
+          messages: [
+            ...result.session.messages,
+            {
+              content: '结束后最新内容-9f2a',
+              createdAtMs: 1_700_000_500_000,
+              id: 'msg-a-final',
+              role: 'assistant',
+            },
+          ],
+        },
+      };
+    });
+    const defaultFetch = createFetchStub();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = readRequestUrl(input);
+        const match = url.match(/\/sessions\/([^/]+)\/stream\/active/);
+        if (match) {
+          return jsonResponse({ active: running ? active(match[1]!) : null });
+        }
+        return defaultFetch(input);
+      }),
+    );
+
+    renderChatPageAt('/chat/session-a');
+
+    await waitFor(
+      () => {
+        expect(readRenderedMessageGroupTexts().join('\n')).toContain(SESSION_A_MESSAGE);
+      },
+      { timeout: 5000 },
+    );
+    await waitFor(
+      () => {
+        expect(
+          InertEventSource.instances.some((source) =>
+            source.url.includes('/session-a/stream/attach'),
+          ),
+        ).toBe(true);
+      },
+      { timeout: 5000 },
+    );
+    const source = InertEventSource.instances.find((item) =>
+      item.url.includes('/session-a/stream/attach'),
+    )!;
+
+    await act(async () => {
+      source.onopen?.();
+      source.onmessage?.({
+        data: JSON.stringify({
+          aggregateType: 'run',
+          seq: 1,
+          payload: {
+            cursor: { seq: 1 },
+            event: { type: 'text_delta', delta: 'partial', eventId: 'A-1' },
+          },
+        }),
+      } as MessageEvent);
+    });
+    await act(async () => {
+      running = false;
+      source.onerror?.();
+    });
+
+    await waitFor(
+      () => {
+        expect(readRenderedMessageGroupTexts().join('\n')).toContain('结束后最新内容-9f2a');
+      },
+      { timeout: 5000 },
+    );
+  });
+});

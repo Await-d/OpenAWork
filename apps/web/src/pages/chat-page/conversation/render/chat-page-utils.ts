@@ -10,7 +10,7 @@ import type {
   ChatMessage,
   ReasoningEffort,
 } from '../../../../components/conversation-runtime/messages/support.js';
-import type { DialogueMode } from '../../mode/dialogue-mode.js';
+import type { DialogueMode } from '../../../../utils/chat/dialogue-mode.js';
 import type { ModelSelectionSource } from '../settings/model-selection-source.js';
 import type {
   SessionStateStatus,

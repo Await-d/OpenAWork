@@ -340,7 +340,9 @@ function reportEntryOrderDrift(
 
   orderDriftReportCount += 1;
   console.warn('[ChatRender] 历史消息相对顺序发生变化', {
-    hasPendingPermission: pendingPermissions.some((permission) => permission.status === 'pending'),
+    hasPendingPermission: pendingPermissions.some(
+      (permission) => permission.status === 'pending' || permission.status === 'deciding',
+    ),
     pendingRequestIds: pendingPermissions.map((permission) => permission.requestId),
     previous: previousIds,
     current: currentIds,
@@ -862,7 +864,7 @@ export function useChatRenderData(input: ChatRenderDataInput): ChatRenderDataRet
   const sanitizedHistoricalMessages = useMemo(() => {
     const activePendingPermissionIds = new Set(
       pendingPermissions
-        .filter((permission) => permission.status === 'pending')
+        .filter((permission) => permission.status === 'pending' || permission.status === 'deciding')
         .map((permission) => permission.requestId),
     );
     // 待审批集合的内容签名：只有它变化才需要重算「stale 权限清理」的结果。

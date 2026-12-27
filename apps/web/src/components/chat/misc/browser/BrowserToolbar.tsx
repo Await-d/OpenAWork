@@ -7,6 +7,7 @@
 
 import { useState, type CSSProperties, type KeyboardEvent, type ReactNode } from 'react';
 import { BrowserBookmarksDropdown, BrowserTabBar, NavButton } from './browser-chrome.js';
+import { BrowserShortcutHints } from './browser-shortcut-hints.js';
 import { TAB_LIMIT, type Bookmark, type BrowserTab } from './browser-storage.js';
 import {
   BROWSER_DEVICE_PRESETS,
@@ -15,7 +16,10 @@ import {
   stepBrowserZoom,
 } from './device-presets.js';
 import type { BrowserEngineCapability } from './hooks/use-engine-capability.js';
-import { browserPreviewShortcutTitle } from './hooks/use-browser-preview-shortcuts.js';
+import {
+  browserPreviewShortcutTitle,
+  type BrowserPreviewShortcutDescriptor,
+} from './hooks/use-browser-preview-shortcuts.js';
 import { BROWSER_QUALITY_PRESETS, resolveQualityPreset } from './quality-presets.js';
 
 interface BrowserToolbarProps {
@@ -83,6 +87,8 @@ interface BrowserToolbarProps {
   onZoomChange: (zoom: number) => void;
   /** Tauri 原生 webview 无法按 CSS 定设备尺寸：隐藏设备条，避免出现无效控件。 */
   devicePreviewEnabled?: boolean;
+  /** 已接线的预览快捷键：渲染为地址栏末尾的键盘图标浮层，空数组时不显示入口。 */
+  shortcuts?: readonly BrowserPreviewShortcutDescriptor[];
 }
 
 /**
@@ -149,6 +155,7 @@ export function BrowserToolbar({
   zoom,
   onZoomChange,
   devicePreviewEnabled = true,
+  shortcuts = [],
 }: BrowserToolbarProps) {
   const [pickHovered, setPickHovered] = useState(false);
   const [pickFocused, setPickFocused] = useState(false);
@@ -213,8 +220,8 @@ export function BrowserToolbar({
           <NavButton
             title={
               nativeRender
-                ? '原生渲染（流畅）：点击切回实时画面'
-                : '实时画面（调试）：点击切到原生渲染，操作更流畅'
+                ? '原生交互（iframe）：点击切换到 CDP 实时调试画面'
+                : 'CDP 实时调试画面：点击切回 iframe 原生交互'
             }
             active={nativeRender}
             onClick={onToggleNativeRender}
@@ -559,6 +566,7 @@ export function BrowserToolbar({
             </span>
           )}
         </button>
+        {shortcuts.length > 0 && <BrowserShortcutHints shortcuts={shortcuts} />}
       </div>
 
       {devicePreviewEnabled && (

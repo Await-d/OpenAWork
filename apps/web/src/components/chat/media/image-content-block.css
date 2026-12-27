@@ -1,0 +1,27 @@
+/*
+ * 图片内容块容器：与 GenerateImageDisplay 同一套观感（圆角卡片 + 透明棋盘底），
+ * 宽度上限对齐 audio / video 内容块，避免卡片内出现一条全宽大图。
+ */
+.image-content-block {
+  position: relative;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  max-width: 480px;
+  border-radius: 12px;
+  border: 1px solid var(--border-subtle);
+  background: repeating-conic-gradient(
+      color-mix(in oklch, var(--bg-base) 94%, var(--fg-muted)) 0% 25%,
+      transparent 0% 50%
+    )
+    50% / 16px 16px;
+  line-height: 0;
+}
+
+.image-content-block__size {
+  align-self: flex-end;
+  padding: 2px 8px 4px;
+  font-size: 10px;
+  line-height: 1.2;
+  color: var(--fg-muted);
+}

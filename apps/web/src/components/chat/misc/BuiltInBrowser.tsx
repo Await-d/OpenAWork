@@ -59,7 +59,6 @@ import {
   consumeBrowserOpenRequest,
   useBrowserOpenRequest,
 } from './browser/browser-open-request.js';
-import { BrowserShortcutHints } from './browser/browser-shortcut-hints.js';
 import { BrowserTabContextMenu } from './browser/BrowserTabContextMenu.js';
 import { BrowserToolbar } from './browser/BrowserToolbar.js';
 import { InstallBrowserProgress } from './browser/InstallBrowserProgress.js';
@@ -613,6 +612,18 @@ export function BuiltInBrowser({
           upsertNetworkExchange(exchange);
         }
       }
+      if (event.data && event.data.type === 'oaw-open-tab') {
+        const requestedUrl = typeof event.data.url === 'string' ? event.data.url : '';
+        try {
+          const parsedUrl = new URL(requestedUrl, window.location.href);
+          if (parsedUrl.protocol === 'http:' || parsedUrl.protocol === 'https:') {
+            openNewTab(parsedUrl.href);
+          }
+        } catch {
+          // 页面给出的无效地址不创建标签。
+        }
+        return;
+      }
       if (event.data && event.data.type === 'oaw-navigate') {
         const nextUrl = typeof event.data.url === 'string' ? event.data.url : '';
         const nextTitle = typeof event.data.title === 'string' ? event.data.title : '';
@@ -630,7 +641,7 @@ export function BuiltInBrowser({
     };
     window.addEventListener('message', handler);
     return () => window.removeEventListener('message', handler);
-  }, [appendLogToActiveTab, upsertNetworkExchange]);
+  }, [appendLogToActiveTab, openNewTab, upsertNetworkExchange]);
 
   useEffect(() => {
     if (!consoleOpen) return;
@@ -673,12 +684,14 @@ export function BuiltInBrowser({
   const [isTauri] = useState(isTauriEnv);
   /**
    * 渲染模式：
-   * - `false`：CDP 实时画面，地址 / 拾取 / 设备模拟全部可用，但每帧要经编码 → 传输
-   *   → 解码，帧率受链路限制；
-   * - `true`：原生 iframe 渲染，浏览器自己合成（60fps、输入零额外延迟），代价是
-   *   跨域页面的地址栏无法自动同步（浏览器不允许读取跨域 iframe 的 location）。
+   * - `false`：CDP 实时调试画面，提供远端拾取与跨域调试，但输入通过截图坐标回传；
+   * - `true`：iframe 原生交互，浏览器直接处理点击、选区、拖拽与输入；跨域页面地址
+   *   变化无法同步到地址栏（浏览器不允许读取跨域 iframe 的 location）。
+   * Web 默认 true；Tauri 下仍由 CDP 接管画面以保持显示与采集一致。
    */
-  const [nativeRender, setNativeRender] = useState<boolean>(loadNativeRenderPreference);
+  const [nativeRender, setNativeRender] = useState<boolean>(() =>
+    loadNativeRenderPreference(!isTauriEnv()),
+  );
   const setNativeRenderMode = useCallback((value: boolean) => {
     saveNativeRenderPreference(value);
     setNativeRender(value);
@@ -761,7 +774,7 @@ export function BuiltInBrowser({
     liveAvailable: liveEngineAvailable,
     liveScreencast: liveScreencastAvailable,
   });
-  /** 实时画面是否真的接管内容区（能力可用 **且** 用户没切到原生渲染）。 */
+  /** Web 端默认使用 iframe 原生交互；Tauri 默认保持 CDP，除非用户显式切换。 */
   const liveRendering = engineCapability.liveView && !nativeRender;
   const liveSession = liveWiring.session;
   const liveSubscribe = liveSession.subscribe;
@@ -1180,9 +1193,8 @@ export function BuiltInBrowser({
         zoom={zoom}
         onZoomChange={setZoom}
         devicePreviewEnabled={!isTauri || liveRendering}
+        shortcuts={hidden ? [] : previewShortcuts.active}
       />
-
-      {!hidden && <BrowserShortcutHints shortcuts={previewShortcuts.active} />}
 
       {liveWiring.unavailableHint !== null && (
         <div

@@ -164,6 +164,13 @@ export function runAttachReconnect(
     }
     // 收尾只清瞬时传输错误：持久化的轮次失败提示留给用户继续对话。
     setStreamError(preserveDurableStreamError);
+    // `streamingRef` 必须与 `streaming` 状态同步复位：`ensureAttachStateInitialized`
+    // 在收到过 attach 事件后会把它置 true，若这里只 `setStreaming(false)`，紧随其后
+    // 的 `loadCurrentSessionSnapshot` 会因 `streamingRef.current` 仍为 true 跳过消息
+    // 对账，后续轮询也会继续把流当成「仍在飞」而只打 `/status` —— 结果就是会话
+    // 结束后最新的消息与文件差异一直不出现，只能整页刷新。
+    streamingRef.current = false;
+    stoppingStreamRef.current = false;
     setStreaming(false);
     setStoppingStream(false);
     setSessionStateStatus('idle');

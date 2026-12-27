@@ -384,6 +384,33 @@ describe('BuiltInBrowser', () => {
     expect(screen.getByDisplayValue('http://localhost:5173/about')).toBeTruthy();
   });
 
+  it('iframe 的新窗口请求在内置浏览器中新建标签，并拒绝非网页协议', () => {
+    render(
+      <BuiltInBrowser workspacePath="E:\\01.Projects\\OpenAWork" previewUrl="https://a.test" />,
+    );
+
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          data: { type: 'oaw-open-tab', url: 'https://b.test/path' },
+        }),
+      );
+    });
+
+    expect(screen.getByDisplayValue('https://b.test/path')).toBeTruthy();
+    expect(screen.getAllByRole('tab')).toHaveLength(2);
+
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          data: { type: 'oaw-open-tab', url: 'javascript:alert(1)' },
+        }),
+      );
+    });
+
+    expect(screen.getAllByRole('tab')).toHaveLength(2);
+  });
+
   it('将已持久化的旧网关默认页迁移为空白页', () => {
     const workspacePath = 'E:\\01.Projects\\OpenAWork';
     localStorage.setItem(
@@ -708,7 +735,7 @@ describe('BuiltInBrowser', () => {
     expect(screen.queryByRole('button', { name: /安装调试浏览器/ })).toBeNull();
   });
 
-  it('工具栏控件的 title 与快捷键提示条共用 BROWSER_PREVIEW_SHORTCUTS，不会漂移', () => {
+  it('工具栏控件的 title 与快捷键浮层共用 BROWSER_PREVIEW_SHORTCUTS，不会漂移', () => {
     render(<BuiltInBrowser workspacePath="E:\\01.Projects\\OpenAWork" />);
 
     const controlTitles: ReadonlyArray<readonly [string, BrowserPreviewShortcutId]> = [
@@ -726,11 +753,18 @@ describe('BuiltInBrowser', () => {
       ).toBeTruthy();
     }
 
+    // 提示不再常驻占位：默认收起，点击键盘图标才展开浮层。
+    expect(screen.queryByTestId('browser-shortcut-hints')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '预览快捷键' }));
     const hints = screen.getByTestId('browser-shortcut-hints');
+    expect(hints.textContent).toContain('预览聚焦时可用');
     for (const shortcut of BROWSER_PREVIEW_SHORTCUTS) {
       expect(hints.textContent).toContain(shortcut.label);
       expect(hints.textContent).toContain(shortcut.combination);
     }
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByTestId('browser-shortcut-hints')).toBeNull();
   });
 
   it('根节点在 flex 宿主中可增长且允许收缩，避免内容区被 chrome 挤成 0', () => {
@@ -1047,6 +1081,7 @@ describe('BuiltInBrowser · 导航回报归属', () => {
   }
 
   async function mountLiveBrowser(): Promise<FakeLiveConnectionEntry> {
+    localStorage.setItem('openawork:builtin-browser:native-render:v3', '0');
     liveMocks.getStatus.mockResolvedValue(liveReadyStatus());
     useAuthStore.setState({ accessToken: 'live-token', gatewayUrl: 'http://gateway.test' });
     const connections = installFakeLiveConnections();
@@ -1155,6 +1190,7 @@ describe('BuiltInBrowser · 标签历史隔离（实时分支）', () => {
   }
 
   async function mountLiveBrowser(): Promise<FakeLiveConnectionEntry> {
+    localStorage.setItem('openawork:builtin-browser:native-render:v3', '0');
     liveMocks.getStatus.mockResolvedValue(liveReadyStatus());
     useAuthStore.setState({ accessToken: 'live-token', gatewayUrl: 'http://gateway.test' });
     const connections = installFakeLiveConnections();
@@ -1413,17 +1449,12 @@ describe('BuiltInBrowser · Tauri 原生窗口采集', () => {
   });
 
   /**
-   * 桌面端在实时引擎可用时由 CDP 实时画面接管，而不是继续用原生 webview。
-   *
-   * 上面那条用例只断言「不渲染 iframe」——但**原生 webview 分支同样不渲染 iframe**，
-   * 所以它区分不了两个分支。必须直接确认接管者就是实时画面本身（`aria-label`
-   * 是 `CdpLiveEngine` 的 surface）。
-   *
-   * 为什么这是硬契约：画面与采集必须是**同一份** DOM。原生 webview 与网关侧采集页
-   * 是两个独立页面实例，不共享 cookie / 登录态——用户会看到「窗口里一个页面、
-   * 控制台里另一个页面的日志」，这正是桌面端「采集不对」的根因。
+   * Web 端默认由 iframe 直接处理输入，CDP 实时画面留作显式调试模式。
+   * 这验证正常浏览器交互不再依赖截图坐标回传，同时切换仍然可用。
    */
-  it('实时引擎可用时由实时画面接管，不再走原生 webview 分支', async () => {
+  it('实时引擎可用时默认保留 iframe 原生交互，可显式切到 CDP 调试画面', async () => {
+    Reflect.deleteProperty(window, '__TAURI_INTERNALS__');
+    localStorage.removeItem('openawork:builtin-browser:native-render:v3');
     liveMocks.getStatus.mockResolvedValue({
       available: true,
       engine: 'chromium',
@@ -1439,6 +1470,11 @@ describe('BuiltInBrowser · Tauri 原生窗口采集', () => {
       />,
     );
 
+    await waitFor(() => expect(screen.getByTitle('内置浏览器')).toBeTruthy());
+    expect(screen.queryByLabelText('浏览器实时预览')).toBeNull();
+
+    const toggle = screen.getByTitle('原生交互（iframe）：点击切换到 CDP 实时调试画面');
+    fireEvent.click(toggle);
     await waitFor(() => expect(screen.getByLabelText('浏览器实时预览')).toBeTruthy());
   });
 });

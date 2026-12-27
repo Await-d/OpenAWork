@@ -25,6 +25,7 @@ import {
   matchClientSlashCommand,
   matchServerSlashCommand,
   parseToolCallInputText,
+  reconcileSnapshotChatMessages,
   sanitizeComposerPlainText,
   upsertPermissionEventMessage,
 } from '../../../components/conversation-runtime/messages/support.js';
@@ -47,6 +48,7 @@ import type { ChatBackendUsageSnapshot } from '../../../components/conversation-
 import {
   applyToolProgressToStreamingSegment,
   markStreamingReasoningSegmentEnded,
+  settleRunningToolSegments,
   upsertStreamingToolSegment,
 } from '../../../components/conversation-runtime/stream/streaming-segments.js';
 import {
@@ -74,7 +76,7 @@ import {
 } from '../../../utils/session/session-list-events.js';
 import { notifyQueuedMessageSendRejected } from '../../../utils/chat/composer-queue-events.js';
 import { useRunAcceptedStore } from '../../../stores/chat/run-accepted.js';
-import { prepareStandardChatSendInput } from '.././conversation/composer/prepare-standard-chat-send-input.js';
+import { prepareStandardChatSendInput } from '../../../utils/chat/prepare-standard-chat-send-input.js';
 import { deleteQueuedComposerFiles } from '.././conversation/composer/queued-composer-file-store.js';
 import { startStandardChatStream } from '.././conversation/composer/start-standard-chat-stream.js';
 import {
@@ -87,7 +89,10 @@ import {
   applyStreamToolResult,
 } from '.././conversation/render/apply-stream-tool-event.js';
 import { buildStreamAssistantTrace } from '.././conversation/render/build-stream-assistant-trace.js';
-import { isImmediatelyRenderableStructuredContent } from '.././conversation/render/chat-page-utils.js';
+import {
+  isImmediatelyRenderableStructuredContent,
+  prepareSessionRecoveryState,
+} from '.././conversation/render/chat-page-utils.js';
 import type { LiveToolCallState } from '.././conversation/render/chat-page-utils.js';
 import { commitStreamingRound } from '.././conversation/render/commit-streaming-round.js';
 import { detectTerminalDevServer } from '.././conversation/render/detect-terminal-dev-server.js';
@@ -96,11 +101,11 @@ import { handlePendingInteractionEvent } from '.././conversation/render/handle-p
 import type { ImageEditReferenceArtifact } from '.././conversation/render/image-edit-reference-artifacts.js';
 import { shouldSendExplicitStreamModelSelection } from '.././conversation/settings/model-selection-source.js';
 import type { ModelSelectionSource } from '.././conversation/settings/model-selection-source.js';
-import { resolveChatThinkingRequest } from '.././conversation/settings/resolve-chat-thinking-request.js';
+import { resolveChatThinkingRequest } from '../../../utils/chat/resolve-chat-thinking-request.js';
 import type { EnsuredSession } from './run-ensure-session.js';
 import { runPreStreamCommand } from './run-pre-stream-command.js';
 import type { SessionImageGenerationResponse } from '.././hooks/use-chat-image-generation.js';
-import type { DialogueMode } from '.././mode/dialogue-mode.js';
+import type { DialogueMode } from '../../../utils/chat/dialogue-mode.js';
 import {
   applyChatRightPanelChunk,
   applyChatRightPanelEvent,
@@ -125,6 +130,7 @@ import {
   createPendingPermissionRequestSnapshot,
   createClientErrorReporter,
   createRandomUuid,
+  createSessionsClient,
   dedupePendingPermissionRequests,
   isClientSyntheticStreamErrorCode,
 } from '@openAwork/web-client';
@@ -759,16 +765,71 @@ export async function runSendMessage(
   };
 
   /**
+   * 把本轮仍停在 `running` / `streaming` 的工具收口为终态。
+   *
+   * 仅在「网关已推进到下一轮」或「本轮正常结束」时调用：这两个时刻网关侧不可能
+   * 还有上一轮的工具在跑（新模型轮只在工具全部返回后才开始）。仍停在运行中只可能
+   * 是 `tool_result` 在传输 / 合并中丢失；不收口的话卡片会一直转圈（截图现场：
+   * `run_code` 子调用 4/4 完成但状态永久停在运行中），直到整轮请求结束后的对账或
+   * 刷新才恢复。
+   *
+   * 收口后另发一次快照对账把服务端的真实结果补回来（`onSnapshot` 绕过流式期间
+   * 跳过消息合并的守卫；`reconcileSnapshotChatMessages` 对工具分片是快照优先，
+   * 会带回 output 与终态）。
+   */
+  const settleLingeringRunningTools = (): boolean => {
+    let settled = false;
+    for (const [toolCallId, toolCall] of liveToolCalls) {
+      if (toolCall.status !== 'streaming') continue;
+      if (toolCall.pendingPermissionRequestId !== undefined) continue;
+      liveToolCalls.set(toolCallId, {
+        ...toolCall,
+        status: toolCall.isError === true ? 'error' : 'completed',
+        completedAt: toolCall.completedAt ?? Date.now(),
+      });
+      settled = true;
+    }
+    const nextSegments = settleRunningToolSegments(accumulatedSegments);
+    if (nextSegments !== accumulatedSegments) {
+      accumulatedSegments = nextSegments;
+      settled = true;
+    }
+    return settled;
+  };
+
+  /**
+   * 补回丢失的结果：只读拉一次 recovery 快照并合流消息。
+   *
+   * 不走 `loadCurrentSessionSnapshot`：那条路径会同步全局恢复态
+   * （`recoveredStreamSnapshot` 等），而它正是 attach effect 的依赖 —— 流式期间
+   * 触发会把 attach 重跑一遍、冲掉当前实时分段。
+   */
+  const backfillMissedToolResults = () => {
+    if (!token) return;
+    void createSessionsClient(gatewayUrl)
+      .getRecovery(token, sid, { messageLimit: INITIAL_TURN_LIMIT })
+      .then((recovery) => {
+        if (activeSessionRef.current !== sid) return;
+        const prepared = prepareSessionRecoveryState(recovery);
+        setMessages((previous) =>
+          reconcileSnapshotChatMessages(previous, prepared.normalizedMessages),
+        );
+      })
+      .catch(() => undefined);
+  };
+
+  /**
    * 网关切到下一轮时提交当前轮。必须在追加新内容之前调用（轮次边界只有在新一轮
    * 内容到达时才能观察到），且不能在 `usage` 事件上调用——本轮的工具结果在这之后
    * 才会到达，必须仍落在本轮消息里。
    */
   const closeRoundIfGatewayAdvanced = (options?: { gatewayOnly?: boolean }) => {
+    const gatewayAdvanced = hasGatewayAdvancedRound({
+      currentRoundIndex,
+      lastCompletedRound: lastCompletedRoundIndex,
+    });
     const boundary = options?.gatewayOnly
-      ? hasGatewayAdvancedRound({
-          currentRoundIndex,
-          lastCompletedRound: lastCompletedRoundIndex,
-        })
+      ? gatewayAdvanced
       : shouldStartNewRound({
           currentRoundIndex,
           lastCompletedRound: lastCompletedRoundIndex,
@@ -777,6 +838,9 @@ export async function runSendMessage(
     if (!boundary) {
       return;
     }
+    // 网关已推进到下一轮 ⇒ 上一轮的工具必然已结束；仍停在运行中的只可能是结果
+    // 事件丢失，先收口再提交，避免把运行中卡片钉进历史消息。
+    const settledLingeringTools = gatewayAdvanced ? settleLingeringRunningTools() : false;
     const boundaryAt = Date.now();
     // 提交失败（本轮无内容）时**也要**推进，而且不需要看返回值：
     // `closeCurrentStreamingRoundIntoMessage` 返回的就是提交前的 `currentRoundIndex`，
@@ -785,6 +849,9 @@ export async function runSendMessage(
     // 反过来「提交失败就不推进」会让本地落后于网关：下一轮内容与已落库的那一轮**同键**，
     // 在 `deduplicateOverlappingMessages` 里被当成同一回合并顶掉旧槽位。
     closeCurrentStreamingRoundIntoMessage(boundaryAt);
+    if (settledLingeringTools) {
+      backfillMissedToolResults();
+    }
     // 新一轮从这一刻开始，实时气泡的 createdAt 必须跟着轮次走。
     setActiveStreamRoundStartedAt(boundaryAt);
     currentRoundIndex = resolveNextRoundIndex({
@@ -1333,6 +1400,15 @@ export async function runSendMessage(
         : resolvedStopReason === 'error'
           ? 'error'
           : 'completed';
+      // 正常收尾（非取消 / 非错误）：本轮已结束，仍停在 running 的工具只能是结果
+      // 事件丢失。收口后再定稿，避免把永久转圈的卡片写进历史消息。
+      if (
+        messageStatus === 'completed' &&
+        resolvedStopReason !== 'tool_permission' &&
+        settleLingeringRunningTools()
+      ) {
+        backfillMissedToolResults();
+      }
       if (needsFinalRoundConfirmation) {
         // 空终轮不定稿：不写空的助手消息，改为下面向服务端有界确认。
       } else if (roundHasRenderableContent || !wasCancelled) {

@@ -1,13 +1,16 @@
 import { useEffect, useRef, useState } from 'react';
 import { createWorkspaceClient } from '@openAwork/web-client';
 import { useAuthStore } from '../../../stores/auth/auth.js';
-import { useUIStateStore, useWorkspaceReadIdentity } from '../../../stores/ui/uiState.js';
+import { useWorkspaceReadIdentity } from '../../../stores/ui/uiState.js';
 import type { WorkspaceReadIdentity } from '../../../stores/ui/uiState.js';
+import { useActiveWorkspaceRoot } from '../../../hooks/workspace/useActiveWorkspaceRoot.js';
 import {
   getFilePreviewKind,
   isNonTextPreviewKind,
   WORKSPACE_INDEX_CHANGED_EVENT,
 } from '../../../utils/file/file-preview.js';
+import { isPathWithinRoot } from '../../../utils/workspace-path.js';
+import { subscribeNotificationEvents } from '../../../stores/notification-events.js';
 import { describeFileReadError } from '../../../utils/file/file-too-large.js';
 import {
   buildPreviewReadAttempts,
@@ -79,23 +82,47 @@ export function invalidateFilePreviewCache(path: string): void {
 }
 
 /**
- * 让工作区索引变化（Agent 写盘 / 用户在编辑器里保存）能立即失效预览缓存。
+ * 让工作区索引变化（Agent 写盘 / 用户在编辑器里保存）与 `workspace.files.changed`
+ * 脏标记都能立即失效预览缓存，并递增 epoch 让已打开的浮层重拉内容。
  *
  * 此前 `invalidateFilePreviewCache` 全仓只被测试调用，生产环境没有任何路径会
- * 清缓存，只能等 TTL 到期。这里挂在窗口自定义事件上，由工作区索引轮询在检测
- * 到版本变化时派发。
+ * 清缓存，只能等 TTL 到期；且缓存清了也不会触发已经打开的浮层重渲染。
  */
-function useWorkspaceIndexInvalidation(): void {
+function useWorkspacePreviewInvalidation(workspaceRoot: string | null): number {
+  const [epoch, setEpoch] = useState(0);
+
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const handler = () => {
       clearAllFilePreviewCache();
+      setEpoch((current) => current + 1);
     };
     window.addEventListener(WORKSPACE_INDEX_CHANGED_EVENT, handler);
     return () => {
       window.removeEventListener(WORKSPACE_INDEX_CHANGED_EVENT, handler);
     };
   }, []);
+
+  useEffect(() => {
+    const unsubscribe = subscribeNotificationEvents({
+      onWorkspaceFilesChanged: (event) => {
+        if (
+          workspaceRoot !== null &&
+          !(
+            isPathWithinRoot(event.workspaceRoot, workspaceRoot) &&
+            isPathWithinRoot(workspaceRoot, event.workspaceRoot)
+          )
+        ) {
+          return;
+        }
+        clearAllFilePreviewCache();
+        setEpoch((current) => current + 1);
+      },
+    });
+    return unsubscribe;
+  }, [workspaceRoot]);
+
+  return epoch;
 }
 
 async function fetchFileContent(
@@ -116,7 +143,9 @@ async function fetchFileContent(
 
   const promise = (async () => {
     try {
-      const attempts = buildPreviewReadAttempts(workspaceRoot, identity);
+      const attempts = buildPreviewReadAttempts(workspaceRoot, identity, {
+        allowOutsideWorkspace: true,
+      });
       const data = await runWithReadIdentityFallback(attempts, (options) =>
         createWorkspaceClient(gatewayUrl).readFile(token, path, options),
       );
@@ -129,46 +158,6 @@ async function fetchFileContent(
   })();
   inflight.set(key, promise);
   return promise;
-}
-
-/**
- * Read the active workspace root that the preview read must be narrowed by.
- * Hook-shaped so the popover subscribes and re-resolves when the user
- * switches workspaces while a popover is open.
- *
- * **会话绑定的工作区优先于全局选中值。** `selectedWorkspacePath` 只是
- * 「侧栏当前选中」，切会话时不会跟着变；而预览的 `path` 来自**当前会话
- * 的转录**。拿全局选中值去收窄，只要用户曾为另一个项目点过侧栏，本会话
- * 工作区内的文件就会被网关判成越界并回 403
- * （`pathOutsideWorkspace`，2026-11-29 排障包 13 条 `/workspace/file` 403）。
- *
- * **`fileTreeRootPath` 不参与收窄。** 它是「文件树当前浏览到哪」，会随用户
- * 在另一个项目的文件树里点目录而变；把它当读取边界，会让本会话转录里的
- * 绝对路径被判越界。实测同一批文件在同一时段既有 200 又有 403，正是它在
- * `selectedWorkspacePath` 缺失时被拿来兜底的现场。没有可靠边界时**宁可不带**
- * `workspaceRoot`——网关会用自己的白名单 + 会话回退口径判定，不会误拒。
- *
- * `activeSessionWorkspace` 按 `sessionId` 相等判定，解析尚未落定时不命中，
- * 自动回落到既有顺序（选中 → 读取身份里的浏览根），因此不会出现
- * 「切会话后预览目标错乱」。
- */
-function useActiveWorkspaceRoot(): string | null {
-  const readIdentity = useWorkspaceReadIdentity();
-  const activeSessionWorkspace = useUIStateStore((s) => s.activeSessionWorkspace);
-  const selected = useUIStateStore((s) => s.selectedWorkspacePath);
-
-  if (
-    readIdentity.sessionId !== null &&
-    activeSessionWorkspace !== null &&
-    activeSessionWorkspace.sessionId === readIdentity.sessionId &&
-    activeSessionWorkspace.path !== null
-  ) {
-    return activeSessionWorkspace.path;
-  }
-
-  // Prefer the explicit selection (sidebar workspace switch). Never fall back
-  // to the file-tree browsing root: it may point at another project.
-  return selected ?? readIdentity.workspaceRoot ?? null;
 }
 
 export type FilePreviewState =
@@ -196,7 +185,7 @@ export function useFilePreview(path: string, line: number | null): FilePreviewSt
   const lastSuccessfulSnippetsRef = useRef<Map<string, FileSnippet>>(new Map());
   const currentResolvedPathRef = useRef<string>(path);
 
-  useWorkspaceIndexInvalidation();
+  const cacheEpoch = useWorkspacePreviewInvalidation(workspaceRoot);
 
   useEffect(() => {
     let cancelled = false;
@@ -266,7 +255,7 @@ export function useFilePreview(path: string, line: number | null): FilePreviewSt
     return () => {
       cancelled = true;
     };
-  }, [path, line, token, gatewayUrl, workspaceRoot, identity, retryTick]);
+  }, [path, line, token, gatewayUrl, workspaceRoot, identity, retryTick, cacheEpoch]);
 
   useEffect(() => {
     if (typeof window === 'undefined') {

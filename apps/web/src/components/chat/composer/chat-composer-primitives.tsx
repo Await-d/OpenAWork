@@ -1,7 +1,9 @@
 import React from 'react';
 import type { SlashCommandItem } from '../../conversation-runtime/messages/support.js';
 
-export function getSlashBadgeStyle(source: SlashCommandItem['source']): React.CSSProperties {
+export function getSlashBadgeStyle(
+  source: SlashCommandItem['source'] | 'other',
+): React.CSSProperties {
   switch (source) {
     case 'agent':
       return {

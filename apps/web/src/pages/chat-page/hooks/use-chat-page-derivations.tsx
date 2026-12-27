@@ -28,7 +28,7 @@ import { useBookmarkStore } from '../../../stores/chat/bookmarks.js';
 import type { RightPanelTabId } from '.././panels/right-panel-tabs.js';
 import type { ChatEditorPaneTab } from '.././hooks/use-chat-ui-state.js';
 import type { FusionChatLayoutState } from '.././layout/use-fusion-chat-layout.js';
-import type { DialogueMode } from '.././mode/dialogue-mode.js';
+import type { DialogueMode } from '../../../utils/chat/dialogue-mode.js';
 import type { FusionContextOverviewProps } from '.././panels/FusionContextTab.js';
 import type { ChatRightPanelState } from '.././state/chat-stream-state.js';
 import type { PendingPermissionRequest, SessionPermissionMode } from '@openAwork/shared';

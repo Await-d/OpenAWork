@@ -124,6 +124,7 @@ export function ReviewPanelFileList({
   onAcceptGroup,
   onRejectGroup,
   onSelectFilePath,
+  readOnly = false,
   selectedFile,
 }: {
   readonly actionsDisabled: boolean;
@@ -133,6 +134,8 @@ export function ReviewPanelFileList({
   readonly onAcceptGroup: (group: ReviewPanelFileGroup) => void;
   readonly onRejectGroup: (group: ReviewPanelFileGroup) => void;
   readonly onSelectFilePath: (filePath: string) => void;
+  /** 只读模式：行内审查操作全部禁用，并把原因写进 title。 */
+  readonly readOnly?: boolean;
   readonly selectedFile: SessionFileDiffEntry | null;
 }) {
   return (
@@ -162,14 +165,14 @@ export function ReviewPanelFileList({
                 />
                 <ReviewPanelFileRowActions
                   acceptDisabled={actionState.acceptDisabled}
-                  acceptTitle={actionState.acceptTitle}
-                  busy={actionsDisabled}
+                  acceptTitle={readOnly ? '只读' : actionState.acceptTitle}
+                  busy={actionsDisabled || readOnly}
                   file={group.merged}
                   onAccept={() => onAcceptGroup(group)}
                   onReject={() => onRejectGroup(group)}
                   pending={isGroupPending(group)}
                   rejectDisabled={actionState.rejectDisabled}
-                  rejectTitle={actionState.rejectTitle}
+                  rejectTitle={readOnly ? '只读' : actionState.rejectTitle}
                 />
               </li>
             );

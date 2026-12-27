@@ -4,6 +4,7 @@ import type {
   ComposerMenuState,
 } from '../../../../components/conversation-runtime/messages/support.js';
 import {
+  resolveComposerSlashTokenDeletion,
   sanitizeComposerPlainText,
   detectComposerTrigger,
 } from '../../../../components/conversation-runtime/messages/support.js';
@@ -19,6 +20,8 @@ export interface ComposerCallbacksOptions {
   setInput: (value: string | ((prev: string) => string)) => void;
   textareaRef: React.RefObject<HTMLTextAreaElement | null>;
   slashCommandItems: SlashCommandItem[];
+  /** 输入框中已识别的斜杠 token（供整体删除，与高亮共用同一份目录）。 */
+  slashTokens?: readonly string[];
   mentionItems: MentionItem[];
   stopCapability: string;
   streaming: boolean;
@@ -64,6 +67,7 @@ export function useComposerCallbacks(opts: ComposerCallbacksOptions): ComposerCa
     setInput,
     textareaRef,
     slashCommandItems,
+    slashTokens = [],
     mentionItems,
     stopCapability,
     streaming,
@@ -218,6 +222,31 @@ export function useComposerCallbacks(opts: ComposerCallbacksOptions): ComposerCa
       if (e.key === 'Escape') {
         e.preventDefault();
         setComposerMenu(null);
+        return;
+      }
+    }
+    // 高亮斜杠 token 按整体删除：菜单打开时仍按普通文本编辑（用户可能正在改查询词），
+    // 菜单关闭后 Backspace / Delete 一次移除整个 token 及其后紧跟的一个空格。
+    if (
+      (e.key === 'Backspace' || e.key === 'Delete') &&
+      !e.altKey &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.shiftKey &&
+      !e.nativeEvent.isComposing &&
+      !composerMenu &&
+      slashTokens.length > 0
+    ) {
+      const selectionStart = e.currentTarget.selectionStart ?? 0;
+      const selectionEnd = e.currentTarget.selectionEnd ?? selectionStart;
+      const deletion = resolveComposerSlashTokenDeletion(input, slashTokens, {
+        key: e.key,
+        selectionStart,
+        selectionEnd,
+      });
+      if (deletion) {
+        e.preventDefault();
+        replaceComposerToken(deletion.start, deletion.end, '');
         return;
       }
     }

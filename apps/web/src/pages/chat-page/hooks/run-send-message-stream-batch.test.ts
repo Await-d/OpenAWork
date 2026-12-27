@@ -503,6 +503,82 @@ describe('runSendMessage stream delta batching', () => {
     expect(oldParts).toMatchObject([{ type: 'text', text: 'first' }]);
   });
 
+  it('网关推进到下一轮时，仍停在运行中的工具在提交前收口为完成并触发快照补全', async () => {
+    const h = createHarness();
+    await h.start();
+    const callbacks = h.handlers();
+    callbacks.onThinkingDelta?.(reason('先查一下', '1'));
+    callbacks.onEvent?.({
+      type: 'tool_call_delta',
+      toolCallId: 'rc1',
+      toolName: 'run_code',
+      inputDelta: '{"code":"return 1;"}',
+    } as Parameters<NonNullable<Handlers['onEvent']>>[0]);
+    callbacks.onEvent?.({
+      type: 'usage',
+      round: 1,
+      inputTokens: 1,
+      outputTokens: 1,
+      totalTokens: 2,
+    } as Parameters<NonNullable<Handlers['onEvent']>>[0]);
+    callbacks.onEvent?.({
+      type: 'tool_progress',
+      toolCallId: 'rc1',
+      toolName: 'run_code',
+      subTools: [{ index: 0, tool: 'grep', status: 'completed', durationMs: 64 }],
+      completedCount: 1,
+      totalCount: 1,
+    } as Parameters<NonNullable<Handlers['onEvent']>>[0]);
+    // 注意：故意不投递 tool_result —— 模拟结果事件丢失。
+    callbacks.onThinkingDelta?.(reason('下一轮', '2'));
+
+    expect(h.assistants()).toHaveLength(1);
+    const toolPart = h.assistants()[0]?.parts?.find((part) => part.type === 'tool');
+    expect(toolPart).toMatchObject({ toolCallId: 'rc1', status: 'completed' });
+  });
+
+  it('正常收尾（end_turn）同样收口仍停在运行中的工具；取消收尾不收口', async () => {
+    const h = createHarness();
+    await h.start();
+    const callbacks = h.handlers();
+    callbacks.onEvent?.({
+      type: 'tool_call_delta',
+      toolCallId: 'rc1',
+      toolName: 'run_code',
+      inputDelta: '{"code":"return 1;"}',
+    } as Parameters<NonNullable<Handlers['onEvent']>>[0]);
+    callbacks.onEvent?.({
+      type: 'tool_progress',
+      toolCallId: 'rc1',
+      toolName: 'run_code',
+      subTools: [{ index: 0, tool: 'grep', status: 'completed', durationMs: 64 }],
+      completedCount: 1,
+      totalCount: 1,
+    } as Parameters<NonNullable<Handlers['onEvent']>>[0]);
+    callbacks.onDone?.('end_turn');
+    expect(h.assistants()).toHaveLength(1);
+    expect(h.assistants()[0]?.parts?.find((part) => part.type === 'tool')).toMatchObject({
+      toolCallId: 'rc1',
+      status: 'completed',
+    });
+
+    const cancelled = createHarness();
+    await cancelled.start();
+    const cancelledCallbacks = cancelled.handlers();
+    cancelledCallbacks.onEvent?.({
+      type: 'tool_call_delta',
+      toolCallId: 'rc2',
+      toolName: 'run_code',
+      inputDelta: '{"code":"return 2;"}',
+    } as Parameters<NonNullable<Handlers['onEvent']>>[0]);
+    cancelledCallbacks.onDone?.('cancelled');
+    expect(cancelled.assistants()).toHaveLength(1);
+    expect(cancelled.assistants()[0]?.parts?.find((part) => part.type === 'tool')).toMatchObject({
+      toolCallId: 'rc2',
+      status: 'running',
+    });
+  });
+
   it('ignores queued frames and late completion after a session switch', async () => {
     const h = createHarness();
     await h.start();

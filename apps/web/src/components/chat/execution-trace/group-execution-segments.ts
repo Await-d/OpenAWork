@@ -159,6 +159,16 @@ export interface ForcedVisibleOptions {
    * 一次工具报错就把整轮合并锁死（现场：「工具执行错误把合并搞没了、还折不起来」）。
    */
   includeFailures?: boolean;
+  /**
+   * 普通运行中项（`status === 'running'`）是否算必须可见。默认 `true`。
+   *
+   * 「简洁」档传 `false`：运行中的工具 / 事件由折叠头的「进行中」标签与活动摘要
+   * 呈现，**不再把整段撑开**——否则每次工具执行都会「运行中撑开 → 结算后折回一行」，
+   * 页面高度反复跳变（虚拟列表重排 + 滚动位置钳位/补位，现场：「执行操作突然撑开
+   * 页面，折叠后窗口跳动」）。用户点开折叠头仍能实时看到工具卡；
+   * 等待审批 / 等待回答（`paused` / `pendingPermissionRequestId`）不在此列，仍强制可见。
+   */
+  includeRunning?: boolean;
 }
 
 /** 单个工具调用是否处于「必须让用户立刻看到」的状态。 */
@@ -170,6 +180,7 @@ function requiresVisibleToolPart(
     toolName?: string;
   },
   includeFailures: boolean,
+  includeRunning: boolean,
 ): boolean {
   if (part.pendingPermissionRequestId) return true;
   // `status === 'failed'` 与 `isError` 是两个独立信号（前者来自调用生命周期、
@@ -185,7 +196,10 @@ function requiresVisibleToolPart(
    * 能走到本函数的 question 一定已结算。
    */
   if (part.toolName !== undefined && isQuestionToolName(part.toolName)) return true;
-  return part.status === 'running' || part.status === 'paused';
+  // 等待审批 / 等待回答是阻塞态：用户不点批准 / 不回答流程就走不下去，任何档位都要展开。
+  if (part.status === 'paused') return true;
+  // 普通运行中项：只有非「简洁」档强制展开；简洁档由折叠头「进行中」呈现。
+  return includeRunning && part.status === 'running';
 }
 
 /**
@@ -203,14 +217,20 @@ export function isForcedVisibleProcessItem(
   options?: ForcedVisibleOptions,
 ): boolean {
   const includeFailures = options?.includeFailures ?? true;
+  const includeRunning = options?.includeRunning ?? true;
   if (isCompactionEventItem(item)) return true;
-  if (item.type === 'tool-single') return requiresVisibleToolPart(item.part, includeFailures);
+  if (item.type === 'tool-single') {
+    return requiresVisibleToolPart(item.part, includeFailures, includeRunning);
+  }
   if (item.type === 'tool-group') {
-    return item.calls.some((call) => requiresVisibleToolPart(call, includeFailures));
+    return item.calls.some((call) =>
+      requiresVisibleToolPart(call, includeFailures, includeRunning),
+    );
   }
   if (item.type === 'event') {
     const status = readEventStatus(item.part.payload);
-    return status === 'running' || status === 'paused';
+    if (status === 'paused') return true;
+    return includeRunning && status === 'running';
   }
   return false;
 }

@@ -125,6 +125,9 @@ export function SnapshotRestoreConfirmDialog({
         justifyContent: 'center',
         zIndex: 75,
         padding: 20,
+        // 与 ModalShell 同口径：遮罩可整体滚动，内容再高也能滚到操作按钮。
+        overflowY: 'auto',
+        overscrollBehavior: 'contain',
       }}
     >
       <div
@@ -138,6 +141,14 @@ export function SnapshotRestoreConfirmDialog({
           display: 'flex',
           flexDirection: 'column',
           gap: 14,
+          // 小屏（尤其带浏览器工具栏的 375×600）上内容会超过视口：给高度上限 + 整体滚动，
+          // 否则底部「取消 / 继续」会被裁到屏幕外。内联只能写一个单位，用全平台可用的 vh。
+          maxHeight: 'calc(100vh - 40px)',
+          overflowY: 'auto',
+          overscrollBehavior: 'contain',
+          // auto margin：内容高于可视视口时归零、卡片回到顶部，否则 flex 居中会把顶部裁掉。
+          marginTop: 'auto',
+          marginBottom: 'auto',
         }}
       >
         {/* 标题 */}

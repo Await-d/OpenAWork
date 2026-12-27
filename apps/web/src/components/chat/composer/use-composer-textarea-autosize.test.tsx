@@ -47,6 +47,7 @@ function renderAutosize(textarea: HTMLTextAreaElement, value: string) {
 
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   document.body.innerHTML = '';
 });
 
@@ -170,6 +171,28 @@ describe('useComposerTextareaAutosize', () => {
     await new Promise((resolve) => setTimeout(resolve, 100));
 
     expect(textarea.style.height).toBe('999px');
+  });
+
+  it('支持 field-sizing 时跳过内联高度，只按上限切换滚动条', () => {
+    stubMaxHeightVar('280px');
+    vi.stubGlobal('CSS', { supports: () => true });
+    const textarea = createTextarea(400);
+
+    renderAutosize(textarea, '长内容');
+
+    expect(textarea.style.height).toBe('');
+    expect(textarea.style.overflowY).toBe('auto');
+  });
+
+  it('支持 field-sizing 且内容未超限时不出滚动条', () => {
+    stubMaxHeightVar('280px');
+    vi.stubGlobal('CSS', { supports: () => true });
+    const textarea = createTextarea(120);
+
+    renderAutosize(textarea, '短内容');
+
+    expect(textarea.style.height).toBe('');
+    expect(textarea.style.overflowY).toBe('hidden');
   });
 
   it('ref 未挂载时不抛错', () => {

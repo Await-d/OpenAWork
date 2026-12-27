@@ -8,6 +8,7 @@ import type {
   WorkspaceFileMentionItem,
 } from '../../conversation-runtime/messages/support.js';
 import type { UnifiedComposerFeatures } from './UnifiedComposer.js';
+import type { ComposerWorkspaceCatalog } from '../../../hooks/chat/useComposerWorkspaceCatalog.js';
 import { useComposerInputHistoryStore } from '../../../stores/chat/composer-input-history.js';
 import { useChatQueueStore } from '../../../stores/chat/chat-queue.js';
 import { useUnifiedComposerState } from './use-unified-composer-state.js';
@@ -327,6 +328,8 @@ interface HarnessProps {
   readonly streaming?: boolean;
   /** 参数可选：多数用例不关心 payload，但队列附件恢复用例需要断言 files。 */
   readonly onSubmit?: (payload?: { files?: File[]; text?: string }) => boolean | Promise<boolean>;
+  readonly slashCommands?: boolean;
+  readonly composerWorkspaceCatalog?: ComposerWorkspaceCatalog;
 }
 
 function createDeferred<T>() {
@@ -359,6 +362,8 @@ function UnifiedComposerStateHarness(props: HarnessProps) {
     sessionBusyState = null,
     streaming = false,
     onSubmit = async () => true,
+    slashCommands = false,
+    composerWorkspaceCatalog,
   } = props;
   const [input, setInput] = useState(initialInput);
   const [attachmentItems, setAttachmentItems] = useState<AttachmentItem[]>([]);
@@ -382,7 +387,8 @@ function UnifiedComposerStateHarness(props: HarnessProps) {
     manualAgentId: '',
     webSearchEnabled: false,
     thinkingEnabled: false,
-    features: TEST_FEATURES,
+    features: { ...TEST_FEATURES, slashCommands },
+    ...(composerWorkspaceCatalog ? { composerWorkspaceCatalog } : {}),
     imageReferenceArtifacts: [],
     selectedImageReferenceArtifactId: null,
     onSubmit,
@@ -528,6 +534,31 @@ it('超过硬上限的文本不能直接发送或排队，且保留完整草稿'
   expect(onSubmit).not.toHaveBeenCalled();
   expect(fakeQueue.enqueueCalls).toHaveLength(0);
   expect((view.getByLabelText('composer') as HTMLTextAreaElement).value).toBe(text);
+});
+
+it('发送时把输入框里的技能 token 展开为原模型指令，草稿仍保留 token 形态', async () => {
+  const onSubmit = vi.fn(async (_payload?: { files?: File[]; text?: string }) => true);
+  const view = render(
+    <UnifiedComposerStateHarness
+      initialInput="/git-master 帮我提交"
+      sessionId="skill-expand"
+      onSubmit={onSubmit}
+      slashCommands
+      composerWorkspaceCatalog={{
+        agents: [],
+        agentTools: [],
+        mcpServers: [],
+        installedSkills: [{ id: 'skill-git', label: 'git-master', description: 'git 工作流' }],
+      }}
+    />,
+  );
+
+  fireEvent.click(view.getByText('send'));
+
+  await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+  expect(onSubmit).toHaveBeenCalledWith(
+    expect.objectContaining({ text: '使用技能「git-master」：帮我提交' }),
+  );
 });
 
 describe('useUnifiedComposerState', () => {
@@ -919,6 +950,88 @@ describe('useUnifiedComposerState', () => {
       ]);
     });
     expect(backendQueue('session-1').map((item) => item.text)).toEqual(['A 的排队消息']);
+  });
+
+  it('网关已消费队列（服务端清空）后重新水合会清掉本地残留的待发条目', async () => {
+    const onSubmit = vi.fn(async () => true);
+    const view = render(
+      <UnifiedComposerStateHarness
+        initialInput="已被网关自动发出的消息"
+        sessionId="session-1"
+        streaming
+        onSubmit={onSubmit}
+      />,
+    );
+
+    fireEvent.click(view.getByText('queue'));
+    await waitFor(() => {
+      expect(view.getByTestId('queue-count').textContent).toBe('1');
+    });
+    fireEvent.change(getComposer(view), { target: { value: '第二条排队消息' } });
+    fireEvent.click(view.getByText('queue'));
+    await waitFor(() => {
+      expect(view.getByTestId('queue-count').textContent).toBe('2');
+    });
+
+    // 模拟网关 auto-run 把队列消费掉（出队 + 起新一轮）：服务端队列已经空了，
+    // 客户端收到 composer_queue.changed 后会重读全量。这里走 409 重排触发的
+    // 同一条「重新水合」路径（同样会 bump queueResyncNonce 重跑水合 effect）。
+    fakeQueue.itemsBySession.set('session-1', []);
+    fakeQueue.reorderStale = true;
+    const upButtons = view.getAllByText(/^up:/);
+    fireEvent.click(upButtons[1] as HTMLElement);
+
+    // 关键断言：本地残留必须被服务端空队列清掉，而不是被当成「水合期间新追加」
+    // 保留下来——否则界面会一直挂着「待发」气泡，而消息其实早已发出。
+    await waitFor(() => {
+      expect(view.getByTestId('queue-count').textContent).toBe('0');
+    });
+    expect(backendQueue('session-1')).toHaveLength(0);
+    expect(onSubmit).not.toHaveBeenCalled();
+  });
+
+  it('网关不可达导致水合失败时，不会清掉内存里的待发条目', async () => {
+    const onSubmit = vi.fn(async () => true);
+    const view = render(
+      <UnifiedComposerStateHarness
+        initialInput="离线保留的消息"
+        sessionId="session-1"
+        streaming
+        onSubmit={onSubmit}
+      />,
+    );
+
+    fireEvent.click(view.getByText('queue'));
+    await waitFor(() => {
+      expect(view.getByTestId('queue-count').textContent).toBe('1');
+    });
+    fireEvent.change(getComposer(view), { target: { value: '第二条离线消息' } });
+    fireEvent.click(view.getByText('queue'));
+    await waitFor(() => {
+      expect(view.getByTestId('queue-count').textContent).toBe('2');
+    });
+
+    // 网关不可达：list 抛错 → hydrate 返回 null。没拿到服务端权威结果时必须保留
+    // 内存里的队列，不能按「服务端已清空」把它们清掉。
+    const listCallsBefore = fakeQueue.listCalls;
+    let rejectList!: (error: unknown) => void;
+    queueListGate = {
+      promise: new Promise<void>((_resolve, reject) => {
+        rejectList = reject;
+      }),
+      reject: (error: unknown) => rejectList(error),
+    };
+    fakeQueue.reorderStale = true;
+    const upButtons = view.getAllByText(/^up:/);
+    fireEvent.click(upButtons[1] as HTMLElement);
+    await waitFor(() => {
+      expect(fakeQueue.listCalls).toBeGreaterThan(listCallsBefore);
+    });
+    rejectList(new Error('网关不可达'));
+    await flushRejection();
+
+    expect(view.getByTestId('queue-count').textContent).toBe('2');
+    expect(onSubmit).not.toHaveBeenCalled();
   });
 
   it('入队落库失败时，文本与附件一起退回输入框', async () => {

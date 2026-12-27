@@ -31,6 +31,10 @@ import { formatGatewayStreamErrorMessage } from '../../../hooks/gateway/useGatew
 import { isNonTerminalStreamErrorCode } from '../../../hooks/gateway/stream-error-classification.js';
 import { writeRefCurrent } from '../../../utils/ref/ref-current.js';
 import {
+  isPermissionRequestLocallyResolved,
+  markPermissionRequestResolved,
+} from '../../../utils/permission/permission-resolved-registry.js';
+import {
   createPendingPermissionRequestSnapshot,
   dedupePendingPermissionRequests,
 } from '@openAwork/web-client';
@@ -40,6 +44,7 @@ import {
   applyToolProgressToStreamingSegment,
   applyToolResultToStreamingSegment,
   markStreamingReasoningSegmentEnded,
+  settleRunningToolSegments,
   upsertStreamingToolSegment,
 } from './streaming-segments.js';
 import {
@@ -179,7 +184,11 @@ export interface ConversationStreamHandlers {
    * `'intermediate'` stamps `${clientRequestId}:assistant:${round}` (the round
    * ended with `tool_use`), `'final'` stamps the raw `clientRequestId`.
    */
-  commitCurrentRound: (timestamp: number, roundKind: 'intermediate' | 'final') => void;
+  commitCurrentRound: (
+    timestamp: number,
+    roundKind: 'intermediate' | 'final',
+    options?: { settleRunningTools?: boolean },
+  ) => void;
   /** Snapshot of the current segments (read-only, for the caller). */
   getCurrentSegments: () => ChatMessagePart[];
   /** Snapshot of the current accumulated text. */
@@ -199,6 +208,7 @@ interface RoundAccumulator {
       inputText: string;
       output?: unknown;
       isError?: boolean;
+      pendingPermissionRequestId?: string;
       resumedAfterApproval?: boolean;
       /** tool result 的图片附件（`computer_use` 最终截图）。 */
       attachments?: InputImageContent[];
@@ -209,7 +219,7 @@ interface RoundAccumulator {
         totalCount: number;
       };
       toolCallId: string;
-      status: 'streaming' | 'completed';
+      status: 'streaming' | 'paused' | 'completed' | 'error';
       toolName: string;
     }
   >;
@@ -352,7 +362,12 @@ export function useConversationStream(
   );
 
   const commitCurrentRound = useCallback(
-    (timestamp: number, roundKind: 'intermediate' | 'final') => {
+    (
+      timestamp: number,
+      roundKind: 'intermediate' | 'final',
+      options?: { settleRunningTools?: boolean },
+    ) => {
+      const settleRunningTools = options?.settleRunningTools !== false;
       const acc = accumulatorRef.current;
       const closingMessageId = currentAssistantStreamMessageIdRef.current;
       if (!closingMessageId) return;
@@ -376,9 +391,30 @@ export function useConversationStream(
         ...(b.startedAt !== undefined ? { startedAt: b.startedAt } : {}),
         ...(b.endedAt !== undefined ? { endedAt: b.endedAt } : {}),
       }));
+      // 轮次提交 = 本轮已结束：仍停在 streaming 的工具只能是 tool_result 丢失，
+      // 收口为 completed 再定稿，避免把永久转圈的卡片写进历史消息。
+      // 取消 / 审批暂停不算「结束」：那种场景由调用方显式关闭收口。
+      if (settleRunningTools) {
+        for (const [toolCallId, toolCall] of acc.liveToolCalls) {
+          if (toolCall.status !== 'streaming') continue;
+          acc.liveToolCalls.set(toolCallId, { ...toolCall, status: 'completed' });
+        }
+      }
       const toolCalls = Array.from(acc.liveToolCalls.values()).map((tc) => {
+        const hasPendingPermission = hasActivePendingPermissionRequest({
+          isError: tc.isError,
+          pendingPermissionRequestId: tc.pendingPermissionRequestId,
+          resumedAfterApproval: tc.resumedAfterApproval,
+          status: tc.status === 'streaming' ? undefined : tc.status,
+        });
         const status: 'running' | 'paused' | 'completed' | 'failed' =
-          tc.status === 'completed' ? 'completed' : tc.isError === true ? 'failed' : 'running';
+          tc.status === 'completed'
+            ? 'completed'
+            : tc.isError === true
+              ? 'failed'
+              : hasPendingPermission
+                ? 'paused'
+                : 'running';
         return {
           toolCallId: tc.toolCallId,
           toolName: tc.toolName,
@@ -388,6 +424,9 @@ export function useConversationStream(
           },
           output: tc.output,
           isError: tc.isError,
+          ...(hasPendingPermission
+            ? { pendingPermissionRequestId: tc.pendingPermissionRequestId }
+            : {}),
           resumedAfterApproval: tc.resumedAfterApproval,
           createdAt: tc.createdAt,
           status,
@@ -406,7 +445,10 @@ export function useConversationStream(
         reasoningBlocksTimings,
         toolCalls,
       });
-      const parts = acc.segments.length > 0 ? acc.segments : fallbackParts;
+      const settledSegments = settleRunningTools
+        ? settleRunningToolSegments(acc.segments)
+        : acc.segments;
+      const parts = settledSegments.length > 0 ? settledSegments : fallbackParts;
       const roundToolCallIds = new Set(acc.toolCallIds);
 
       const shouldAttachLatency =
@@ -684,6 +726,9 @@ export function useConversationStream(
           inputText: previous?.inputText ?? '',
           output: event.output,
           isError: hasPendingPermission ? false : event.isError,
+          pendingPermissionRequestId: hasPendingPermission
+            ? event.pendingPermissionRequestId
+            : undefined,
           resumedAfterApproval: event.resumedAfterApproval,
           // 附件只在本次 result 携带时覆盖；否则沿用上一次的。
           ...(event.attachments && event.attachments.length > 0
@@ -692,7 +737,7 @@ export function useConversationStream(
               ? { attachments: previous.attachments }
               : {}),
           toolCallId: event.toolCallId,
-          status: 'completed',
+          status: hasPendingPermission ? 'paused' : event.isError ? 'error' : 'completed',
           toolName: event.toolName,
         });
         // 该 `toolCallId` 若已在**已提交**的 assistant 消息里（续跑：提问回答 / 审批
@@ -762,6 +807,9 @@ export function useConversationStream(
 
       // ─── permission_asked ─────────────────────────────────────────
       if (event.type === 'permission_asked') {
+        if (isPermissionRequestLocallyResolved(event.requestId)) {
+          return;
+        }
         const sid = configRef.current.sessionId;
         setters.setSessionStateStatus('paused');
         setters.setMessages((prev) => upsertPermissionEventMessage(prev, event));
@@ -778,6 +826,7 @@ export function useConversationStream(
 
       // ─── permission_replied ───────────────────────────────────────
       if (event.type === 'permission_replied') {
+        markPermissionRequestResolved(event.requestId);
         if (event.decision !== 'reject') {
           setters.setSessionStateStatus('running');
         }
@@ -847,7 +896,10 @@ export function useConversationStream(
           setters.setLatestUpstreamSummary(event.upstreamSummary);
           configRef.current.onUpstreamSummary?.(event.upstreamSummary);
         }
-        commitCurrentRound(Date.now(), 'final');
+        commitCurrentRound(Date.now(), 'final', {
+          settleRunningTools:
+            event.stopReason !== 'cancelled' && event.stopReason !== 'tool_permission',
+        });
         configRef.current.onStreamDone?.(event.stopReason, event.cancellation, event.agentId);
         return;
       }

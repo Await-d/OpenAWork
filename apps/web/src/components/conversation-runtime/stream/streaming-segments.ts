@@ -287,6 +287,29 @@ export function applyToolProgressToStreamingSegment(
 }
 
 /**
+ * 把仍在 `running` 的工具分片收口为 `completed`。
+ *
+ * 调用时机：网关已推进到下一轮（或本轮正常收尾）—— 这两个时刻网关**不可能**
+ * 还留着上一轮的工具在跑（新模型轮只在工具全部返回后才开始）。此时若某个工具
+ * 分片仍是 `running`，只能说明它的 `tool_result` 在传输 / 合并中丢了。
+ * 若不收口，这条卡会带着 `_batchProgress` 永久转圈（用户看到「子调用 4/4 完成
+ * 但运行代码一直运行中」），只能等整轮请求结束后的对账或刷新才恢复。
+ *
+ * 保留 `input._batchProgress`：收口后卡片仍能显示已完成的子调用明细；
+ * `paused`（待审批）不动 —— 它是合法的等待态，不是丢失的结果。
+ */
+export function settleRunningToolSegments(segments: ChatMessagePart[]): ChatMessagePart[] {
+  let changed = false;
+  const next = segments.map((segment) => {
+    if (segment.type !== 'tool' || segment.status !== 'running') return segment;
+    if (segment.pendingPermissionRequestId !== undefined) return segment;
+    changed = true;
+    return { ...segment, status: 'completed' as const };
+  });
+  return changed ? next : segments;
+}
+
+/**
  * Update an existing tool segment with a tool_result payload.
  *
  * 当同一 `toolCallId` 尚无对应工具段时（attach / 断线重连时 `tool_result`

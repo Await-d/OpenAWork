@@ -1,5 +1,5 @@
 import type { CSSProperties } from 'react';
-import type { DialogueMode } from './dialogue-mode.js';
+import type { DialogueMode } from '../../../utils/chat/dialogue-mode.js';
 import './DialogueModeSwitchButton.css';
 
 export const CLARIFY_SWITCH_BUTTON_LABEL = '确认转换';

@@ -117,7 +117,7 @@ export function clip(text: string, max: number): string {
  * 而 NUL 在 JSON 键里不可见，不会制造「键集合不同却指纹相同」的假相等。
  */
 function keySignature(keys: readonly string[]): string {
-  return [...keys].sort().join('\u0000');
+  return keys.toSorted().join('\u0000');
 }
 
 /* ── 路径 ── */

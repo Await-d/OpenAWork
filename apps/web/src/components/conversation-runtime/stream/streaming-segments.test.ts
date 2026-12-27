@@ -22,6 +22,7 @@ import {
   applyToolResultToStreamingSegment,
   markStreamingReasoningSegmentEnded,
   segmentsFromRecoverySnapshot,
+  settleRunningToolSegments,
   upsertStreamingToolSegment,
 } from './streaming-segments.js';
 import type { ChatMessagePart, ChatReasoningPart, ChatToolPart } from '../messages/support.js';
@@ -725,5 +726,72 @@ describe('applyToolResultToStreamingSegment · 占位段的工具名', () => {
   it('未携带 toolName 时保持既有回退值 tool', () => {
     const segments = applyToolResultToStreamingSegment([], { toolCallId: 'call-plain-1' });
     expect(segments[0]).toMatchObject({ type: 'tool', toolName: 'tool' });
+  });
+});
+
+describe('settleRunningToolSegments', () => {
+  it('把仍停在 running 的工具分片收口为 completed，保留实时进度且不动 paused / 终态', () => {
+    const segments: ChatMessagePart[] = [
+      { id: 'r1', type: 'reasoning', text: 'thinking' },
+      {
+        id: 'rc-running',
+        type: 'tool',
+        toolCallId: 'rc-running',
+        toolName: 'run_code',
+        input: {
+          code: 'return 1;',
+          _batchProgress: {
+            subTools: [{ index: 0, tool: 'grep', status: 'completed', durationMs: 64 }],
+            completedCount: 1,
+            totalCount: 1,
+          },
+        },
+        status: 'running',
+      },
+      {
+        id: 'rc-paused',
+        type: 'tool',
+        toolCallId: 'rc-paused',
+        toolName: 'bash',
+        input: {},
+        status: 'paused',
+        pendingPermissionRequestId: 'perm-1',
+      },
+      {
+        id: 'rc-done',
+        type: 'tool',
+        toolCallId: 'rc-done',
+        toolName: 'read',
+        input: {},
+        status: 'completed',
+        output: 'ok',
+      },
+    ];
+
+    const settled = settleRunningToolSegments(segments);
+
+    expect(settled).not.toBe(segments);
+    expect(
+      settled.find((part) => part.type === 'tool' && part.toolCallId === 'rc-running'),
+    ).toMatchObject({
+      status: 'completed',
+      input: { _batchProgress: { completedCount: 1, totalCount: 1 } },
+    });
+    expect(
+      settled.find((part) => part.type === 'tool' && part.toolCallId === 'rc-paused'),
+    ).toMatchObject({
+      status: 'paused',
+    });
+    expect(
+      settled.find((part) => part.type === 'tool' && part.toolCallId === 'rc-done'),
+    ).toMatchObject({
+      status: 'completed',
+      output: 'ok',
+    });
+  });
+
+  it('没有 running 工具分片时原样返回（不产生新数组）', () => {
+    const segments: ChatMessagePart[] = [{ id: 'r1', type: 'reasoning', text: 'thinking' }];
+    expect(settleRunningToolSegments(segments)).toBe(segments);
   });
 });

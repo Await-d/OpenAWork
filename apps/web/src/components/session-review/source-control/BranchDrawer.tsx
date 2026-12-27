@@ -17,6 +17,7 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { GitBranchListView } from '@openAwork/web-client';
+import { isImeComposingKeyboardEvent } from '@openAwork/shared-ui';
 import {
   canSwitchBranch,
   formatBranchUpstream,
@@ -165,6 +166,8 @@ export function BranchDrawer({
           placeholder="新分支名（从当前 HEAD 创建）"
           aria-label="新分支名"
           onKeyDown={(event) => {
+            // 中文输入法里 Enter 是「确认候选词」，不判组合态会在选词时直接建分支。
+            if (isImeComposingKeyboardEvent(event)) return;
             if (event.key === 'Enter' && draftValid && !draftExists && !busy) {
               onCreate(draft.trim());
               setDraft('');

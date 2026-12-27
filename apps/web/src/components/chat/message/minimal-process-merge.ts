@@ -138,13 +138,22 @@ function readProcessOnlyParts(message: ChatMessage): ChatMessagePart[] | null {
   // ——现场就是「有些会话一直是展开的、点不动」。把它当段边界：这条消息保持自己
   // 原本的强制展开语义（与合并前一致），两侧轮次照常合并。
   //
-  // 口径与「简洁」档一致（`includeFailures: false`）：**工具执行错误不算必须可见**
-  // ——失败轮次照常合并、照常可折叠（折叠头红字标「N 失败」）；仍算强制可见的是
-  // 运行中 / 待审批 / 已结算提问 / compaction（这些不并进段，否则用户点不到批准）。
+  // 口径与「简洁」档一致（`includeFailures: false, includeRunning: false`）：
+  // **工具执行错误与普通运行中都不算必须可见**——失败轮次照常合并、照常可折叠
+  // （折叠头红字标「N 失败」）；运行中的纯过程轮也能并进段尾（折叠头显示「进行中」，
+  // 不再运行中撑开、结算后折回一行导致页面跳动）；仍算强制可见的是待审批 / 等待回答
+  // （paused / pendingPermissionRequestId）、已结算提问、compaction（这些不并进段，
+  // 否则用户点不到批准）。
   const processItems = groupMessageParts(parts).filter(
     (item): item is ExecutionProcessItem => item.type !== 'text',
   );
-  if (hasForcedVisibleProcessItem(processItems, { includeFailures: false })) return null;
+  if (
+    hasForcedVisibleProcessItem(processItems, {
+      includeFailures: false,
+      includeRunning: false,
+    })
+  )
+    return null;
 
   return parts;
 }

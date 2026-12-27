@@ -14,7 +14,7 @@ vi.mock('@openAwork/web-client', async (original) => ({
   createMessageLimitsClient: () => ({ read: mocks.read }),
   createComposerQueueClient: () => ({ remove: mocks.remove }),
 }));
-vi.mock('../conversation/composer/prepare-standard-chat-send-input.js', () => ({
+vi.mock('../../../utils/chat/prepare-standard-chat-send-input.js', () => ({
   prepareStandardChatSendInput: mocks.prepare,
 }));
 vi.mock('../conversation/composer/start-standard-chat-stream.js', () => ({

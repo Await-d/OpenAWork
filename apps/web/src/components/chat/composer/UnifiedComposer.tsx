@@ -18,7 +18,7 @@ import type {
   ChatSettingsProvider,
   SavedChatImageDefaults,
 } from '../../../utils/chat/chat-session-defaults.js';
-import type { DialogueMode } from '../../../pages/chat-page/mode/dialogue-mode.js';
+import type { DialogueMode } from '../../../utils/chat/dialogue-mode.js';
 import type {
   ComposerMenuState,
   ReasoningEffort,
@@ -484,6 +484,7 @@ export function UnifiedComposer(props: UnifiedComposerProps) {
     sendMessage,
     restoreInputFromHistory,
     slashCommandItems,
+    slashHighlightTokens,
     mentionItems,
     mentionSearchState,
     attachedFiles,
@@ -640,10 +641,12 @@ export function UnifiedComposer(props: UnifiedComposerProps) {
         showVoice={showVoice}
         composerMenu={composerMenu}
         slashCommandItems={features.slashCommands ? slashCommandItems : []}
+        slashHighlightTokens={features.slashCommands ? slashHighlightTokens : []}
         mentionItems={features.mentions ? mentionItems : []}
         hasWorkspaceFiles={hasWorkspaceFiles}
         mentionLoading={mentionSearchState.loading}
         mentionError={mentionSearchState.error}
+        onRefreshMention={mentionSearchState.refresh}
         textareaRef={textareaRef}
         fileInputRef={fileInputRef}
         onFileChange={handleFileChange}

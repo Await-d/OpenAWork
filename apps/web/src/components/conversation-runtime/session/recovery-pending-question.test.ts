@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { getRecoveryPendingInteractions } from './recovery-read-model.js';
+import { markPermissionRequestResolved } from '../../../utils/permission/permission-resolved-registry.js';
 
 /**
  * recovery 快照路径的多选标记回归。
@@ -79,5 +80,47 @@ describe('getRecoveryPendingInteractions 的多选归一化', () => {
 
     expect(interactions.pendingQuestions).toEqual([]);
     expect(interactions.pendingQuestion).toBeNull();
+  });
+});
+
+describe('getRecoveryPendingInteractions 过滤本端已处理权限', () => {
+  function buildPermissionRequest(requestId: string): unknown {
+    return {
+      createdAt: '2026-12-23T12:29:42.000Z',
+      reason: '需要执行工作区命令',
+      requestId,
+      riskLevel: 'high',
+      scope: 'pwd',
+      sessionId: 'session-1',
+      status: 'pending',
+      toolName: 'bash',
+    };
+  }
+
+  it('已处理的 requestId 不会从旧 recovery 快照里复活', () => {
+    markPermissionRequestResolved('perm-done');
+
+    const interactions = getRecoveryPendingInteractions({
+      pendingPermissions: [
+        buildPermissionRequest('perm-done'),
+        buildPermissionRequest('perm-live'),
+      ],
+    });
+
+    expect(interactions.pendingPermissions.map((request) => request.requestId)).toEqual([
+      'perm-live',
+    ]);
+  });
+
+  it('session 内嵌的 fallback 待审批列表同样过滤已处理条目', () => {
+    markPermissionRequestResolved('perm-done');
+
+    const interactions = getRecoveryPendingInteractions({
+      session: {
+        pendingPermissions: [buildPermissionRequest('perm-done')],
+      },
+    });
+
+    expect(interactions.pendingPermissions).toEqual([]);
   });
 });

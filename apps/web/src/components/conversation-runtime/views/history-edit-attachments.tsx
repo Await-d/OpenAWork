@@ -1,9 +1,9 @@
 import { useState } from 'react';
 import type { ReactElement } from 'react';
 import type { InputImageContent } from '@openAwork/shared';
-import { ImageZoomTrigger } from '../../../../components/common/display/ImageZoomTrigger.js';
-import { ImageLightbox } from '../../../../components/chat/image/image-lightbox.js';
-import type { ImageLightboxItem } from '../../../../components/chat/image/image-lightbox.js';
+import { ImageZoomTrigger } from '../../common/display/ImageZoomTrigger.js';
+import { ImageLightbox } from '../../chat/image/image-lightbox.js';
+import type { ImageLightboxItem } from '../../chat/image/image-lightbox.js';
 
 interface HistoryEditAttachmentsProps {
   readonly inputParts: readonly InputImageContent[];

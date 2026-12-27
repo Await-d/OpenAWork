@@ -1,5 +1,5 @@
 import type { SessionPermissionMode } from '@openAwork/shared';
-import type { DialogueMode } from '../../../pages/chat-page/mode/dialogue-mode.js';
+import type { DialogueMode } from '../../../utils/chat/dialogue-mode.js';
 import {
   parseSessionOrigin,
   UNKNOWN_SESSION_ORIGIN,

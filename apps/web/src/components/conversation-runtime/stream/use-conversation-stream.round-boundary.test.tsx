@@ -457,6 +457,40 @@ describe('useConversationStream 轮次边界', () => {
     expect(toolPart?.input['_batchProgress']).toBeUndefined();
   });
 
+  it('轮次提交时仍停在运行中的工具被收口为完成（tool_result 丢失不留下永久转圈卡片）', () => {
+    const { messages, result } = renderStream();
+
+    act(() => {
+      result.current.handleEvent(toolCallDelta);
+      result.current.handleEvent({
+        type: 'tool_progress',
+        toolCallId: 'tool-1',
+        toolName: 'read',
+        subTools: [{ index: 0, tool: 'read', status: 'completed', durationMs: 12 }],
+        completedCount: 1,
+        totalCount: 1,
+      });
+      result.current.handleEvent({
+        type: 'usage',
+        inputTokens: 10,
+        outputTokens: 5,
+        totalTokens: 15,
+        round: 1,
+      });
+    });
+
+    // 故意不投递 tool_result，下一轮正文到来触发轮次提交。
+    act(() => {
+      result.current.handleEvent({ type: 'text_delta', delta: '第二轮' });
+    });
+
+    expect(messages.current).toHaveLength(1);
+    expect(messages.current[0]?.parts?.find((part) => part.type === 'tool')).toMatchObject({
+      toolCallId: 'tool-1',
+      status: 'completed',
+    });
+  });
+
   it('网关轮次推进后到达的裸工具调用开启新一轮', () => {
     const { messages, result } = renderStream();
 

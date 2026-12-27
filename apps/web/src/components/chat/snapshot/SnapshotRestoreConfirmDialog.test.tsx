@@ -128,4 +128,14 @@ describe('SnapshotRestoreConfirmDialog', () => {
     expect(screen.getByRole('alert').textContent).toContain('restore failed badly');
     expect(screen.getByText('恢复文件后继续')).toBeTruthy();
   });
+
+  it('弹窗限制在视口高度内并可滚动，小屏下操作按钮不会被裁掉', () => {
+    renderDialog();
+
+    const dialog = screen.getByRole('dialog');
+    const card = dialog.firstElementChild as HTMLElement;
+    expect(dialog.style.overflowY).toBe('auto');
+    expect(card.style.maxHeight).toBe('calc(100vh - 40px)');
+    expect(card.style.overflowY).toBe('auto');
+  });
 });

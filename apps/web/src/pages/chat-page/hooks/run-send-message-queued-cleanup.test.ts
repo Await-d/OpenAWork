@@ -72,7 +72,7 @@ vi.mock('../conversation/composer/server-command-item.js', () => ({
 // 模拟「非图片附件会在发送前追加摘要行」——`appendAttachmentSummary` **没有幂等保护**，
 // 所以「入队用改写后的文本」会让重发时摘要行叠加成两份。这里无条件追加一行，
 // 让「回流必须存原文」这条不变量可被断言。
-vi.mock('../conversation/composer/prepare-standard-chat-send-input.js', () => ({
+vi.mock('../../../utils/chat/prepare-standard-chat-send-input.js', () => ({
   prepareStandardChatSendInput: async ({ text }: { text: string }) => ({
     text: `${text}\n\n[已上传附件: report.pdf]`,
   }),

@@ -8,7 +8,7 @@ import './media-reference-card.css';
 /**
  * 消息内「文件引用」的统一入口：按扩展名决定渲染成播放器还是文件卡片。
  *
- * 为什么需要它：上游把**非图片附件一律压平成文本行**（`prepare-standard-chat-send-input.ts:48-69`
+ * 为什么需要它：上游把**非图片附件一律压平成文本行**（`utils/chat/prepare-standard-chat-send-input.ts`
  * 只把 `type === 'image'` 变成结构化 part），因此音频 / 视频附件在消息里也只有
  * `fileName` + `artifactId`，与 PDF 走同一条路径。此前它们被统一渲染成文件卡片（能下载、
  * 不能播放），本组件把它们升级为内联播放器。

@@ -36,6 +36,12 @@
   animation: fusionMobileSheetIn 220ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
+@media (prefers-reduced-motion: reduce) {
+  .fusion-mobile-bottom__sheet {
+    animation: none;
+  }
+}
+
 @keyframes fusionMobileSheetIn {
   from {
     transform: translateY(100%);

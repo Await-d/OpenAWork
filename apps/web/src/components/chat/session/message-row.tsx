@@ -320,6 +320,24 @@ export const MessageRow = React.memo(function MessageRow({
   const agentAccent = !isUser
     ? identityOverride?.color || resolveAgentAccentColor(message.agentId)
     : undefined;
+  const identityAvatarAccent = identityOverride?.color ?? 'var(--accent)';
+  // team 角色身份头像：圆角方块 + 层级色渐变底 + 内描边，和用户圆形头像 / 模型图标区分开。
+  const identityAvatarStyle: React.CSSProperties | undefined = identityOverride
+    ? {
+        width: 28,
+        height: 28,
+        borderRadius: 9,
+        display: 'inline-grid',
+        placeItems: 'center',
+        fontSize: 14,
+        fontWeight: 800,
+        lineHeight: 1,
+        color: identityOverride.color ?? 'var(--fg-strong)',
+        background: `linear-gradient(145deg, color-mix(in srgb, ${identityAvatarAccent} 30%, var(--bg-overlay)), color-mix(in srgb, ${identityAvatarAccent} 10%, var(--bg-overlay)))`,
+        border: `1px solid color-mix(in srgb, ${identityAvatarAccent} 52%, transparent)`,
+        boxShadow: `inset 0 0 0 1px color-mix(in srgb, ${identityAvatarAccent} 18%, transparent)`,
+      }
+    : undefined;
   const agentPillStyle: React.CSSProperties | undefined = agentAccent
     ? {
         borderColor: `color-mix(in oklch, ${agentAccent} 30%, var(--border-subtle) 70%)`,
@@ -366,22 +384,7 @@ export const MessageRow = React.memo(function MessageRow({
         data-grouped={groupedWithPrevious ? 'true' : 'false'}
       >
         {isUser && identityOverride ? (
-          <div
-            aria-hidden
-            style={{
-              width: 28,
-              height: 28,
-              borderRadius: '50%',
-              display: 'grid',
-              placeItems: 'center',
-              fontSize: 13,
-              fontWeight: 700,
-              color: identityOverride.color ?? 'var(--fg-strong)',
-              background: `color-mix(in srgb, ${identityOverride.color ?? 'var(--accent)'} 12%, var(--bg-overlay))`,
-              border: `1px solid color-mix(in srgb, ${identityOverride.color ?? 'var(--accent)'} 28%, transparent)`,
-            }}
-            title={identityOverride.displayName}
-          >
+          <div aria-hidden style={identityAvatarStyle} title={identityOverride.displayName}>
             {identityOverride.icon ??
               identityOverride.initials ??
               identityOverride.displayName.slice(0, 1)}
@@ -393,22 +396,7 @@ export const MessageRow = React.memo(function MessageRow({
             size={28}
           />
         ) : identityOverride ? (
-          <div
-            aria-hidden
-            style={{
-              width: 28,
-              height: 28,
-              borderRadius: '50%',
-              display: 'grid',
-              placeItems: 'center',
-              fontSize: 13,
-              fontWeight: 700,
-              color: identityOverride.color ?? 'var(--fg-strong)',
-              background: `color-mix(in srgb, ${identityOverride.color ?? 'var(--accent)'} 12%, var(--bg-overlay))`,
-              border: `1px solid color-mix(in srgb, ${identityOverride.color ?? 'var(--accent)'} 28%, transparent)`,
-            }}
-            title={identityOverride.displayName}
-          >
+          <div aria-hidden style={identityAvatarStyle} title={identityOverride.displayName}>
             {identityOverride.icon ??
               identityOverride.initials ??
               identityOverride.displayName.slice(0, 1)}

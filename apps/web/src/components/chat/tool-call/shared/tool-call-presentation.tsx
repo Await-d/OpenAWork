@@ -47,6 +47,26 @@ const TOOL_DISPLAY_NAMES: Record<string, string> = {
   task_run: '子代理',
   custom: '自定义工具',
   unclassified: '未分类工具',
+  // 团队五层内置指令（LLM-facing 专属工具）：折叠摘要 / 审批弹窗标题等兜底路径
+  // 不能把 `reply_direct` / `dispatch_package` 这类英文内部名直接摊给用户。
+  reply_direct: '直接回复',
+  route_to_orchestrate: '派发规划',
+  request_user_input: '向用户追问',
+  cancel_downstream: '取消下游任务',
+  push_notification: '推送通知',
+  submit_artifact: '提交产物',
+  request_clarification: '请求澄清',
+  dispatch_package: '派发任务',
+  constitution_check: '宪法检查',
+  escalate_to_user: '升级用户',
+  quality_review: '质量评审',
+  report_progress: '进度汇报',
+  mark_completed: '标记完成',
+  mark_failed: '标记失败',
+  submit_patch: '提交补丁',
+  submit_execution_result: '提交执行结果',
+  submit_review: '提交评审',
+  submit_review_report: '提交评审',
 };
 
 export function toolDisplayName(toolName: string): string {

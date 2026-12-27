@@ -301,42 +301,60 @@ export function buildConsoleProxyScript(): string {
           });
         } catch(e) {}
 
-        // ── 导航监听(轮询 location,避免动 history.pushState 的猴补丁)──
+        // ── 导航监听：History API 同步通知，轮询仅兜底标题变化 ──
         try {
           var lastHref = location.href;
           var lastTitle = document.title;
           function notify(reason) {
             try {
+              var href = location.href;
+              var title = document.title || '';
+              if (href === lastHref && title === lastTitle) return;
+              lastHref = href;
+              lastTitle = title;
               parent.postMessage({
                 type: 'oaw-navigate',
-                url: location.href,
-                title: document.title || '',
+                url: href,
+                title: title,
                 reason: reason || 'change'
               }, '*');
             } catch(e) {}
           }
+          ['pushState', 'replaceState'].forEach(function(method) {
+            try {
+              var original = history[method];
+              history[method] = function() {
+                var result = original.apply(this, arguments);
+                notify(method);
+                return result;
+              };
+            } catch(e) {}
+          });
           setInterval(function() {
-            if (location.href !== lastHref) {
-              lastHref = location.href;
-              lastTitle = document.title;
-              notify('poll');
-            } else if (document.title !== lastTitle) {
-              lastTitle = document.title;
-              notify('title');
-            }
+            if (location.href !== lastHref || document.title !== lastTitle) notify('poll');
           }, 500);
-          window.addEventListener('popstate', function() {
-            if (location.href !== lastHref) {
-              lastHref = location.href;
-              notify('popstate');
+          window.addEventListener('popstate', function() { notify('popstate'); });
+          window.addEventListener('hashchange', function() { notify('hashchange'); });
+          // 把页面的新窗口导航接回宿主标签栏，避免弹出窗口脱离内置浏览器状态。
+          window.addEventListener('click', function(event) {
+            var target = event && event.target;
+            while (target && target !== document && String(target.tagName || '').toLowerCase() !== 'a') {
+              target = target.parentNode;
             }
-          });
-          window.addEventListener('hashchange', function() {
-            if (location.href !== lastHref) {
-              lastHref = location.href;
-              notify('hashchange');
-            }
-          });
+            if (!target || String(target.tagName || '').toLowerCase() !== 'a') return;
+            var anchor = target;
+            if (anchor.target !== '_blank' || !anchor.href) return;
+            event.preventDefault();
+            parent.postMessage({ type: 'oaw-open-tab', url: anchor.href }, '*');
+          }, true);
+          try {
+            var originalOpen = window.open;
+            window.open = function(url) {
+              if (url) parent.postMessage({ type: 'oaw-open-tab', url: String(url) }, '*');
+              return null;
+            };
+            window.open.__oawOriginal = originalOpen;
+          } catch(e) {}
           // 初次:发送一次让 parent 知道真正的 location
           setTimeout(function() {
             try {

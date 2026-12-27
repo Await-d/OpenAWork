@@ -18,6 +18,7 @@ import {
   composerListPrimaryTextStyle,
   getSlashBadgeStyle,
 } from './chat-composer-primitives.js';
+import { groupSlashCommandItems } from './composer-slash-groups.js';
 
 export interface ChatComposerMenuProps {
   composerMenu: NonNullable<ComposerMenuState>;
@@ -33,6 +34,8 @@ export interface ChatComposerMenuProps {
   mentionLoading?: boolean;
   /** @ 菜单检索失败文案；非空时优先于 loading / 空状态展示。 */
   mentionError?: string | null;
+  /** @ 菜单手动刷新工作区文件索引（跳过缓存重建并重新检索）。 */
+  onRefreshMention?: () => void;
 }
 
 export function ChatComposerMenu({
@@ -46,7 +49,15 @@ export function ChatComposerMenu({
   hasWorkspaceFiles,
   mentionLoading = false,
   mentionError = null,
+  onRefreshMention,
 }: ChatComposerMenuProps) {
+  const slashGroups =
+    composerMenu.type === 'slash'
+      ? groupSlashCommandItems(
+          currentItems.filter((item): item is SlashCommandItem => item.kind === 'slash'),
+        )
+      : [];
+
   return (
     <div
       style={{
@@ -121,10 +132,47 @@ export function ChatComposerMenu({
               </div>
             </div>
           </div>
-          <ComposerHintChip
-            label={`${composerMenu.type === 'slash' ? '/' : '@'}${composerMenu.query}`}
-            tone="accent"
-          />
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+            <ComposerHintChip
+              label={`${composerMenu.type === 'slash' ? '/' : '@'}${composerMenu.query}`}
+              tone="accent"
+            />
+            {composerMenu.type === 'mention' && onRefreshMention && (
+              <button
+                type="button"
+                className="composer-menu-refresh-btn"
+                title={mentionLoading ? '正在刷新索引…' : '刷新工作区索引'}
+                aria-label="刷新工作区索引"
+                aria-busy={mentionLoading}
+                disabled={mentionLoading}
+                onMouseDown={(event) => {
+                  // 鼠标点击不抢输入框焦点：刷新后用户可继续输入或按 Enter 选文件。
+                  event.preventDefault();
+                }}
+                onClick={() => {
+                  onRefreshMention();
+                }}
+              >
+                <svg
+                  width="13"
+                  height="13"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                  data-refreshing={mentionLoading ? 'true' : undefined}
+                >
+                  <polyline points="23 4 23 10 17 10" />
+                  <polyline points="1 20 1 14 7 14" />
+                  <path d="M3.51 9a9 9 0 0 1 14.13-3.36L23 10" />
+                  <path d="M20.49 15a9 9 0 0 1-14.13 3.36L1 14" />
+                </svg>
+              </button>
+            )}
+          </div>
         </div>
         <div
           ref={composerListRef}
@@ -181,145 +229,244 @@ export function ChatComposerMenu({
               )}
             </div>
           )}
-          {currentItems.map((item, index) => {
-            const selected = index === composerMenu.selectedIndex;
-            const slashItem = composerMenu.type === 'slash' && item.kind === 'slash' ? item : null;
-            const mentionItem = item.kind === 'mention' ? item : null;
-            return (
-              <button
-                ref={(node) => {
-                  // 元素表归父组件所有（键盘导航要按 index 聚焦），写它的 current 属
-                  // 「修改 props」，按 React Compiler 要求收进模块函数。
-                  writeRefItem(composerItemRefs, index, node);
-                }}
-                key={item.id}
-                type="button"
-                onMouseEnter={() => {
-                  onComposerHover(index);
-                }}
-                onClick={() => {
-                  void onApplyComposerSelection(item);
-                }}
-                style={{
-                  width: '100%',
-                  textAlign: 'left',
-                  border: 'none',
-                  borderRadius: 10,
-                  background: selected ? 'var(--accent-muted)' : 'transparent',
-                  color: 'var(--fg-strong)',
-                  padding: '5px 8px',
-                  cursor: 'pointer',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: 10,
-                }}
-              >
-                <span
+          {composerMenu.type === 'slash'
+            ? slashGroups.map((group, groupIndex) => (
+                <div
+                  key={group.key}
+                  role="group"
+                  aria-label={group.label}
+                  data-slash-group={group.key}
                   style={{
-                    minWidth: 0,
-                    flex: 1,
                     display: 'flex',
-                    alignItems: 'center',
-                    gap: 5,
+                    flexDirection: 'column',
+                    gap: 2,
+                    marginTop: groupIndex === 0 ? 0 : 4,
+                    paddingTop: groupIndex === 0 ? 0 : 6,
+                    borderTop: groupIndex === 0 ? 'none' : '1px solid var(--border-subtle)',
                   }}
                 >
-                  {mentionItem &&
-                    (mentionItem.isDirectory ? (
-                      <FolderIcon name={getLastPathSegment(mentionItem.label)} size={14} />
-                    ) : (
-                      <FileIcon path={mentionItem.id} size={14} />
-                    ))}
-                  <span
+                  <div
                     style={{
-                      ...composerListPrimaryTextStyle,
-                      flexShrink: 0,
-                      maxWidth: item.description ? '45%' : '100%',
-                      overflow: 'hidden',
-                      textOverflow: 'ellipsis',
-                      whiteSpace: 'nowrap',
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 6,
+                      padding: '2px 8px',
+                      userSelect: 'none',
                     }}
-                    title={item.label}
                   >
-                    {item.label}
-                  </span>
-                  {item.description && (
-                    <>
-                      <span
-                        aria-hidden="true"
-                        style={{
-                          color: 'var(--fg-subtle)',
-                          fontSize: 10,
-                          flexShrink: 0,
-                        }}
-                      >
-                        ·
-                      </span>
-                      <span
-                        style={{
-                          minWidth: 0,
-                          flex: 1,
-                          fontSize: 10,
-                          lineHeight: 1.45,
-                          color: 'var(--fg-muted)',
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          gap: 3,
-                          overflow: 'hidden',
-                        }}
-                        title={item.description}
-                      >
-                        <FolderIcon name={getLastPathSegment(item.description)} size={12} />
-                        <span
-                          style={{
-                            overflow: 'hidden',
-                            textOverflow: 'ellipsis',
-                            whiteSpace: 'nowrap',
-                          }}
-                        >
-                          {item.description}
-                        </span>
-                      </span>
-                    </>
-                  )}
-                </span>
-                <span
-                  style={{
-                    fontSize: 10,
-                    color: 'var(--fg-muted)',
-                    flexShrink: 0,
-                    marginLeft: 8,
-                    alignSelf: 'center',
-                  }}
-                >
-                  {slashItem ? (
+                    <span
+                      aria-hidden="true"
+                      style={{
+                        width: 6,
+                        height: 6,
+                        borderRadius: 999,
+                        flexShrink: 0,
+                        background: getSlashBadgeStyle(group.key).color,
+                      }}
+                    />
                     <span
                       style={{
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        height: 18,
-                        padding: '0 6px',
-                        borderRadius: 999,
                         fontSize: 10,
                         fontWeight: 700,
-                        letterSpacing: '0.01em',
-                        ...getSlashBadgeStyle(slashItem.source),
+                        letterSpacing: '0.02em',
+                        color: 'var(--fg-muted)',
                       }}
                     >
-                      {slashItem.badgeLabel ?? '命令'}
+                      {group.label}
                     </span>
-                  ) : mentionItem?.isDirectory ? (
-                    '›'
-                  ) : (
-                    '@'
-                  )}
-                </span>
-              </button>
-            );
-          })}
+                    <span
+                      style={{
+                        fontSize: 10,
+                        fontWeight: 600,
+                        color: 'var(--fg-subtle)',
+                        fontVariantNumeric: 'tabular-nums',
+                      }}
+                    >
+                      {group.entries.length}
+                    </span>
+                    <span
+                      aria-hidden="true"
+                      style={{ flex: 1, height: 1, background: 'var(--border-subtle)' }}
+                    />
+                  </div>
+                  {group.entries.map(({ item, index }) => (
+                    <ComposerMenuItemRow
+                      key={item.id}
+                      item={item}
+                      index={index}
+                      selected={index === composerMenu.selectedIndex}
+                      composerItemRefs={composerItemRefs}
+                      onComposerHover={onComposerHover}
+                      onApplyComposerSelection={onApplyComposerSelection}
+                    />
+                  ))}
+                </div>
+              ))
+            : currentItems.map((item, index) => (
+                <ComposerMenuItemRow
+                  key={item.id}
+                  item={item}
+                  index={index}
+                  selected={index === composerMenu.selectedIndex}
+                  composerItemRefs={composerItemRefs}
+                  onComposerHover={onComposerHover}
+                  onApplyComposerSelection={onApplyComposerSelection}
+                />
+              ))}
         </div>
       </div>
     </div>
+  );
+}
+
+interface ComposerMenuItemRowProps {
+  item: SlashCommandItem | MentionItem;
+  index: number;
+  selected: boolean;
+  composerItemRefs: RefObject<Array<HTMLButtonElement | null>>;
+  onComposerHover: (index: number) => void;
+  onApplyComposerSelection: (item: SlashCommandItem | MentionItem) => void | Promise<void>;
+}
+
+function ComposerMenuItemRow({
+  item,
+  index,
+  selected,
+  composerItemRefs,
+  onComposerHover,
+  onApplyComposerSelection,
+}: ComposerMenuItemRowProps) {
+  const slashItem = item.kind === 'slash' ? item : null;
+  const mentionItem = item.kind === 'mention' ? item : null;
+  return (
+    <button
+      ref={(node) => {
+        // 元素表归父组件所有（键盘导航要按 index 聚焦），写它的 current 属
+        // 「修改 props」，按 React Compiler 要求收进模块函数。
+        writeRefItem(composerItemRefs, index, node);
+      }}
+      type="button"
+      onMouseEnter={() => {
+        onComposerHover(index);
+      }}
+      onClick={() => {
+        void onApplyComposerSelection(item);
+      }}
+      style={{
+        width: '100%',
+        textAlign: 'left',
+        border: 'none',
+        borderRadius: 10,
+        background: selected ? 'var(--accent-muted)' : 'transparent',
+        color: 'var(--fg-strong)',
+        padding: '5px 8px',
+        cursor: 'pointer',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: 10,
+      }}
+    >
+      <span
+        style={{
+          minWidth: 0,
+          flex: 1,
+          display: 'flex',
+          alignItems: 'center',
+          gap: 5,
+        }}
+      >
+        {mentionItem &&
+          (mentionItem.isDirectory ? (
+            <FolderIcon name={getLastPathSegment(mentionItem.label)} size={14} />
+          ) : (
+            <FileIcon path={mentionItem.id} size={14} />
+          ))}
+        <span
+          style={{
+            ...composerListPrimaryTextStyle,
+            flexShrink: 0,
+            maxWidth: item.description ? '45%' : '100%',
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+            whiteSpace: 'nowrap',
+          }}
+          title={item.label}
+        >
+          {item.label}
+        </span>
+        {item.description && (
+          <>
+            <span
+              aria-hidden="true"
+              style={{
+                color: 'var(--fg-subtle)',
+                fontSize: 10,
+                flexShrink: 0,
+              }}
+            >
+              ·
+            </span>
+            <span
+              style={{
+                minWidth: 0,
+                flex: 1,
+                fontSize: 10,
+                lineHeight: 1.45,
+                color: 'var(--fg-muted)',
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 3,
+                overflow: 'hidden',
+              }}
+              title={item.description}
+            >
+              <FolderIcon name={getLastPathSegment(item.description)} size={12} />
+              <span
+                style={{
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                }}
+              >
+                {item.description}
+              </span>
+            </span>
+          </>
+        )}
+      </span>
+      <span
+        style={{
+          fontSize: 10,
+          color: 'var(--fg-muted)',
+          flexShrink: 0,
+          marginLeft: 8,
+          alignSelf: 'center',
+        }}
+      >
+        {slashItem ? (
+          <span
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              height: 18,
+              padding: '0 6px',
+              borderRadius: 999,
+              fontSize: 10,
+              fontWeight: 700,
+              letterSpacing: '0.01em',
+              ...getSlashBadgeStyle(slashItem.source),
+            }}
+          >
+            {slashItem.badgeLabel ?? '命令'}
+          </span>
+        ) : mentionItem?.isDirectory ? (
+          '›'
+        ) : (
+          '@'
+        )}
+      </span>
+    </button>
   );
 }
 

@@ -85,4 +85,60 @@ describe('buildComposerSlashItems 去重', () => {
   it('空输入不抛错', () => {
     expect(buildComposerSlashItems({ commandDescriptors: [] })).toEqual([]);
   });
+
+  it('能力条目插入高亮 token，语义指令留在 promptText 供发送时展开', () => {
+    const items = buildComposerSlashItems({
+      commandDescriptors: [],
+      installedSkills: [{ id: 'skill-git', label: 'git-master', description: 'git 工作流' }],
+      agentTools: [{ name: 'bash', description: '执行命令' }],
+      agents: [{ id: 'agent-1', kind: 'agent', label: 'Hephaestus', description: '实现' }],
+      mcpServers: [{ id: 'mcp-1', kind: 'mcp', label: 'grep app', description: '检索' }],
+    });
+
+    expect(items.find((item) => item.source === 'skill')).toMatchObject({
+      token: '/git-master',
+      insertText: '/git-master ',
+      promptText: '使用技能「git-master」：',
+    });
+    expect(items.find((item) => item.source === 'tool')).toMatchObject({
+      token: '/bash',
+      insertText: '/bash ',
+      promptText: '使用 Agent 工具「bash」：',
+    });
+    expect(items.find((item) => item.source === 'agent')).toMatchObject({
+      token: '/Hephaestus',
+      insertText: '/Hephaestus ',
+      promptText: '使用 Agent「Hephaestus」：',
+    });
+    expect(items.find((item) => item.source === 'mcp')).toMatchObject({
+      token: '/grep-app',
+      insertText: '/grep-app ',
+      promptText: '使用 MCP「grep app」：',
+    });
+  });
+
+  it('hidden 内部指令不进入菜单候选，可见指令保留', () => {
+    const hiddenCommand: CommandDescriptor = {
+      id: 'slash-internal',
+      label: '/internal',
+      description: '内部工作流指令',
+      contexts: ['composer'],
+      execution: 'server',
+      action: { kind: 'generate_handoff' },
+      hidden: true,
+    };
+    const visibleCommand: CommandDescriptor = {
+      ...hiddenCommand,
+      id: 'slash-visible',
+      label: '/visible',
+      hidden: false,
+    };
+
+    const items = buildComposerSlashItems({
+      commandDescriptors: [hiddenCommand, visibleCommand],
+    });
+
+    expect(items.map((item) => item.id)).toEqual(['slash-visible']);
+    expect(items.map((item) => item.label)).toEqual(['/visible']);
+  });
 });

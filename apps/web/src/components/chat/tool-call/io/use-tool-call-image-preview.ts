@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
 import { createWorkspaceClient } from '@openAwork/web-client';
 import { useAuthStore } from '../../../../stores/auth/auth.js';
-import { useUIStateStore, useWorkspaceReadIdentity } from '../../../../stores/ui/uiState.js';
+import { useWorkspaceReadIdentity } from '../../../../stores/ui/uiState.js';
+import { useActiveWorkspaceRoot } from '../../../../hooks/workspace/useActiveWorkspaceRoot.js';
 import { loadPreviewContent } from '../../../../utils/file/load-preview-content.js';
 import { useGenerateImageArtifact } from '../generate-image/use-artifact.js';
 import type { ToolCallImageSource } from '../shared/tool-call-image-source.js';
@@ -39,9 +40,9 @@ export function useToolCallImagePreview(
   const token = useAuthStore((s) => s.accessToken);
   const gatewayUrl = useAuthStore((s) => s.gatewayUrl);
   const identity = useWorkspaceReadIdentity();
-  const selectedWorkspacePath = useUIStateStore((s) => s.selectedWorkspacePath);
-  const fileTreeRootPath = useUIStateStore((s) => s.fileTreeRootPath);
-  const workspaceRoot = selectedWorkspacePath ?? fileTreeRootPath ?? null;
+  // 会话绑定的工作区优先于侧栏选中值 / 文件树浏览根：预览 path 来自当前会话
+  // 的转录，拿另一个项目的根去收窄会被网关判越界（403）。
+  const workspaceRoot = useActiveWorkspaceRoot();
 
   const [workspaceState, setWorkspaceState] = useState<WorkspacePreviewState>({ status: 'idle' });
   const [retryNonce, setRetryNonce] = useState(0);
@@ -76,6 +77,9 @@ export function useToolCallImagePreview(
           path: workspacePath,
           workspaceRoot,
           identity,
+          // 工具卡图片来自会话转录，可能指向另一个项目的 temp/ 目录；只读预览
+          // 不应因当前工作区根不同而报错（网关仍校验全局白名单与用户权限）。
+          allowOutsideWorkspace: true,
         });
         if (cancelled) {
           // 请求落地前依赖已切换 / 组件已卸载：立刻释放 objectURL。

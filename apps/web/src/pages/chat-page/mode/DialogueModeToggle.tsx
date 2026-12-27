@@ -1,5 +1,5 @@
 import type { CSSProperties } from 'react';
-import { DIALOGUE_MODE_OPTIONS, type DialogueMode } from './dialogue-mode.js';
+import { DIALOGUE_MODE_OPTIONS, type DialogueMode } from '../../../utils/chat/dialogue-mode.js';
 import './DialogueModeToggle.css';
 
 type ModeTone = 'accent' | 'aux' | 'contrast';

@@ -872,7 +872,9 @@ const SubSessionDetailPanel = React.memo(function SubSessionDetailPanel({
         sessionStateStatus={session?.state_status}
       />
 
-      {pendingPermissions.some((permission) => permission.status === 'pending') && (
+      {pendingPermissions.some(
+        (permission) => permission.status === 'pending' || permission.status === 'deciding',
+      ) && (
         <div
           role="alert"
           aria-label="子代理正在等待权限审批"
@@ -900,7 +902,9 @@ const SubSessionDetailPanel = React.memo(function SubSessionDetailPanel({
               等待权限审批
             </div>
             {pendingPermissions
-              .filter((permission) => permission.status === 'pending')
+              .filter(
+                (permission) => permission.status === 'pending' || permission.status === 'deciding',
+              )
               .slice(0, 2)
               .map((permission) => (
                 <div

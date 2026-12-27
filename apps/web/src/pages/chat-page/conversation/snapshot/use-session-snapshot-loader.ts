@@ -43,10 +43,21 @@ import {
   type RunEventPrefixBuffer,
 } from '../../../../utils/session/recovery-run-event-buffer.js';
 import { traceSnapshotMessageUpdate } from '../../../../utils/perf/chat-message-update-trace.js';
+import { reconcilePendingPermissionsSnapshot } from '../../../../utils/permission/pending-permission-state.js';
 
 export interface SessionSnapshotLoaderRefs {
   currentSessionViewRef: React.MutableRefObject<{ epoch: number; sessionId: string | null }>;
   streamingRef: React.MutableRefObject<boolean>;
+  /**
+   * 当前会话的待审批权限列表 ref（由 ChatPage 维护）。
+   *
+   * 用来在快照请求发出时记录「当时已有哪些 requestId」：/status 与 /recovery 都是
+   * 异步请求，响应可能在一条实时 `permission_asked` 到达之后才回来。若直接拿响应
+   * 替换 pendingPermissions，旧快照里的空列表会把刚弹出的审批清掉（下一拍又补回来
+   * → 浮窗一闪而过）。有了发起时的 id 集合，就能只移除「发起时就存在、响应里已
+   * 消失」的条目，保留请求期间新到达的 pending。
+   */
+  pendingPermissionsRef?: React.MutableRefObject<PendingPermissionRequest[]>;
 }
 
 export interface SessionSnapshotLoaderSetters {
@@ -175,7 +186,7 @@ export function useSessionSnapshotLoader(
   refs: SessionSnapshotLoaderRefs,
   setters: SessionSnapshotLoaderSetters,
 ): SessionSnapshotLoaderReturn {
-  const { currentSessionViewRef, streamingRef } = refs;
+  const { currentSessionViewRef, streamingRef, pendingPermissionsRef } = refs;
   const {
     setMessages,
     setMessageRatings,
@@ -216,6 +227,9 @@ export function useSessionSnapshotLoader(
     async (targetSessionId: string, signal?: AbortSignal, expectedSessionViewEpoch?: number) => {
       if (!token) return;
       const sessionViewEpoch = expectedSessionViewEpoch ?? currentSessionViewRef.current.epoch;
+      const pendingStartIds = pendingPermissionsRef
+        ? new Set(pendingPermissionsRef.current.map((item) => item.requestId))
+        : null;
       let status: SessionStatusReadModel;
       try {
         status = await createSessionsClient(gatewayUrl).getStatus(token, targetSessionId, {
@@ -260,7 +274,14 @@ export function useSessionSnapshotLoader(
       setChildSessions((previous) => mergeChildSessions(previous, status.children));
       setSessionTasks((previous) => mergeSessionTasks(previous, status.tasks));
       setPendingPermissions((previous) =>
-        preserveEqualList(previous, pendingInteractions.pendingPermissions),
+        preserveEqualList(
+          previous,
+          reconcilePendingPermissionsSnapshot({
+            previous,
+            incoming: pendingInteractions.pendingPermissions,
+            startIds: pendingStartIds,
+          }),
+        ),
       );
       setPendingQuestions((previous) =>
         preserveEqualList(previous, pendingInteractions.pendingQuestions),
@@ -373,6 +394,9 @@ export function useSessionSnapshotLoader(
       if (!token) return;
       const sessionViewEpoch =
         options?.expectedSessionViewEpoch ?? currentSessionViewRef.current.epoch;
+      const pendingStartIds = pendingPermissionsRef
+        ? new Set(pendingPermissionsRef.current.map((item) => item.requestId))
+        : null;
       const sessionsClient = createSessionsClient(gatewayUrl);
       // 增量续读要求 messageLimit 生效（服务端只在活跃 scope 的 turnLimit 分支下认游标），
       // 否则退回全量，避免把「全 session 事件」和「单 scope 增量」拼在一起。
@@ -497,7 +521,14 @@ export function useSessionSnapshotLoader(
         setChildSessions((previous) => mergeChildSessions(previous, recovery.children));
         setSessionTasks((previous) => mergeSessionTasks(previous, recovery.tasks));
         setPendingPermissions((previous) =>
-          preserveEqualList(previous, prepared.pendingPermissions),
+          preserveEqualList(
+            previous,
+            reconcilePendingPermissionsSnapshot({
+              previous,
+              incoming: prepared.pendingPermissions,
+              startIds: pendingStartIds,
+            }),
+          ),
         );
         setPendingQuestions((previous) => preserveEqualList(previous, prepared.pendingQuestions));
         // 标量，React 按 Object.is 自动跳过，无需 preserve。

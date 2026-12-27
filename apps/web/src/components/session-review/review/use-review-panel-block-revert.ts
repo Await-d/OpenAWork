@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import type { DiffChangeBlock } from '@openAwork/shared-ui';
 import { createSessionsClient } from '@openAwork/web-client';
+import type { SessionFileContentRevertInput } from '@openAwork/web-client';
 import { toast } from '../../../components/common/feedback/ToastNotification.js';
 import { buildRevertedFileContent } from './review-panel-block-revert.js';
 import type { ReviewPanelFileGroup } from './review-panel-file-groups.js';
@@ -21,9 +22,18 @@ export interface ReviewPanelBlockRevertTarget {
 export interface UseReviewPanelBlockRevertInput {
   readonly gatewayUrl: string;
   readonly onRefetch: () => void;
+  /** 块级回滚的实现；缺省走会话 owner 端点（Chat / Team owner）。 */
+  readonly revertFileContent?: ReviewPanelRevertFileContent;
   readonly sessionId: string | null;
   readonly token: string | null;
 }
+
+/** 回滚一个变更块的实现（共享会话的 `operate` 权限走 shared 端点）。 */
+export type ReviewPanelRevertFileContent = (
+  token: string,
+  sessionId: string,
+  input: SessionFileContentRevertInput,
+) => Promise<unknown>;
 
 export interface UseReviewPanelBlockRevertResult {
   readonly pendingTarget: ReviewPanelBlockRevertTarget | null;
@@ -43,6 +53,7 @@ export interface UseReviewPanelBlockRevertResult {
 export function useReviewPanelBlockRevert({
   gatewayUrl,
   onRefetch,
+  revertFileContent,
   sessionId,
   token,
 }: UseReviewPanelBlockRevertInput): UseReviewPanelBlockRevertResult {
@@ -68,7 +79,15 @@ export function useReviewPanelBlockRevert({
 
     setPendingTarget({ blockId: block.id, file: group.file });
     try {
-      await createSessionsClient(gatewayUrl).revertFileContent(token, sessionId, {
+      const revert =
+        revertFileContent ??
+        ((revertToken, revertSessionId, revertInput) =>
+          createSessionsClient(gatewayUrl).revertFileContent(
+            revertToken,
+            revertSessionId,
+            revertInput,
+          ));
+      await revert(token, sessionId, {
         blockIds: [block.id],
         filePath: group.file,
         nextContent,

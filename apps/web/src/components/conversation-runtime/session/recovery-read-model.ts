@@ -6,6 +6,7 @@ import {
 } from '@openAwork/web-client';
 import type { PendingPermissionRequest, PendingQuestionRequest } from '@openAwork/web-client';
 import { normalizeChatMessages, type ChatMessage } from '../messages/support.js';
+import { filterLocallyResolvedPermissionRequests } from '../../../utils/permission/permission-resolved-registry.js';
 import { filterTranscriptMessages } from '../messages/transcript-visibility.js';
 
 interface RecoverySessionRecord {
@@ -81,7 +82,9 @@ export function getRecoveryPendingInteractions(source: RecoveryPendingInteractio
     pendingPermissions.length > 0 ? pendingPermissions : fallbackPendingPermissions;
   const resolvedPendingQuestions =
     pendingQuestions.length > 0 ? pendingQuestions : fallbackPendingQuestions;
-  const dedupedPendingPermissions = dedupePendingPermissionRequests(resolvedPendingPermissions);
+  const dedupedPendingPermissions = filterLocallyResolvedPermissionRequests(
+    dedupePendingPermissionRequests(resolvedPendingPermissions),
+  );
 
   return {
     pendingPermissions: dedupedPendingPermissions,

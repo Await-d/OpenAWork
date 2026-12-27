@@ -137,6 +137,12 @@
   animation: pulse 1.5s ease-in-out infinite;
 }
 
+@media (prefers-reduced-motion: reduce) {
+  .terminal-tab-overflow__pulse {
+    animation: none;
+  }
+}
+
 /* 「我的终端」标记：空心方块，与 agent 终端区分（与 tab 条的 data-source 同语义）。 */
 .terminal-tab-overflow__user {
   flex-shrink: 0;

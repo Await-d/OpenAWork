@@ -426,6 +426,9 @@ export function useChatPendingActions(options: UseChatPendingActionsOptions): Ch
         setStreamError('当前未登录，无法处理权限审批。');
         return;
       }
+      if (request.status === 'deciding') {
+        return;
+      }
 
       setInlinePermissionPendingDecision({
         decision,
@@ -541,7 +544,8 @@ export function useChatPendingActions(options: UseChatPendingActionsOptions): Ch
         inlinePermissionPendingDecision?.requestId === requestId
           ? inlinePermissionPendingDecision.decision
           : null;
-      const disabled = pendingDecision !== null;
+      const isDeciding = request.status === 'deciding';
+      const disabled = pendingDecision !== null || isDeciding;
       // 内联快捷条是**紧凑列表**，只渲染可用档：不可用档的 pattern 等于 scope，
       // 既会与「仅本次指令」同时高亮（判定走 pattern 兜底），点下去也是静默降级。
       // 完整弹窗才需要三档置灰的说明位，它自己消费 `levels`。
@@ -587,10 +591,16 @@ export function useChatPendingActions(options: UseChatPendingActionsOptions): Ch
             onClick: () => void handleInlinePermissionDecision(request, 'reject'),
           },
         ],
-        pendingLabel: pendingDecision
-          ? '正在提交审批结果…'
-          : '推荐：本会话允许 · 临时：允许一次 · 持久：永久允许',
-        helperMessage: pendingDecision ? undefined : '永久允许会记住后续同类请求，请谨慎选择。',
+        pendingLabel: isDeciding
+          ? '父代理正在自动裁决，请稍候…'
+          : pendingDecision
+            ? '正在提交审批结果…'
+            : '推荐：本会话允许 · 临时：允许一次 · 持久：永久允许',
+        helperMessage: isDeciding
+          ? undefined
+          : pendingDecision
+            ? undefined
+            : '永久允许会记住后续同类请求，请谨慎选择。',
         errorMessage: inlinePermissionErrors[requestId],
         scopeLevels,
         selectedScopeCategory: selectedScopeLevel?.category,

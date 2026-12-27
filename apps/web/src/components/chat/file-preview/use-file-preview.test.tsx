@@ -1,9 +1,35 @@
 // @vitest-environment jsdom
 
-import { act, cleanup, renderHook } from '@testing-library/react';
+import { act, cleanup, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useAuthStore } from '../../../stores/auth/auth.js';
 import { EMPTY_READ_IDENTITY, useUIStateStore } from '../../../stores/ui/uiState.js';
+
+const notificationEventsMock = vi.hoisted(() => ({
+  subscriber: null as null | {
+    onWorkspaceFilesChanged?: (event: {
+      type: 'workspace.files.changed';
+      reason: 'tool_write' | 'http_write' | 'git_write';
+      workspaceRoot: string;
+      sessionId: string | null;
+      timestamp: number;
+    }) => void;
+  },
+}));
+
+vi.mock('../../../stores/notification-events.js', () => ({
+  subscribeNotificationEvents: (
+    subscription: NonNullable<typeof notificationEventsMock.subscriber>,
+  ): (() => void) => {
+    notificationEventsMock.subscriber = subscription;
+    return () => {
+      if (notificationEventsMock.subscriber === subscription) {
+        notificationEventsMock.subscriber = null;
+      }
+    };
+  },
+}));
+
 import { __clearBareFilenameResolutionCacheForTest } from './resolve-bare-filename.js';
 import { invalidateFilePreviewCache } from './use-file-preview.js';
 import { useFilePreview } from './use-file-preview.js';
@@ -284,6 +310,57 @@ describe('useFilePreview', () => {
     expect(readUrls).toHaveLength(1);
     expect(readUrls[0]).toContain('workspaceRoot=/workspace/demo');
     expect(readUrls[0]).not.toContain('/workspace/previous-project');
+  });
+
+  it('workspace.files.changed 会失效缓存并让已打开的浮层重拉最新内容', async () => {
+    let content = 'line1\nline2\nline3';
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = resolveRequestUrl(input);
+      if (url.includes('/workspace/file?')) {
+        return new Response(JSON.stringify({ content }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.includes('/workspace/find-by-name')) {
+        return new Response(JSON.stringify({ results: [{ path: FILE_PATH }] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { result } = renderHook(() => useFilePreview(FILE_PATH, 1));
+    await flushAsyncWork();
+    expect(result.current.status).toBe('ready');
+    if (result.current.status === 'ready') {
+      expect(result.current.snippet.lines).toContain('line2');
+    }
+
+    content = 'fresh1\nfresh2\nfresh3';
+    act(() => {
+      notificationEventsMock.subscriber?.onWorkspaceFilesChanged?.({
+        type: 'workspace.files.changed',
+        reason: 'http_write',
+        workspaceRoot: '/workspace/demo',
+        sessionId: null,
+        timestamp: Date.now(),
+      });
+    });
+    await flushAsyncWork();
+
+    await waitFor(() => {
+      expect(result.current.status).toBe('ready');
+    });
+    if (result.current.status === 'ready') {
+      expect(result.current.snippet.lines).toContain('fresh2');
+    }
+    const readCalls = fetchMock.mock.calls.filter(([input]) =>
+      resolveRequestUrl(input).includes('/workspace/file?'),
+    );
+    expect(readCalls.length).toBeGreaterThanOrEqual(2);
   });
 
   it('文件树浏览根不得当作读取边界（它可能停在另一个项目）', async () => {

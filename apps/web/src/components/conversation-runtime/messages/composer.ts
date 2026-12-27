@@ -29,13 +29,24 @@ export interface WorkspaceFileMentionItem {
 export interface SlashCommandItem {
   id: string;
   kind: 'slash';
-  source: 'agent' | 'command' | 'mcp' | 'skill' | 'tool';
+  source: 'agent' | 'command' | 'mcp' | 'quick' | 'skill' | 'tool';
   type: 'action' | 'insert';
   label: string;
   description: string;
   onSelect: () => Promise<void>;
   badgeLabel?: string;
   insertText?: string;
+  /**
+   * 输入框里高亮与发送展开所识别的规范 token（含前导 `/`，不含尾随空格）。
+   * 能力条目（技能 / 工具 / Agent / MCP）选中后只把这个 token 写进输入框，
+   * 由高亮层做强调展示，不再把整句指令文本塞进输入框。
+   */
+  token?: string;
+  /**
+   * 发送给模型时替换 `token` 的语义指令文本（例如 `使用技能「git-master」：`）。
+   * 缺省表示按用户输入原样发送（服务端斜杠命令走这条路径）。
+   */
+  promptText?: string;
   /**
    * 选中即发送：`type: 'insert'` 的条目命中时，先把 `insertText` 写回输入框，
    * 再**立即**以该文本提交一次，而不是停在「已补全、等用户回车」的状态。

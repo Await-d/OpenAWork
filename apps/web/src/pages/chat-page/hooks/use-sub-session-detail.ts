@@ -13,6 +13,7 @@ import {
 } from '../../../components/conversation-runtime/messages/support.js';
 import { filterTranscriptMessages } from '../../../components/conversation-runtime/messages/transcript-visibility.js';
 import { startSequentialPolling } from '../../../components/conversation-runtime/session/sequential-polling.js';
+import { filterLocallyResolvedPermissionRequests } from '../../../utils/permission/permission-resolved-registry.js';
 
 export interface SubSessionDetailState {
   error: string | null;
@@ -194,7 +195,7 @@ export function useSubSessionDetail(
             messages,
             pendingPermissions: sameByKey(previous.pendingPermissions, permissionsResult.perms)
               ? previous.pendingPermissions
-              : permissionsResult.perms,
+              : filterLocallyResolvedPermissionRequests(permissionsResult.perms),
             session,
             tasks: sameByKey(previous.tasks, tasksResult.tasks)
               ? previous.tasks

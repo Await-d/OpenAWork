@@ -127,7 +127,7 @@ describe('BatchToolCallCard', () => {
               status: 'error',
               isError: true,
               output:
-                'Tool "bash" requires approval before it can run. Permission request req-1 has been created. Ask the user to approve it, then retry.',
+                'Tool "bash" requires approval before it can run. Permission request req-1 has been created. Wait for the user to approve it; do not call this tool again. The system will resume automatically after approval.',
             },
           ],
         }}

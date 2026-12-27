@@ -136,7 +136,7 @@ describe('detectMinimalProcessRuns', () => {
     expect(plan.headByTail.get(1)).toBe(0);
   });
 
-  test('含运行中工具的流式消息是段边界（强制可见项不能并进合并段）', () => {
+  test('含运行中工具的流式消息仍参与合并（运行中不再算必须可见，避免撑开 → 折叠跳动）', () => {
     const streaming = {
       ...processRound('m2'),
       status: 'streaming' as const,
@@ -153,7 +153,10 @@ describe('detectMinimalProcessRuns', () => {
       ],
     };
     const plan = detectMinimalProcessRuns([processRound('m1'), streaming]);
-    expect(plan.runs.size).toBe(0);
+    const run = plan.runs.get(0);
+    expect(run?.indices).toEqual([0, 1]);
+    expect(run?.streamingIndex).toBe(1);
+    expect(plan.headByTail.get(1)).toBe(0);
   });
 
   test('带文件变更卡的消息是边界（合并只取 parts，会吞掉尾条的卡）', () => {
@@ -258,7 +261,7 @@ describe('detectMinimalProcessRuns', () => {
     expect(plan.runs.size).toBe(0);
   });
 
-  test('运行中 / 待审批的工具是段边界', () => {
+  test('运行中的纯过程轮参与合并（不再因运行中变成段边界）', () => {
     const running: ChatMessage = {
       id: 'm2',
       role: 'assistant',
@@ -277,6 +280,30 @@ describe('detectMinimalProcessRuns', () => {
     };
 
     const plan = detectMinimalProcessRuns([processRound('m1'), running, processRound('m3')]);
+    expect(plan.runs.get(0)?.indices).toEqual([0, 1, 2]);
+    expect(plan.headByTail.get(1)).toBe(0);
+    expect(plan.headByTail.get(2)).toBe(0);
+  });
+
+  test('待审批（paused）的工具仍是段边界（合并段不能把强制展开带进来）', () => {
+    const paused: ChatMessage = {
+      id: 'm2',
+      role: 'assistant',
+      content: '',
+      status: 'completed',
+      parts: [
+        {
+          id: 'm2-tool',
+          type: 'tool',
+          toolCallId: 'm2-tool',
+          toolName: 'bash',
+          input: {},
+          status: 'paused',
+        },
+      ],
+    };
+
+    const plan = detectMinimalProcessRuns([processRound('m1'), paused, processRound('m3')]);
     expect(plan.runs.size).toBe(0);
   });
 

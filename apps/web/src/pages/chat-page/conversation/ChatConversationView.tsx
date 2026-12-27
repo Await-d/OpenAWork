@@ -66,9 +66,12 @@ import { InlineQuestionPanel } from '../../../components/chat/misc/InlineQuestio
 import { UnifiedComposer } from '../../../components/chat/composer/UnifiedComposer.js';
 import type {
   UnifiedComposerActivity,
-  UnifiedComposerFeatures,
   UnifiedComposerSubmitPayload,
 } from '../../../components/chat/composer/UnifiedComposer.js';
+import {
+  buildComposerFeatures,
+  type ConversationComposerExtras,
+} from '../../../components/chat/composer/composer-features.js';
 import type { MentionFileSearchFn } from '../../../components/chat/composer/use-mention-file-search.js';
 import type { QueuedComposerPreview } from './composer/queued-composer-state.js';
 import { QueuedSendBubbles } from './composer/queued-send-bubbles.js';
@@ -76,7 +79,7 @@ import type { ComposerPermissionMode } from '../../../components/chat/composer/C
 import type { WorkspaceFileMentionItem } from '../../../components/conversation-runtime/messages/support.js';
 import type { ComposerStatsData } from '../../../components/chat/composer/ComposerStatsBar.js';
 import { WelcomeScreen } from '../../../components/chat/session/ChatPageSections.js';
-import type { DialogueMode } from '../mode/dialogue-mode.js';
+import type { DialogueMode } from '../../../utils/chat/dialogue-mode.js';
 import type { ComposerWorkspaceCatalog } from '../../../hooks/chat/useComposerWorkspaceCatalog.js';
 import type {
   ChatSettingsProvider,
@@ -92,8 +95,8 @@ import {
   SPLIT_CONTENT_MAX_WIDTH_RATIO_PERCENT,
 } from '../layout/conversation-layout-state.js';
 import type { ChatImageGenerationReferenceArtifact } from '../../../components/chat/image/ChatImageGenerationControls.js';
-import HistoryEditInlineEditor from './views/history-edit-dialog.js';
-import RetryModeDialog from './views/retry-mode-dialog.js';
+import HistoryEditInlineEditor from '../../../components/conversation-runtime/views/history-edit-dialog.js';
+import RetryModeDialog from '../../../components/conversation-runtime/views/retry-mode-dialog.js';
 import { useSnapshotAwareAction } from '../../../components/chat/snapshot/useSnapshotAwareAction.js';
 import { SnapshotRestoreConfirmDialog } from '../../../components/chat/snapshot/SnapshotRestoreConfirmDialog.js';
 import { ChatScrollBottomButton } from '../../../components/conversation-runtime/views/scroll-bottom-button.js';
@@ -123,19 +126,7 @@ import type {
 /** session 来源标识。仅用于埋点 / 调试，不参与业务分支。 */
 export type SessionConversationSource = 'chat' | 'team';
 
-/** chat-only composer 能力开关。team 应默认全关。 */
-export interface ConversationComposerExtras {
-  imageGeneration?: boolean;
-  skillRecommendation?: boolean;
-  multiSelect?: boolean;
-  bookmarks?: boolean;
-  promptTemplate?: boolean;
-  commandPalette?: boolean;
-  dialogueModeToggle?: boolean;
-  permissionMode?: boolean;
-  agentSwitch?: boolean;
-  voice?: boolean;
-}
+export type { ConversationComposerExtras } from '../../../components/chat/composer/composer-features.js';
 
 export interface HistoryEditPromptInput {
   text: string;
@@ -535,29 +526,7 @@ const LOAD_EARLIER_BTN_STYLE: CSSProperties = {
   flexShrink: 0,
 };
 
-// ─── 默认 features 计算（基于 composerExtras 推导）─────────────────────────
-
-function buildComposerFeatures(
-  extras: ConversationComposerExtras | undefined,
-  webSearchAvailable: boolean,
-): UnifiedComposerFeatures {
-  const ex = extras ?? {};
-  return {
-    attachments: true, // 附件是基础能力，不通过 extras 控制
-    voice: ex.voice ?? false,
-    modelPicker: true,
-    modelSettings: true,
-    webSearch: webSearchAvailable,
-    imageGen: ex.imageGeneration ?? false,
-    promptOptimize: true,
-    slashCommands: true,
-    mentions: true,
-    agentSwitch: ex.agentSwitch ?? false,
-    queuedMessages: true,
-    queuedMessageSteering: true,
-    permissionMode: ex.permissionMode ?? false,
-  };
-}
+// ─── 默认 features 计算（与 team 共用 shared composer-features）──────────────
 
 // ─── 主组件 ────────────────────────────────────────────────────────────────
 
@@ -741,7 +710,10 @@ export function ChatConversationView(props: ChatConversationViewProps): React.Re
     composerFooterSlot,
   } = props;
 
-  const composerFeatures = buildComposerFeatures(composerExtras, webSearchAvailable);
+  const composerFeatures = buildComposerFeatures(composerExtras, {
+    webSearchAvailable,
+    queuedMessageSteering: true,
+  });
 
   /**
    * 错误条上「继续对话」的忙态。

@@ -200,6 +200,37 @@ describe('isForcedVisibleProcessItem', () => {
     }
   });
 
+  test('includeRunning: false 时普通运行中工具不算强制可见（「简洁」档不再撑开）', () => {
+    const running = toolSingle('t1', { status: 'running' });
+    if (running.type !== 'tool-single') throw new Error('unreachable');
+    expect(isForcedVisibleProcessItem(running)).toBe(true);
+    expect(isForcedVisibleProcessItem(running, { includeRunning: false })).toBe(false);
+
+    // 阻塞态与对话记录不受影响：待审批 / 提问 / compaction 仍强制可见。
+    const paused = toolSingle('t2', { status: 'paused' });
+    const pending = toolSingle('t3', { pendingPermissionRequestId: 'req-1' });
+    const question = toolSingle('q1', { toolName: 'question', status: 'completed' });
+    const compaction = event('e1', { kind: 'compaction', status: 'success' });
+    for (const item of [paused, pending, question, compaction]) {
+      expect(isForcedVisibleProcessItem(item, { includeRunning: false })).toBe(true);
+    }
+  });
+
+  test('includeRunning: false 时工具组与运行中事件同样不强制可见', () => {
+    const group = toolGroup([tool('a'), tool('b', { status: 'running' })]);
+    if (group.type !== 'tool-group') throw new Error('unreachable');
+    expect(isForcedVisibleProcessItem(group)).toBe(true);
+    expect(isForcedVisibleProcessItem(group, { includeRunning: false })).toBe(false);
+
+    const runningEvent = event('e1', { kind: 'task', status: 'running' });
+    if (runningEvent.type !== 'event') throw new Error('unreachable');
+    expect(isForcedVisibleProcessItem(runningEvent, { includeRunning: false })).toBe(false);
+
+    const pausedEvent = event('e2', { kind: 'task', status: 'paused' });
+    if (pausedEvent.type !== 'event') throw new Error('unreachable');
+    expect(isForcedVisibleProcessItem(pausedEvent, { includeRunning: false })).toBe(true);
+  });
+
   /**
    * `isError` 与 `status` 是两个独立信号：前者来自工具结果的错误信封，后者来自调用生命周期。
    * 设置页对「简洁」档承诺「待审批 / 失败的工具仍会显示」，只认 `isError` 会让

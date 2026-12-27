@@ -42,6 +42,12 @@
   width: 6px;
 }
 
+@media (prefers-reduced-motion: reduce) {
+  .terminal-panel-collapsed-rail[data-has-running='true']::before {
+    animation: none;
+  }
+}
+
 @keyframes terminal-pulse {
   0%,
   100% {

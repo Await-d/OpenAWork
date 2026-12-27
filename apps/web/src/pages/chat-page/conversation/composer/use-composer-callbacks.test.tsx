@@ -214,6 +214,36 @@ describe('useComposerCallbacks', () => {
 
     expect(navigateInputHistory).not.toHaveBeenCalled();
   });
+
+  it('Backspace 在已识别的斜杠 token 尾部整体删除 token 与尾随空格', () => {
+    const { textarea } = renderHarness('/git-master 帮我提交', {
+      slashTokens: ['/git-master'],
+    });
+    if (!(textarea instanceof HTMLTextAreaElement)) {
+      throw new TypeError('Expected textarea element.');
+    }
+    textarea.setSelectionRange(12, 12);
+
+    fireEvent.keyDown(textarea, { key: 'Backspace' });
+
+    expect(textarea.value).toBe('帮我提交');
+  });
+
+  it('斜杠菜单打开时 Backspace 保持普通逐字编辑，不整体删除', () => {
+    const { textarea } = renderHarness('/git-master', {
+      slashTokens: ['/git-master'],
+      composerMenu: { type: 'slash', query: 'git-master', start: 0, end: 11, selectedIndex: 0 },
+    });
+    if (!(textarea instanceof HTMLTextAreaElement)) {
+      throw new TypeError('Expected textarea element.');
+    }
+    textarea.setSelectionRange(11, 11);
+
+    const notPrevented = fireEvent.keyDown(textarea, { key: 'Backspace' });
+
+    expect(notPrevented).toBe(true);
+    expect(textarea.value).toBe('/git-master');
+  });
 });
 
 describe('useComposerCallbacks @ 提及选择', () => {
@@ -385,7 +415,7 @@ describe('useComposerCallbacks @ 提及选择', () => {
     expect(harness.getMenu()).toBeNull();
   });
 
-  it('技能类斜杠条目仍然只补全，不自动发送', async () => {
+  it('技能类斜杠条目只补全高亮 token，不替换成整句指令文本，也不自动发送', async () => {
     const sendMessage = vi.fn(async () => true);
     const harness = renderSelectionHarness({
       initialInput: '/git',
@@ -398,7 +428,9 @@ describe('useComposerCallbacks @ 提及选择', () => {
         type: 'insert',
         label: 'git-master',
         description: 'git 工作流',
-        insertText: '使用技能「git-master」：',
+        token: '/git-master',
+        insertText: '/git-master ',
+        promptText: '使用技能「git-master」：',
         onSelect: async () => undefined,
       },
     });
@@ -406,6 +438,6 @@ describe('useComposerCallbacks @ 提及选择', () => {
     await harness.applySelection();
 
     expect(harness.sendMessage).not.toHaveBeenCalled();
-    expect(harness.getInput()).toBe('使用技能「git-master」：');
+    expect(harness.getInput()).toBe('/git-master ');
   });
 });

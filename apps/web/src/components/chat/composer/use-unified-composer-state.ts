@@ -30,7 +30,11 @@ import type {
   ComposerMenuState,
   WorkspaceFileMentionItem,
 } from '../../conversation-runtime/messages/support.js';
-import { sanitizeComposerPlainText } from '../../conversation-runtime/messages/support.js';
+import {
+  buildComposerSlashTokenEntries,
+  expandComposerSlashTokens,
+  sanitizeComposerPlainText,
+} from '../../conversation-runtime/messages/support.js';
 import { DEFAULT_IMAGE_GENERATION_SIZE, IMAGE_GENERATION_COUNT_RANGE } from '@openAwork/shared';
 import type { ImageGenerationPartialImage } from '@openAwork/web-client';
 import { useMentionFileSearch } from './use-mention-file-search.js';
@@ -39,7 +43,7 @@ import { useChatQueueStore } from '../../../stores/chat/chat-queue.js';
 import { logger } from '../../../utils/log/logger.js';
 import type { ChatSettingsProvider } from '../../../utils/chat/chat-session-defaults.js';
 import type { SavedChatImageDefaults } from '../../../utils/chat/chat-session-defaults.js';
-import type { DialogueMode } from '../../../pages/chat-page/mode/dialogue-mode.js';
+import type { DialogueMode } from '../../../utils/chat/dialogue-mode.js';
 import type { UnifiedComposerFeatures, UnifiedComposerSubmitPayload } from './UnifiedComposer.js';
 import type { ImageEditReferenceArtifact } from '../../../pages/chat-page/conversation/render/image-edit-reference-artifacts.js';
 import type { ComposerWorkspaceCatalog } from '../../../hooks/chat/useComposerWorkspaceCatalog.js';
@@ -752,6 +756,31 @@ export function useUnifiedComposerState(opts: UseUnifiedComposerStateOptions) {
     sessionId,
   ]);
 
+  // ─── Menu items hook ──────────────────────────────────────────────────────
+  const mentionSearchState = useMentionFileSearch({
+    enabled: composerMenu?.type === 'mention',
+    query: composerMenu?.type === 'mention' ? composerMenu.query : null,
+    search: searchMentionFiles,
+  });
+  const { slashCommandItems, slashCommandCatalog, mentionItems } = useComposerMenuItems({
+    composerMenu,
+    composerCommandDescriptors,
+    composerWorkspaceCatalog,
+    mentionSearch: mentionSearchState.result,
+  });
+  /**
+   * 输入框里展示的是 `/git-master` 这类 token；发送给模型前按目录展开成
+   * `使用技能「git-master」：`，保持模型收到的语义与旧版逐字一致。
+   */
+  const slashTokenEntries = useMemo(
+    () => (features.slashCommands ? buildComposerSlashTokenEntries(slashCommandCatalog) : []),
+    [features.slashCommands, slashCommandCatalog],
+  );
+  const slashHighlightTokens = useMemo(
+    () => slashTokenEntries.map((entry) => entry.token),
+    [slashTokenEntries],
+  );
+
   // ─── Send handler (constructs payload and delegates to parent) ────────────
   /**
    * 「已提交、但还没进入流式」的窗口期。
@@ -777,10 +806,11 @@ export function useUnifiedComposerState(opts: UseUnifiedComposerStateOptions) {
         return enqueueComposerMessage(overrideText);
       }
       const submittedText = overrideText ?? input;
-      if (submittedText.length > messageHardMaxChars) return false;
+      const requestText = expandComposerSlashTokens(submittedText, slashTokenEntries);
+      if (requestText.length > messageHardMaxChars) return false;
       const submittedDraftRevision = composerDraftRevisionRef.current;
       const payload: UnifiedComposerSubmitPayload = {
-        text: submittedText,
+        text: requestText,
         files: attachedFiles,
         attachmentItems,
         imageGenerationMode,
@@ -837,21 +867,9 @@ export function useUnifiedComposerState(opts: UseUnifiedComposerStateOptions) {
       onSubmit,
       recordSubmittedInputHistory,
       sessionBusyState,
+      slashTokenEntries,
     ],
   );
-
-  // ─── Menu items hook ──────────────────────────────────────────────────────
-  const mentionSearchState = useMentionFileSearch({
-    enabled: composerMenu?.type === 'mention',
-    query: composerMenu?.type === 'mention' ? composerMenu.query : null,
-    search: searchMentionFiles,
-  });
-  const { slashCommandItems, mentionItems } = useComposerMenuItems({
-    composerMenu,
-    composerCommandDescriptors,
-    composerWorkspaceCatalog,
-    mentionSearch: mentionSearchState.result,
-  });
 
   // ─── Composer callbacks hook ──────────────────────────────────────────────
   const {
@@ -867,6 +885,7 @@ export function useUnifiedComposerState(opts: UseUnifiedComposerStateOptions) {
     setInput,
     textareaRef,
     slashCommandItems,
+    slashTokens: slashHighlightTokens,
     mentionItems,
     stopCapability,
     streaming,
@@ -896,8 +915,23 @@ export function useUnifiedComposerState(opts: UseUnifiedComposerStateOptions) {
     const localSnapshot = queuedComposerScope
       ? (useChatQueueStore.getState().queuesByScope[queuedComposerScope] ?? [])
       : [];
-    // 「水合期间新追加」的判定基准：以实际采用的那份快照为准。
-    let sourceIds = new Set(localSnapshot.map((item) => item.id));
+    /**
+     * 「水合期间新追加」的判定基准：**水合开始那一刻本地已有的条目 id**。
+     *
+     * 不能用「服务端返回的 id」（旧实现 `sourceIds` 在拿到响应后被重写成服务端集合）：
+     * 服务端队列为空时，本地每一条旧条目都不在服务端集合里，会被整批误判成
+     * 「水合期间新追加」而保留下来——网关 auto-run 已把待发消息发出去并开始回复，
+     * 客户端收到 `composer_queue.changed` 重读到的空队列却被这条过滤挡掉，界面就
+     * 一直挂着「待发」气泡与队列面板（「将在当前回复结束后发送」），直到下一次
+     * flush 撞上条目已不存在才消失。localStorage 快照已降级为只读兜底、正常路径
+     * 不再写入，同样不能当基准。基准取「effect 启动时的内存队列」：之后才追加的
+     * 条目不在其中（保留），启动前就在的条目若服务端已没有则按远端消费清掉。
+     */
+    let hydrationStartIds = new Set(
+      (queuedComposerState.scope === queuedComposerScope ? queuedComposerState.items : []).map(
+        (item) => item.id,
+      ),
+    );
 
     const finishHydration = (items: QueuedComposerMessage[]) => {
       if (cancelled) return;
@@ -910,7 +944,9 @@ export function useUnifiedComposerState(opts: UseUnifiedComposerStateOptions) {
         // 删除，否则会被水合结果复活）。
         const appended =
           previous.scope === queuedComposerScope
-            ? previous.items.filter((item) => !sourceIds.has(item.id) && !hydrationIds.has(item.id))
+            ? previous.items.filter(
+                (item) => !hydrationStartIds.has(item.id) && !hydrationIds.has(item.id),
+              )
             : [];
         return {
           scope: queuedComposerScope,
@@ -988,8 +1024,12 @@ export function useUnifiedComposerState(opts: UseUnifiedComposerStateOptions) {
       if (cancelled) return;
 
       // null = 没问成（网关不可用 / 未登录），此时保留本地快照而不是清空队列。
+      // 同时清空「启动时已有」基准：没拿到服务端权威结果，内存里的本地条目一律
+      // 按「需保留」处理（不能被当成服务端已删除而清掉）。
       const sourceQueue = serverQueue ?? localSnapshot;
-      sourceIds = new Set(sourceQueue.map((item) => item.id));
+      if (serverQueue === null) {
+        hydrationStartIds = new Set();
+      }
 
       if (sourceQueue.length === 0) {
         finishHydration([]);
@@ -1048,9 +1088,10 @@ export function useUnifiedComposerState(opts: UseUnifiedComposerStateOptions) {
         queuedMessageId?: string;
       },
     ) => {
-      if ((overrideText ?? input).length > messageHardMaxChars) return false;
+      const requestText = expandComposerSlashTokens(overrideText ?? input, slashTokenEntries);
+      if (requestText.length > messageHardMaxChars) return false;
       const payload: UnifiedComposerSubmitPayload = {
-        text: overrideText ?? input,
+        text: requestText,
         files: options?.queuedFiles ?? attachedFiles,
         attachmentItems: options?.queuedAttachmentItems ?? attachmentItems,
         imageGenerationMode,
@@ -1377,6 +1418,7 @@ export function useUnifiedComposerState(opts: UseUnifiedComposerStateOptions) {
 
     // Menu items
     slashCommandItems,
+    slashHighlightTokens,
     mentionItems,
     mentionSearchState,
   };

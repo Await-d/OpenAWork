@@ -11,9 +11,16 @@ interface QuickTerminalToggleProps {
   open: boolean;
   onToggle: () => void;
   disabled?: boolean;
+  /** 按钮文字，默认「面板」（chat 顶栏与终端列表 chip 并排时用）；team 单独入口传「终端」。 */
+  label?: string;
 }
 
-export function QuickTerminalToggle({ open, onToggle, disabled }: QuickTerminalToggleProps) {
+export function QuickTerminalToggle({
+  open,
+  onToggle,
+  disabled,
+  label = '面板',
+}: QuickTerminalToggleProps) {
   const actionLabel = open ? '收起快捷终端面板' : '打开快捷终端面板';
 
   return (
@@ -59,7 +66,7 @@ export function QuickTerminalToggle({ open, onToggle, disabled }: QuickTerminalT
         <path d="M7 9 L10 12 L7 15" />
         <line x1="13" y1="15" x2="17" y2="15" />
       </svg>
-      <span>面板</span>
+      <span>{label}</span>
     </button>
   );
 }

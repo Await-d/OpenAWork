@@ -410,6 +410,49 @@ describe('折叠执行过程', () => {
     expect(container.querySelector('.execution-thought-run-header')?.textContent).toContain('思考');
   });
 
+  it('「简洁」档下运行中的工具段保持折叠（不会执行中撑开、结算后折回导致页面跳动）', () => {
+    useDisplayPreferencesStore.setState({ executionTraceMode: 'minimal' });
+
+    const runningTool: ChatMessage = {
+      id: 'minimal-running-tool',
+      role: 'assistant',
+      content: '',
+      parts: [
+        { id: 'running-reasoning', type: 'reasoning', text: '' },
+        {
+          id: 'running-tool-1',
+          type: 'tool',
+          toolCallId: 'call-running-1',
+          toolName: 'bash',
+          input: { command: 'npm test' },
+          status: 'running',
+        },
+      ],
+    };
+
+    render(
+      <>
+        {renderChatMessageContentWithOptions(runningTool, {
+          presentationMode: 'chat',
+          turnActive: true,
+        })}
+      </>,
+    );
+
+    const container = document.querySelector('.assistant-rich-content');
+    expect(container).not.toBeNull();
+    // 一行摘要 + 「进行中」标签；展开体不渲染（不会把页面撑开）。
+    expect(container?.querySelector('.execution-trace-header')).not.toBeNull();
+    expect(container?.querySelector('.execution-trace-body')).toBeNull();
+    expect(container?.querySelector('.execution-trace-status')?.textContent).toContain('进行中');
+    // 折叠头可交互：用户点开仍能看运行中的工具卡。
+    const header = container?.querySelector<HTMLButtonElement>('.execution-trace-header');
+    expect(header).not.toBeNull();
+    expect(header?.getAttribute('aria-disabled')).toBeNull();
+    if (header) fireEvent.click(header);
+    expect(container?.querySelector('.execution-trace-body')).not.toBeNull();
+  });
+
   it('「简洁」档下待审批的工具仍然渲染（不得把审批入口藏掉）', () => {
     useDisplayPreferencesStore.setState({ executionTraceMode: 'minimal' });
 

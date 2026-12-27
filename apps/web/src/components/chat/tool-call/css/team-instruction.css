@@ -1,0 +1,486 @@
+/* ═══════════════════════════════════════════════════════════════════
+ * tool-call/css/team-instruction.css
+ *
+ * 团队五层内置指令（reply_direct / route_to_orchestrate / submit_artifact /
+ * dispatch_package / submit_execution_result / submit_review ...）专属卡片。
+ *
+ * 视觉语言沿用现有 tool-call 体系：静息无底色、hover 浮出表面色、focus-visible
+ * 用 accent 环；左侧 2px 层色条 + 层级 chip 标明这条指令来自哪一层，卡片主体
+ * 呈现结构化字段 / 列表 / 长文本 / 进度，原始 JSON 只收在折叠详情里。
+ * ═══════════════════════════════════════════════════════════════════ */
+
+.team-instruction-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  margin: 4px 0;
+  padding-left: 8px;
+  border-left: 2px solid color-mix(in oklch, var(--team-instruction-accent) 55%, transparent);
+}
+
+.team-instruction-card [data-tone='default'] {
+  --team-tone: var(--fg-muted);
+}
+
+.team-instruction-card [data-tone='muted'] {
+  --team-tone: var(--fg-subtle);
+}
+
+.team-instruction-card [data-tone='info'] {
+  --team-tone: var(--info);
+}
+
+.team-instruction-card [data-tone='success'] {
+  --team-tone: var(--success);
+}
+
+.team-instruction-card [data-tone='warning'] {
+  --team-tone: var(--warning);
+}
+
+.team-instruction-card [data-tone='danger'] {
+  --team-tone: var(--danger);
+}
+
+/* ── 折叠行 ── */
+
+.team-instruction-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  padding: 4px 8px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  appearance: none;
+  transition:
+    background 0.15s ease,
+    border-color 0.15s ease;
+}
+
+.team-instruction-header:hover {
+  background: var(--bg-overlay);
+  border-color: var(--border-subtle);
+}
+
+.team-instruction-header:active {
+  background: var(--bg-surface);
+}
+
+.team-instruction-header:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 4px var(--accent-subtle);
+}
+
+.team-instruction-layer {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in oklch, var(--team-instruction-accent) 28%, transparent);
+  background: color-mix(in oklch, var(--team-instruction-accent) 12%, transparent);
+  color: var(--team-instruction-accent);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.team-instruction-action {
+  flex: 0 0 auto;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg-strong);
+  white-space: nowrap;
+}
+
+.team-instruction-outcome {
+  flex: 0 0 auto;
+  max-width: 160px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in oklch, var(--team-tone) 28%, transparent);
+  background: color-mix(in oklch, var(--team-tone) 12%, transparent);
+  color: var(--team-tone);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 18px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.team-instruction-headline {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 11px;
+  color: var(--fg-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.team-instruction-error {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 38%;
+  font-size: 10px;
+  color: var(--danger);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.team-instruction-elapsed {
+  flex: 0 0 auto;
+  font-size: 10px;
+  color: var(--fg-subtle);
+  font-variant-numeric: tabular-nums;
+}
+
+.team-instruction-chevron {
+  flex: 0 0 auto;
+  font-size: 9px;
+  line-height: 1;
+  color: var(--fg-subtle);
+}
+
+@media (max-width: 520px) {
+  .team-instruction-header {
+    flex-wrap: wrap;
+    row-gap: 4px;
+  }
+
+  .team-instruction-headline {
+    flex: 1 1 100%;
+    order: 10;
+    white-space: normal;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+  }
+
+  .team-instruction-chevron {
+    margin-left: auto;
+  }
+
+  .team-instruction-error {
+    max-width: 100%;
+  }
+}
+
+/* ── 展开体 ── */
+
+.team-instruction-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  margin-top: 4px;
+  padding: 8px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-surface);
+}
+
+.team-instruction-body[data-embedded='true'] {
+  margin: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+}
+
+.team-instruction-details {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  min-width: 0;
+}
+
+.team-instruction-detail-row {
+  display: grid;
+  grid-template-columns: 88px minmax(0, 1fr);
+  gap: 8px;
+  align-items: start;
+  min-width: 0;
+}
+
+.team-instruction-detail-label {
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.5;
+  color: var(--fg-muted);
+}
+
+.team-instruction-detail-value {
+  margin: 0;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--fg-default);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.team-instruction-detail-row[data-tone='warning'] .team-instruction-detail-value {
+  color: var(--warning);
+}
+
+.team-instruction-detail-row[data-tone='danger'] .team-instruction-detail-value {
+  color: var(--danger);
+}
+
+.team-instruction-mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+/* ── 列表段（问题 / 条款 / checklist / 文件 / 评审项）── */
+
+.team-instruction-section {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.team-instruction-section-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--fg-muted);
+}
+
+.team-instruction-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.team-instruction-list-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  padding: 4px 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  background: var(--bg-overlay);
+}
+
+.team-instruction-list-dot {
+  flex: 0 0 auto;
+  width: 8px;
+  height: 8px;
+  margin-top: 4px;
+  border-radius: 999px;
+  background: var(--team-tone);
+}
+
+.team-instruction-list-main {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.team-instruction-list-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.team-instruction-list-id {
+  flex: 0 0 auto;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: color-mix(in oklch, var(--team-tone) 12%, transparent);
+  color: var(--team-tone);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.team-instruction-list-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--fg-strong);
+  overflow-wrap: anywhere;
+}
+
+.team-instruction-list-meta {
+  flex: 0 0 auto;
+  font-size: 10px;
+  color: var(--fg-muted);
+  white-space: nowrap;
+}
+
+.team-instruction-list-detail {
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--fg-muted);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* ── 长文本 / 进度 / 结果 ── */
+
+.team-instruction-text-block {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.team-instruction-text {
+  margin: 0;
+  padding: 8px 12px;
+  max-height: 240px;
+  overflow-y: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  background: var(--bg-overlay);
+  color: var(--fg-default);
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.team-instruction-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.team-instruction-progress-track {
+  width: 100%;
+  height: 4px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--bg-overlay);
+}
+
+.team-instruction-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--team-instruction-accent);
+  transition: width 0.2s ease;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .team-instruction-progress-fill {
+    transition: none;
+  }
+}
+
+.team-instruction-progress-label {
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--fg-muted);
+  overflow-wrap: anywhere;
+}
+
+.team-instruction-result {
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--fg-muted);
+  overflow-wrap: anywhere;
+}
+
+.team-instruction-result[data-failed='true'] {
+  color: var(--danger);
+}
+
+/* ── 原始参数 / 输出（折叠详情）── */
+
+.team-instruction-raw {
+  padding-top: 4px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.team-instruction-raw > summary {
+  padding: 4px 0;
+  border-radius: 4px;
+  cursor: pointer;
+  font-size: 11px;
+  color: var(--fg-muted);
+  list-style: none;
+  user-select: none;
+}
+
+.team-instruction-raw > summary::-webkit-details-marker {
+  display: none;
+}
+
+.team-instruction-raw > summary::before {
+  content: '▸ ';
+  display: inline-block;
+  width: 12px;
+  font-size: 9px;
+}
+
+.team-instruction-raw[open] > summary::before {
+  content: '▾ ';
+}
+
+.team-instruction-raw > summary:hover {
+  color: var(--fg-default);
+  background: var(--bg-overlay);
+}
+
+.team-instruction-raw > summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 4px var(--accent-subtle);
+}
+
+.team-instruction-raw-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 4px;
+  min-width: 0;
+}
+
+.team-instruction-raw-section {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.team-instruction-raw-pre {
+  margin: 0;
+  padding: 8px 12px;
+  max-height: 200px;
+  overflow-y: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  background: var(--bg-base);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--fg-default);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

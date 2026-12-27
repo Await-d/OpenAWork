@@ -24,6 +24,11 @@ export interface ComposerMenuItemsDeps {
 
 export interface ComposerMenuItemsReturn {
   slashCommandItems: SlashCommandItem[];
+  /**
+   * 全量斜杠条目（不按当前菜单查询过滤）：供输入框高亮与发送时展开 token 使用。
+   * 菜单关闭时 `slashCommandItems` 为空，但这里仍需保留完整目录。
+   */
+  slashCommandCatalog: SlashCommandItem[];
   mentionItems: MentionItem[];
 }
 
@@ -35,7 +40,7 @@ export function useComposerMenuItems(deps: ComposerMenuItemsDeps): ComposerMenuI
   const mentionMenuOpen = composerMenu?.type === 'mention';
   const [mentionBots, setMentionBots] = useState<BotView[]>([]);
 
-  const slashCommandItems = useMemo<SlashCommandItem[]>(() => {
+  const slashCommandCatalog = useMemo<SlashCommandItem[]>(() => {
     const allItems = buildComposerSlashItems({
       agents: composerWorkspaceCatalog.agents,
       commandDescriptors: composerCommandDescriptors,
@@ -49,12 +54,13 @@ export function useComposerMenuItems(deps: ComposerMenuItemsDeps): ComposerMenuI
       {
         id: 'client:dispatch',
         kind: 'slash',
-        source: 'command',
+        source: 'quick',
         type: 'action',
         label: '/dispatch',
         // 用输入框当前内容作为派工目标；跨多个 Agent 并行执行。
         description: '把当前这段需求派给多个 Agent 并行执行',
         badgeLabel: '快捷',
+        token: '/dispatch',
         insertText: '',
         onSelect: async () => {
           requestStartDispatch();
@@ -63,11 +69,12 @@ export function useComposerMenuItems(deps: ComposerMenuItemsDeps): ComposerMenuI
       {
         id: 'client:templates',
         kind: 'slash',
-        source: 'command',
+        source: 'quick',
         type: 'action',
         label: '/templates',
         description: '打开提示词模板库',
         badgeLabel: '快捷',
+        token: '/templates',
         insertText: '',
         onSelect: async () => {
           window.dispatchEvent(new CustomEvent('openAwork:open-templates'));
@@ -76,11 +83,12 @@ export function useComposerMenuItems(deps: ComposerMenuItemsDeps): ComposerMenuI
       {
         id: 'client:export',
         kind: 'slash',
-        source: 'command',
+        source: 'quick',
         type: 'action',
         label: '/export',
         description: '导出当前对话',
         badgeLabel: '快捷',
+        token: '/export',
         insertText: '',
         onSelect: async () => {
           window.dispatchEvent(new CustomEvent('openAwork:export-chat'));
@@ -89,11 +97,12 @@ export function useComposerMenuItems(deps: ComposerMenuItemsDeps): ComposerMenuI
       {
         id: 'client:browser',
         kind: 'slash',
-        source: 'command',
+        source: 'quick',
         type: 'action',
         label: '/browser',
         description: '打开内置浏览器预览',
         badgeLabel: '快捷',
+        token: '/browser',
         insertText: '',
         onSelect: async () => {
           window.dispatchEvent(new CustomEvent('openAwork:open-browser'));
@@ -101,16 +110,20 @@ export function useComposerMenuItems(deps: ComposerMenuItemsDeps): ComposerMenuI
       },
     ];
 
-    const combined = [...allItems, ...clientItems];
+    // 扁平顺序必须与 `ChatComposerMenu` 的分组顺序一致（快捷命令 → 命令 → 技能 →
+    // 工具 → Agent → MCP），否则上下键 / 悬浮高亮的下标会与视觉顺序错位。
+    return [...clientItems, ...allItems];
+  }, [composerCommandDescriptors, composerWorkspaceCatalog]);
 
+  const slashCommandItems = useMemo<SlashCommandItem[]>(() => {
     if (!composerMenu || composerMenu.type !== 'slash') {
       return [];
     }
     const query = composerMenu.query.toLowerCase();
-    return combined.filter((item) =>
+    return slashCommandCatalog.filter((item) =>
       `${item.label} ${item.description} ${item.badgeLabel ?? ''}`.toLowerCase().includes(query),
     );
-  }, [composerMenu, composerCommandDescriptors, composerWorkspaceCatalog]);
+  }, [composerMenu, slashCommandCatalog]);
 
   // `@` 菜单打开时按需拉取当前用户的 Bot 列表：Bot 候选与文件候选并列展示。
   // 拉取失败只记日志并保持文件提及可用，不阻断输入。
@@ -150,5 +163,5 @@ export function useComposerMenuItems(deps: ComposerMenuItemsDeps): ComposerMenuI
     return [...botItems, ...fileItems];
   }, [composerMenu, mentionBots, mentionSearch]);
 
-  return { slashCommandItems, mentionItems };
+  return { slashCommandItems, slashCommandCatalog, mentionItems };
 }

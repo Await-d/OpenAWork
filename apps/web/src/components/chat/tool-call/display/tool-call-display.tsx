@@ -15,11 +15,14 @@ import { ExtractVideoFrameToolCard } from '../cards/extract-video-frame-tool-car
 import { InlineToolCall } from './inline-tool-call.js';
 import { isInlineTool } from '../shared/inline-tool-set.js';
 import { resolveMcpBuiltinBridge } from '../shared/mcp-builtin-alias.js';
+import { resolveToolInvokeBridge } from '../shared/tool-invoke-alias.js';
 import { isSearchToolName } from '../shared/web-helpers.js';
 import { isToolInputPending } from '../shared/pending-tool-input.js';
 import { shouldSuppressQuestionToolCall } from '../shared/question-tool-suppression.js';
 import { ToolCallPendingCard } from './tool-call-pending-card.js';
 import { WebSearchToolCallCard } from '../cards/web-search-tool-call-card.js';
+import { TeamInstructionToolCard } from '../cards/team-instruction-tool-card.js';
+import { isTeamInstructionToolName } from '../cards/team-instruction/view-model.js';
 
 /* ── Router: pick inline vs block ── */
 
@@ -52,7 +55,6 @@ export interface ToolCallDisplayProps {
 }
 
 export function ToolCallDisplay(props: ToolCallDisplayProps) {
-  const normalized = props.toolName.trim().toLowerCase();
   const shellProgress = useShellProgress();
   // 提问工具在「等待回答」期间的唯一入口是 composer 上方的专属面板
   // （`InlineQuestionPanel`），消息流里再画一条工具条目会让同一件事出现两份，
@@ -82,7 +84,19 @@ export function ToolCallDisplay(props: ToolCallDisplayProps) {
   ) {
     return <ToolCallPendingCard embedded={props.embedded === true} toolName={props.toolName} />;
   }
-  const terminalId = shellToolTerminalId(props.toolName, props.input, props.output);
+
+  // `tool_invoke` 的呈报名仍是外层工具名（网关 `ToolResult.toolName` 取 `request.toolName`），
+  // 但实际执行的是内层折叠工具。先解出内层三件套再走下面的卡片路由，否则
+  // `tool_invoke({ tool: 'convert_media' })` / `generate_image` 这类折叠工具会永远落到
+  // BlockToolCall 的通用字段表——专属卡片、图片预览与音视频播放器全部失效。
+  // 解析不出来（非 tool_invoke / 入参未收全）时保持原 props，行为不变。
+  const invokeBridge = resolveToolInvokeBridge(props.toolName, props.output, props.input);
+  const toolName = invokeBridge?.toolName ?? props.toolName;
+  const input = invokeBridge?.input ?? props.input;
+  const output = invokeBridge?.output ?? props.output;
+  const normalized = toolName.trim().toLowerCase();
+
+  const terminalId = shellToolTerminalId(toolName, input, output);
   if (
     terminalId &&
     !props.pendingPermissionRequestId &&
@@ -97,6 +111,26 @@ export function ToolCallDisplay(props: ToolCallDisplayProps) {
     return null; // Task tools handled separately by TaskToolInline
   }
 
+  // 团队五层内置指令（reply_direct / route_to_orchestrate / submit_artifact /
+  // dispatch_package / ...）走专属可视化卡片，不能落到 BlockToolCall 的通用
+  // 字段表——它们的入参是结构化业务字段，输出是「一句确认 + data」。
+  if (isTeamInstructionToolName(normalized)) {
+    return (
+      <TeamInstructionToolCard
+        approvalActions={props.approvalActions}
+        pendingPermissionRequestId={props.pendingPermissionRequestId}
+        kind={props.kind}
+        toolName={toolName}
+        input={input}
+        output={output}
+        status={props.status}
+        isError={props.isError}
+        durationMs={props.durationMs}
+        embedded={props.embedded === true}
+      />
+    );
+  }
+
   // `run_code`（PTC）与 batch 是**两张卡**：batch 的主体是子调用行，run_code 的
   // 主体是代码结论（`result`）。把结论埋进通用输出里，用户得展开原始 JSON 才
   // 看得到模型真正的依据——那等于没做呈现。
@@ -105,8 +139,8 @@ export function ToolCallDisplay(props: ToolCallDisplayProps) {
       <RunCodeToolCallCard
         approvalActions={props.approvalActions}
         kind={props.kind}
-        input={props.input}
-        output={props.output}
+        input={input}
+        output={output}
         status={props.status}
         isError={props.isError}
         durationMs={props.durationMs}
@@ -121,8 +155,8 @@ export function ToolCallDisplay(props: ToolCallDisplayProps) {
       <BatchToolCallCard
         approvalActions={props.approvalActions}
         kind={props.kind}
-        input={props.input}
-        output={props.output}
+        input={input}
+        output={output}
         status={props.status}
         isError={props.isError}
         sessionId={props.sessionId}
@@ -131,11 +165,11 @@ export function ToolCallDisplay(props: ToolCallDisplayProps) {
     );
   }
 
-  if (props.toolName.trim().toLowerCase() === 'generate_image') {
+  if (normalized === 'generate_image') {
     return (
       <GenerateImageToolCard
-        input={props.input}
-        output={props.output}
+        input={input}
+        output={output}
         status={props.status}
         isError={props.isError}
         durationMs={props.durationMs}
@@ -143,11 +177,11 @@ export function ToolCallDisplay(props: ToolCallDisplayProps) {
     );
   }
 
-  if (props.toolName.trim().toLowerCase() === 'convert_media') {
+  if (normalized === 'convert_media') {
     return (
       <ConvertMediaToolCard
-        input={props.input}
-        output={props.output}
+        input={input}
+        output={output}
         status={props.status}
         isError={props.isError}
         durationMs={props.durationMs}
@@ -155,11 +189,11 @@ export function ToolCallDisplay(props: ToolCallDisplayProps) {
     );
   }
 
-  if (props.toolName.trim().toLowerCase() === 'generate_audio') {
+  if (normalized === 'generate_audio') {
     return (
       <GenerateAudioToolCard
-        input={props.input}
-        output={props.output}
+        input={input}
+        output={output}
         status={props.status}
         isError={props.isError}
         durationMs={props.durationMs}
@@ -167,11 +201,11 @@ export function ToolCallDisplay(props: ToolCallDisplayProps) {
     );
   }
 
-  if (props.toolName.trim().toLowerCase() === 'extract_video_frame') {
+  if (normalized === 'extract_video_frame') {
     return (
       <ExtractVideoFrameToolCard
-        input={props.input}
-        output={props.output}
+        input={input}
+        output={output}
         status={props.status}
         isError={props.isError}
         durationMs={props.durationMs}
@@ -186,16 +220,16 @@ export function ToolCallDisplay(props: ToolCallDisplayProps) {
   // 搜索的结果列表在它那里被渲染成不可点的 `<div>`——而「能点开搜到的链接」正是
   // 搜索这一步的全部价值。归一化必须在这里做（而不是卡片内部）：同一能力经 MCP
   // 通道调用时，工具名与载荷形态都不同，只有 `resolveMcpBuiltinBridge` 两者都掌握。
-  const mcpBridge = resolveMcpBuiltinBridge(props.toolName, props.output, props.input);
+  const mcpBridge = resolveMcpBuiltinBridge(toolName, output, input);
   if (isSearchToolName(mcpBridge?.toolName ?? normalized)) {
     return (
       <WebSearchToolCallCard
         approvalActions={props.approvalActions}
         pendingPermissionRequestId={props.pendingPermissionRequestId}
         kind={props.kind}
-        toolName={props.toolName}
-        input={props.input}
-        output={mcpBridge ? mcpBridge.output : props.output}
+        toolName={toolName}
+        input={input}
+        output={mcpBridge ? mcpBridge.output : output}
         status={props.status}
         isError={props.isError}
         durationMs={props.durationMs}
@@ -211,8 +245,8 @@ export function ToolCallDisplay(props: ToolCallDisplayProps) {
       <ComputerUseToolCard
         approvalActions={props.approvalActions}
         attachments={props.attachments}
-        input={props.input}
-        output={props.output}
+        input={input}
+        output={output}
         status={props.status}
         isError={props.isError}
         durationMs={props.durationMs}
@@ -230,9 +264,9 @@ export function ToolCallDisplay(props: ToolCallDisplayProps) {
         approvalActions={props.approvalActions}
         pendingPermissionRequestId={props.pendingPermissionRequestId}
         kind={props.kind}
-        toolName={props.toolName}
-        input={props.input}
-        output={props.output}
+        toolName={toolName}
+        input={input}
+        output={output}
         status={props.status}
         isError={props.isError}
         durationMs={props.durationMs}
@@ -240,15 +274,15 @@ export function ToolCallDisplay(props: ToolCallDisplayProps) {
     );
   }
 
-  if (isInlineTool(props.toolName)) {
+  if (isInlineTool(toolName)) {
     return (
       <InlineToolCall
         approvalActions={props.approvalActions}
         pendingPermissionRequestId={props.pendingPermissionRequestId}
         kind={props.kind}
-        toolName={props.toolName}
-        input={props.input}
-        output={props.output}
+        toolName={toolName}
+        input={input}
+        output={output}
         status={props.status}
         isError={props.isError}
         embedded={props.embedded === true}
@@ -263,9 +297,9 @@ export function ToolCallDisplay(props: ToolCallDisplayProps) {
       approvalActions={props.approvalActions}
       pendingPermissionRequestId={props.pendingPermissionRequestId}
       kind={props.kind}
-      toolName={props.toolName}
-      input={props.input}
-      output={props.output}
+      toolName={toolName}
+      input={input}
+      output={output}
       status={props.status}
       isError={props.isError}
       durationMs={props.durationMs}

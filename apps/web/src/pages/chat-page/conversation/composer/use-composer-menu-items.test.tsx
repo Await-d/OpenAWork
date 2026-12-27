@@ -2,6 +2,7 @@
 import { cleanup, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { BotView } from '@openAwork/web-client';
+import type { CommandDescriptor } from '@openAwork/shared';
 import { useAuthStore } from '../../../../stores/auth/auth.js';
 import { buildBotMentionItems } from './bot-mention-items.js';
 import { useComposerMenuItems } from './use-composer-menu-items.js';
@@ -167,5 +168,73 @@ describe('useComposerMenuItems @ 提及 Bot 候选', () => {
       expect(fetchSpy).toHaveBeenCalled();
     });
     expect(result.current.mentionItems.map((item) => item.id)).toEqual(['dir:src', 'src/a.ts']);
+  });
+});
+
+describe('useComposerMenuItems 斜杠命令分组顺序', () => {
+  it('扁平候选按快捷命令 → 命令 → 技能 → 工具 → Agent → MCP 排列，与菜单分组顺序一致', () => {
+    const compactCommand: CommandDescriptor = {
+      id: 'slash-compact',
+      label: '/compact',
+      description: '压缩当前会话上下文',
+      contexts: ['composer'],
+      execution: 'server',
+      action: { kind: 'compact_session' },
+    };
+
+    const { result } = renderHook(() =>
+      useComposerMenuItems({
+        composerMenu: { type: 'slash', query: '', start: 0, end: 1, selectedIndex: 0 },
+        composerCommandDescriptors: [compactCommand],
+        composerWorkspaceCatalog: {
+          agents: [{ id: 'agent-1', kind: 'agent', label: 'hephaestus', description: 'agent' }],
+          agentTools: [{ name: 'bash', description: 'tool' }],
+          installedSkills: [{ id: 'skill-1', label: 'tdd', description: 'skill' }],
+          mcpServers: [{ id: 'mcp-1', kind: 'mcp', label: 'grep_app', description: 'mcp' }],
+        },
+        mentionSearch: null,
+      }),
+    );
+
+    expect(result.current.slashCommandItems.map((item) => item.source)).toEqual([
+      'quick',
+      'quick',
+      'quick',
+      'quick',
+      'command',
+      'skill',
+      'tool',
+      'agent',
+      'mcp',
+    ]);
+    expect(result.current.slashCommandItems.map((item) => item.label)).toEqual([
+      '/dispatch',
+      '/templates',
+      '/export',
+      '/browser',
+      'compact',
+      'tdd',
+      'bash',
+      'hephaestus',
+      'grep_app',
+    ]);
+  });
+
+  it('查询过滤后仍保持分组顺序，空分组不会产生候选', () => {
+    const { result } = renderHook(() =>
+      useComposerMenuItems({
+        composerMenu: { type: 'slash', query: 'tdd', start: 0, end: 4, selectedIndex: 0 },
+        composerCommandDescriptors: [],
+        composerWorkspaceCatalog: {
+          agents: [],
+          agentTools: [],
+          installedSkills: [{ id: 'skill-1', label: 'tdd', description: '测试驱动开发' }],
+          mcpServers: [],
+        },
+        mentionSearch: null,
+      }),
+    );
+
+    expect(result.current.slashCommandItems.map((item) => item.id)).toEqual(['skill:skill-1']);
   });
 });

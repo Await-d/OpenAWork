@@ -27,7 +27,7 @@ import { useChatSessionLifecycle } from './use-chat-session-lifecycle.js';
 import { usePersistedStreamError } from './use-persisted-stream-error.js';
 import { useChatStreaming } from '../conversation/render/use-chat-streaming.js';
 import { useModelPrices } from '../conversation/settings/use-model-prices.js';
-import type { DialogueMode } from '../mode/dialogue-mode.js';
+import type { DialogueMode } from '../../../utils/chat/dialogue-mode.js';
 import {
   type ChatRightPanelState,
   createInitialChatRightPanelState,

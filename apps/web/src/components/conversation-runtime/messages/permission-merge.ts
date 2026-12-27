@@ -123,8 +123,14 @@ export function clearResolvedPendingPermissionFromMessage(
     return part.pendingPermissionRequestId !== requestId;
   });
 
+  // 权限已消解，消息不再处于「等待权限」终态；保留 tool_permission 会让统计行
+  // 在审批通过后一直挂着「等待权限」，看起来像卡住。
+  const { stopReason: previousStopReason, ...messageWithoutStopReason } = message;
   return {
-    ...message,
+    ...messageWithoutStopReason,
+    ...(previousStopReason && previousStopReason !== 'tool_permission'
+      ? { stopReason: previousStopReason }
+      : {}),
     content: nextContent,
     ...(nextParts ? { parts: nextParts } : {}),
     modifiedFilesSummary: hasModifiedFilesSummary ? assistantTrace.modifiedFilesSummary : undefined,
@@ -197,8 +203,12 @@ export function applyPermissionDecisionToLocalAssistantMessages(
       } satisfies ChatToolPart;
     });
 
+    const { stopReason: previousStopReason, ...messageWithoutStopReason } = message;
     return {
-      ...message,
+      ...messageWithoutStopReason,
+      ...(previousStopReason && previousStopReason !== 'tool_permission'
+        ? { stopReason: previousStopReason }
+        : {}),
       content: createAssistantTraceContent({
         ...(assistantTrace.modifiedFilesSummary
           ? { modifiedFilesSummary: assistantTrace.modifiedFilesSummary }
@@ -354,8 +364,14 @@ export function applyToolResultToLocalAssistantMessages(
     if (nextMessages === null) {
       nextMessages = messages.slice();
     }
+    const { stopReason: previousStopReason, ...messageWithoutStopReason } = message;
     nextMessages[index] = {
-      ...message,
+      ...messageWithoutStopReason,
+      // 审批后续跑的 tool_result 到达 = 这次等待已结束；继续挂着 tool_permission
+      // 会让消息统计行永久显示「等待权限」，表现为审批后界面卡住。
+      ...(!hasPendingPermission && previousStopReason && previousStopReason !== 'tool_permission'
+        ? { stopReason: previousStopReason }
+        : {}),
       content: nextContent,
       ...(nextParts ? { parts: nextParts } : {}),
       modifiedFilesSummary: assistantTrace.modifiedFilesSummary ?? undefined,

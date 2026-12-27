@@ -1116,6 +1116,7 @@ const ChatGroupBlock = React.memo(function ChatGroupBlock({
         className="chat-message-group"
         data-chat-group-root="true"
         data-group-key={group.key}
+        data-group-kind="handoff-event"
         data-role="synthetic"
       >
         {timeDividerLabel ? <TimeDividerRow label={timeDividerLabel} /> : null}

@@ -1,7 +1,7 @@
 import type { CSSProperties } from 'react';
 import { BrandLogo } from '@openAwork/shared-ui';
-import type { DialogueMode } from '../../../pages/chat-page/mode/dialogue-mode.js';
-import { DIALOGUE_MODE_OPTIONS } from '../../../pages/chat-page/mode/dialogue-mode.js';
+import type { DialogueMode } from '../../../utils/chat/dialogue-mode.js';
+import { DIALOGUE_MODE_OPTIONS } from '../../../utils/chat/dialogue-mode.js';
 
 export interface WelcomeScreenProps {
   readonly hasWorkspace: boolean;

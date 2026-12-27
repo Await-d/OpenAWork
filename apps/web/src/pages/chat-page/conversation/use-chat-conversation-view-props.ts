@@ -29,7 +29,7 @@ import type { WorkspaceBindingChipState } from '../../../components/chat/session
 import type { UseSessionTerminalsResult } from '../../../components/conversation-runtime/terminals/use-session-terminals.js';
 import type { useMessageMultiSelect } from '../../../components/chat/message/message-multi-select.js';
 import type { useBookmarkStore } from '../../../stores/chat/bookmarks.js';
-import type { DialogueMode } from '../mode/dialogue-mode.js';
+import type { DialogueMode } from '../../../utils/chat/dialogue-mode.js';
 import type {
   ChatConversationViewProps,
   ConversationComposerExtras,

@@ -8,7 +8,7 @@ import {
   scrollToNextUserMessage,
   scrollToPrevUserMessage,
 } from '../history/scroll-user-message.js';
-import type { DialogueMode } from '../mode/dialogue-mode.js';
+import type { DialogueMode } from '../../../utils/chat/dialogue-mode.js';
 
 type ChatPageShortcutsDeps = {
   enabled: boolean;

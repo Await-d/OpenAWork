@@ -125,6 +125,12 @@
   flex: 0 0 auto;
 }
 
+@media (prefers-reduced-motion: reduce) {
+  .tool-call-run-code-spinner {
+    animation: none;
+  }
+}
+
 @keyframes tool-call-run-code-spin {
   to {
     transform: rotate(360deg);

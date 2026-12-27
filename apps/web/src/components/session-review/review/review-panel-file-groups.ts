@@ -60,7 +60,7 @@ function buildReviewPanelFileGroup(
   file: string,
   newestFirst: readonly SessionFileDiffEntry[],
 ): ReviewPanelFileGroup {
-  const chronological = [...newestFirst].reverse();
+  const chronological = newestFirst.toReversed();
   const earliest = chronological[0];
   const latest = chronological.at(-1);
   const before = earliest?.before ?? '';
@@ -182,9 +182,7 @@ export function selectReviewPanelPendingGroups(
 export function selectReviewPanelRejectEntries(
   group: ReviewPanelFileGroup,
 ): readonly SessionFileDiffEntry[] {
-  return [...group.reviewableEntries]
-    .reverse()
-    .filter((entry) => entry.reviewStatus !== 'rejected');
+  return group.reviewableEntries.toReversed().filter((entry) => entry.reviewStatus !== 'rejected');
 }
 
 /** 接受该文件时要标记的记录（已接受的不重复提交）。 */

@@ -250,6 +250,7 @@ describe('useMentionFileSearch', () => {
       loading: false,
       hasAnyEntries: false,
       error: null,
+      refresh: expect.any(Function),
     });
 
     rerender({ enabled: true, query: null, search });
@@ -285,6 +286,7 @@ describe('useMentionFileSearch', () => {
       loading: false,
       hasAnyEntries: true,
       error: null,
+      refresh: expect.any(Function),
     });
   });
 
@@ -310,5 +312,60 @@ describe('useMentionFileSearch', () => {
     await flushDebounce();
     expect(result.current.result).toEqual(EMPTY_RESULT);
     expect(result.current.hasAnyEntries).toBe(false);
+  });
+
+  it('调用 refresh 时跳过防抖并带 refresh:true 立即重新检索，后续普通查询不再强制刷新', async () => {
+    vi.useFakeTimers();
+    const first = createDeferred<MentionSearchResult>();
+    const refreshed = createDeferred<MentionSearchResult>();
+    const nextQuery = createDeferred<MentionSearchResult>();
+    const search = vi
+      .fn<MentionFileSearchFn>()
+      .mockImplementationOnce(() => first.promise)
+      .mockImplementationOnce(() => refreshed.promise)
+      .mockImplementationOnce(() => nextQuery.promise);
+
+    const { result, rerender } = renderMentionSearch({ enabled: true, query: 'a', search });
+    await flushDebounce();
+    expect(search).toHaveBeenCalledTimes(1);
+    expect(search.mock.calls[0]?.[2]).toBeUndefined();
+
+    act(() => {
+      result.current.refresh();
+    });
+
+    // 不推进防抖计时器就已发起新请求，并带上强制刷新标记。
+    expect(search).toHaveBeenCalledTimes(2);
+    expect(search.mock.calls[1]?.[0]).toBe('a');
+    expect(search.mock.calls[1]?.[2]).toEqual({ refresh: true });
+
+    refreshed.resolve({ files: ['fresh.ts'], directories: [] });
+    await act(async () => {
+      await refreshed.promise;
+    });
+    expect(result.current.result).toEqual({ files: ['fresh.ts'], directories: [] });
+    expect(result.current.loading).toBe(false);
+
+    rerender({ enabled: true, query: 'ab', search });
+    await flushDebounce();
+    expect(search).toHaveBeenCalledTimes(3);
+    expect(search.mock.calls[2]?.[2]).toBeUndefined();
+  });
+
+  it('refresh 在菜单未激活时不发请求，也不会污染下一次打开', async () => {
+    vi.useFakeTimers();
+    const search = vi.fn<MentionFileSearchFn>(async () => EMPTY_RESULT);
+
+    const { result, rerender } = renderMentionSearch({ enabled: false, query: 'a', search });
+    act(() => {
+      result.current.refresh();
+    });
+    await flushDebounce();
+    expect(search).not.toHaveBeenCalled();
+
+    rerender({ enabled: true, query: 'a', search });
+    await flushDebounce();
+    expect(search).toHaveBeenCalledTimes(1);
+    expect(search.mock.calls[0]?.[2]).toBeUndefined();
   });
 });

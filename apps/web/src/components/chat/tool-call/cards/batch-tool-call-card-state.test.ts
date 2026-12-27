@@ -83,8 +83,10 @@ describe('batchSubVisualState', () => {
 
 describe('batchSubVisualState pending-permission classification', () => {
   const pendingPermissionOutputs = [
+    'Tool "bash" requires approval before it can run. Permission request req-1 has been created. Wait for the user to approve it; do not call this tool again. The system will resume automatically after approval.',
+    'Tool "bash" is waiting for approval. Permission request req-1 is still pending. Wait for the user to approve it; do not call this tool again. The system will resume automatically after approval.',
+    // 旧文案（历史消息）仍按待审批识别，不能误判成执行失败。
     'Tool "bash" requires approval before it can run. Permission request req-1 has been created. Ask the user to approve it, then retry.',
-    'Tool "bash" is waiting for approval. Permission request req-1 is still pending. Ask the user to approve it, then retry.',
     '等待审批：bash 需要用户授权后重试',
   ];
 

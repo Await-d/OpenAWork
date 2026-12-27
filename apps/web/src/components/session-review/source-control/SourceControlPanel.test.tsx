@@ -767,7 +767,10 @@ describe('SourceControlPanel 差异区可滚动', () => {
     // 不能用 `import.meta.url`：本文件跑在 jsdom 环境，其 URL 不是 file: 协议，
     // `fileURLToPath` 会直接抛 `The URL must be of scheme file`。
     // vitest 的 cwd 是 apps/web（`--root`），从这里拼相对路径最稳。
-    const cssPath = resolve(process.cwd(), 'src/pages/chat-page/panels/SourceControlPanel.css');
+    const cssPath = resolve(
+      process.cwd(),
+      'src/components/session-review/source-control/SourceControlPanel.css',
+    );
     const source = await readFile(cssPath, 'utf8');
 
     const rule = source.match(/\.sc-panel__diff-body\s*\{([^}]*)\}/);
@@ -783,7 +786,10 @@ describe('SourceControlPanel 差异区可滚动', () => {
   it('.sc-panel__diff 在横排下带纵向约束（缺了会把提交框挤出可视区）', async () => {
     const { readFile } = await import('node:fs/promises');
     const { resolve } = await import('node:path');
-    const cssPath = resolve(process.cwd(), 'src/pages/chat-page/panels/SourceControlPanel.css');
+    const cssPath = resolve(
+      process.cwd(),
+      'src/components/session-review/source-control/SourceControlPanel.css',
+    );
     const source = await readFile(cssPath, 'utf8');
 
     // 这条规则在 `[data-view='changes']` 作用域下，匹配时要把选择器算进去。

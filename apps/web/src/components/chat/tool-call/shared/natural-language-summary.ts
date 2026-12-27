@@ -415,6 +415,27 @@ export function naturalLanguageSummary(
     return count > 0 ? `已并行执行了 ${count} 个工具` : '已并行执行了工具';
   }
 
+  // ── 团队五层内置指令（LLM-facing 专属工具）──
+  // 它们有专属的 TeamInstructionToolCard，但折叠摘要 / 兜底文本仍从这里出，
+  // 不能让英文内部名直接出现在界面上。
+  if (n === 'reply_direct') return '已直接回复用户';
+  if (n === 'route_to_orchestrate') return '已派发到规划层';
+  if (n === 'request_user_input') return '已向用户追问';
+  if (n === 'cancel_downstream') return '已取消下游任务';
+  if (n === 'push_notification') return '已推送通知';
+  if (n === 'submit_artifact') return '已提交产物';
+  if (n === 'request_clarification') return '已请求澄清';
+  if (n === 'dispatch_package') return '已派发任务';
+  if (n === 'constitution_check') return '已记录宪法检查';
+  if (n === 'escalate_to_user') return '已升级用户';
+  if (n === 'quality_review') return '已记录质量评审';
+  if (n === 'report_progress') return '已汇报进度';
+  if (n === 'mark_completed') return '已标记完成';
+  if (n === 'mark_failed') return '已标记失败';
+  if (n === 'submit_patch') return '已提交补丁';
+  if (n === 'submit_execution_result') return '已提交执行结果';
+  if (n === 'submit_review' || n === 'submit_review_report') return '已提交评审';
+
   // 通用回退
   return `已执行了 ${toolName}`;
 }
@@ -508,6 +529,8 @@ function adminActionSummary(action: string, subject: string): string {
       return `已卸载了${label}`;
     case 'reload':
       return `已重新加载了${label}`;
+    case 'resync':
+      return `已同步了${label}`;
     case 'run':
       return `已运行了${label}`;
     case 'history':

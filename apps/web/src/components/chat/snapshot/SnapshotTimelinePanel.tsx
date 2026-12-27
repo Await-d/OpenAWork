@@ -24,6 +24,8 @@ import { useAuthStore } from '../../../stores/auth/auth.js';
 interface SnapshotTimelinePanelProps {
   sessionId: string;
   gatewayUrl: string;
+  /** 外部刷新信号：会话结束 / 切回页面等时递增，驱动时间线重新拉取。 */
+  revision?: number;
 }
 
 type PanelView = 'timeline' | 'preview';
@@ -97,7 +99,11 @@ async function runSnapshotActionOnce(ctx: {
   }
 }
 
-export function SnapshotTimelinePanel({ sessionId, gatewayUrl }: SnapshotTimelinePanelProps) {
+export function SnapshotTimelinePanel({
+  sessionId,
+  gatewayUrl,
+  revision,
+}: SnapshotTimelinePanelProps) {
   const accessToken = useAuthStore((state) => state.accessToken);
   const [trees, setTrees] = useState<SnapshotTreeEntry[]>([]);
   const [loading, setLoading] = useState(false);
@@ -124,6 +130,7 @@ export function SnapshotTimelinePanel({ sessionId, gatewayUrl }: SnapshotTimelin
   // 加载时间线
   const loadTimeline = useCallback(async () => {
     if (!accessToken) return;
+    void revision;
     setError(null);
     // try/catch/finally 下沉到模块级 `runSnapshotActionOnce`（见其注释）。
     await runSnapshotActionOnce({
@@ -136,7 +143,7 @@ export function SnapshotTimelinePanel({ sessionId, gatewayUrl }: SnapshotTimelin
         if (mountedRef.current) setTrees(result.trees);
       },
     });
-  }, [accessToken, sessionId, client]);
+  }, [accessToken, sessionId, client, revision]);
 
   useEffect(() => {
     void loadTimeline();

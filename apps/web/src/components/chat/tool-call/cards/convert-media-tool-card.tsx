@@ -3,6 +3,7 @@ import { useMemo } from 'react';
 import { useToolExpandDefault } from '../../../../stores/settings/use-tool-expand-default.js';
 import { useToolCallExpandState } from '../shared/use-tool-call-expand-state.js';
 import { AudioContentBlock } from '../../media/audio-content-block.js';
+import { ImageContentBlock } from '../../media/image-content-block.js';
 import { VideoContentBlock } from '../../media/video-content-block.js';
 import { ToolIcon } from '../display/tool-icon.js';
 import { formatElapsed } from '../shared/format.js';
@@ -34,6 +35,10 @@ function isAudioMime(mime: string): boolean {
   return mime.startsWith('audio/');
 }
 
+function isImageMime(mime: string): boolean {
+  return mime.toLowerCase().startsWith('image/');
+}
+
 function isVideoMime(mime: string): boolean {
   return mime.startsWith('video/');
 }
@@ -62,6 +67,7 @@ export function ConvertMediaToolCard({
   const targetFormat = typeof input.targetFormat === 'string' ? input.targetFormat : '';
 
   const isAudio = result?.mimeType ? isAudioMime(result.mimeType) : false;
+  const isImage = result?.mimeType ? isImageMime(result.mimeType) : false;
   const isVideo = result?.mimeType ? isVideoMime(result.mimeType) : false;
 
   // 一级折叠必须跟偏好走：这层曾经根本不存在，`visualState !== 'running'` 直接把
@@ -130,6 +136,15 @@ export function ConvertMediaToolCard({
               fileName={result.fileName}
               mimeType={result.mimeType}
               duration={result.duration}
+            />
+          )}
+          {!isError && result?.artifactId && isImage && (
+            <ImageContentBlock
+              artifactId={result.artifactId}
+              fileName={result.fileName}
+              mimeType={result.mimeType}
+              width={result.width}
+              height={result.height}
             />
           )}
           {!isError && result?.artifactId && isVideo && (

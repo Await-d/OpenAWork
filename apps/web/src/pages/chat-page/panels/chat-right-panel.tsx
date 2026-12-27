@@ -66,7 +66,7 @@ import type {
   TaskToolRuntimeLookup,
   TaskToolRuntimeSnapshot,
 } from '../conversation/render/task-tool-runtime.js';
-import type { DialogueMode } from '../mode/dialogue-mode.js';
+import type { DialogueMode } from '../../../utils/chat/dialogue-mode.js';
 
 const EMPTY_KILL_SET = new Set<string>();
 
@@ -217,6 +217,8 @@ export interface ChatRightPanelProps {
   contentArtifactCount: number;
   contentArtifactCountStatus: 'idle' | 'loading' | 'ready' | 'error';
   currentSessionId: string | null;
+  /** 审查/快照刷新 revision：会话结束、切回页面等时递增，驱动快照时间线重拉。 */
+  reviewRevision?: number;
   /** 对话模式；来源会话 / metadata 未水合时不传（概览行显示占位而不是假模式）。 */
   dialogueMode?: DialogueMode;
   effectiveWorkingDirectory: string | null;
@@ -348,6 +350,7 @@ export function ChatRightPanel(props: ChatRightPanelProps) {
     contentArtifactCount,
     contentArtifactCountStatus,
     currentSessionId,
+    reviewRevision,
     dialogueMode,
     effectiveWorkingDirectory,
     effectiveContextMessageCount,
@@ -876,7 +879,11 @@ export function ChatRightPanel(props: ChatRightPanelProps) {
                     />
                   )}
                   {rightTab === 'snapshots' && currentSessionId && (
-                    <SnapshotTimelinePanel sessionId={currentSessionId} gatewayUrl={gatewayUrl} />
+                    <SnapshotTimelinePanel
+                      sessionId={currentSessionId}
+                      gatewayUrl={gatewayUrl}
+                      revision={reviewRevision}
+                    />
                   )}
                 </div>
               </>

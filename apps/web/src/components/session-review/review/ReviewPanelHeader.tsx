@@ -9,7 +9,7 @@ export interface ReviewPanelHeaderProps {
   readonly changeScope: ChangeScope;
   readonly onAcceptAll: () => void;
   readonly onChangeScope: (scope: ChangeScope) => void;
-  readonly onClose: () => void;
+  readonly onClose?: () => void;
   readonly onRejectAll: () => void;
   /** 审查面板的二级分区切换器（文件变更 / 产物），由调用方构造。 */
   readonly sectionSwitcher?: ReactNode;
@@ -154,7 +154,7 @@ export function ReviewPanelHeader({
           </span>
         </div>
 
-        <CloseButton onClose={onClose} />
+        {onClose !== undefined ? <CloseButton onClose={onClose} /> : null}
       </div>
 
       <div className="review-panel-header__controls">

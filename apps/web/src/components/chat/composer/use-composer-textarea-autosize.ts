@@ -1,5 +1,6 @@
 import { useCallback, useEffect } from 'react';
 import type { RefObject } from 'react';
+import { supportsFieldSizingContent } from '../../../utils/dom/field-sizing.js';
 
 /**
  * textarea 高度上限的**兜底值**，只在读不到 CSS 变量时使用。
@@ -36,6 +37,13 @@ export function resolveTextareaMaxHeight(textarea: HTMLTextAreaElement): number 
  */
 function applyTextareaAutosize(textarea: HTMLTextAreaElement): void {
   const maxHeight = resolveTextareaMaxHeight(textarea);
+  // 支持 `field-sizing: content` 的引擎由 CSS 原生撑高（min/max-height 仍生效）；
+  // 显式内联 height 会覆盖 field-sizing，必须跳过写入，只维护溢出时的滚动条开关。
+  if (supportsFieldSizingContent()) {
+    textarea.style.height = '';
+    textarea.style.overflowY = textarea.scrollHeight > maxHeight ? 'auto' : 'hidden';
+    return;
+  }
   // 先归零再量取 scrollHeight，否则高度只增不减。
   textarea.style.height = 'auto';
   const contentHeight = textarea.scrollHeight;

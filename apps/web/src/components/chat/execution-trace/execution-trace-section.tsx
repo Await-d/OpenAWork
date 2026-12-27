@@ -84,11 +84,13 @@ export function ExecutionTraceSection({
       compactStats: s.executionTraceCompactStats,
     })),
   );
-  // 「简洁」档把失败的工具也算普通过程项：折叠头已用红字标出「N 失败」
-  // （`summary.errorCount`），点开就是失败卡片——若把失败算强制可见，整段会被锁在
-  // 展开态且折叠头置灰，一次工具报错就把整轮合并锁死。
+  // 「简洁」档把失败的工具与普通运行中项都算普通过程项：折叠头已用红字标出「N 失败」
+  // （`summary.errorCount`）、用「进行中」标签与活动摘要呈现执行中——点开就是对应卡片。
+  // 若把它们算强制可见，整段会被锁在展开态（运行中每次工具执行都「撑开 → 结算后
+  // 折回一行」），页面高度反复跳变、滚动位置被钳位；一次工具报错也会把整轮合并锁死。
   const hasForcedVisible = hasForcedVisibleProcessItem(items, {
     includeFailures: mode !== 'minimal',
+    includeRunning: mode !== 'minimal',
   });
   const { showHeader, interactive, expanded, toggle } = useExecutionTraceCollapse({
     mode,

@@ -23,8 +23,8 @@ function notifyBrowserStateChanged(kind: BrowserStateChangeKind): void {
   if (typeof window === 'undefined') return;
   window.dispatchEvent(new CustomEvent(BROWSER_STATE_CHANGED_EVENT, { detail: { kind } }));
 }
-/** 渲染模式偏好：`1` = 原生渲染（iframe，流畅优先），缺省 = CDP 实时画面。 */
-// v3 恢复 CDP 为默认路径；原生渲染仍可通过工具栏显式切换。
+/** 渲染模式偏好：`1` = 原生渲染（iframe，正常交互优先），`0` = CDP 调试画面。 */
+// iframe 为新用户默认；保留 v3 存储键以延续已有用户的显式模式选择。
 export const NATIVE_RENDER_KEY = 'openawork:builtin-browser:native-render:v3';
 /** 实时画面画质档位偏好（含 `lossless` 无损档），缺省按均衡档。 */
 export const QUALITY_PRESET_KEY = 'openawork:builtin-browser:quality:v1';
@@ -66,15 +66,15 @@ export interface Bookmark {
 /**
  * 读取渲染模式偏好。
  *
- * CDP 实时画面是默认路径：它提供跨域页面、设备模拟、元素拾取和远端自动化能力。
- * 用户显式选择原生渲染（`1`）时才切换 iframe；storage 不可用时按 CDP 处理。
+ * iframe 原生渲染是默认路径，提供直接点击、文本选择、拖拽与低延迟输入。
+ * 用户显式选择 CDP 调试画面（`0`）时才切换；storage 不可用时按 iframe 处理。
  */
-export function loadNativeRenderPreference(): boolean {
+export function loadNativeRenderPreference(defaultValue = true): boolean {
   try {
     const stored = localStorage.getItem(NATIVE_RENDER_KEY);
-    return stored === '1';
+    return stored === null ? defaultValue : stored !== '0';
   } catch {
-    return false;
+    return defaultValue;
   }
 }
 

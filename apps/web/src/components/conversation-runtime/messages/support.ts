@@ -64,6 +64,21 @@ export type {
   WorkspaceFileMentionItem,
   WorkspaceTreeNode,
 } from './composer.js';
+export {
+  buildComposerSlashTokenEntries,
+  collectComposerSlashHighlightRanges,
+  expandComposerSlashTokens,
+  normalizeComposerSlashToken,
+  resolveComposerSlashTokenDeletion,
+  splitComposerSlashHighlightSegments,
+  toComposerSlashToken,
+} from './composer-slash-tokens.js';
+export type {
+  ComposerSlashHighlightRange,
+  ComposerSlashHighlightSegment,
+  ComposerSlashTokenDeletion,
+  ComposerSlashTokenEntry,
+} from './composer-slash-tokens.js';
 export { parseCopiedToolCardContent, parseToolCallInputText } from './copied-tool-card.js';
 export {
   deduplicateCompactionMessages,
