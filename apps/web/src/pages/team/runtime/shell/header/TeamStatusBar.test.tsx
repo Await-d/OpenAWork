@@ -33,6 +33,16 @@ describe('TeamStatusBar', () => {
     expect(onResumeAll).toHaveBeenCalledTimes(1);
   });
 
+  it('没有 handoff 但根会话自己在流式运行时显示运行中（而非待命）', () => {
+    render(
+      <div className="team-v2-root">
+        <TeamStatusBar sessionRunning onPauseAll={vi.fn()} />
+      </div>,
+    );
+    expect(screen.getByText('运行中')).toBeTruthy();
+    expect(screen.queryByText('待命')).toBeNull();
+  });
+
   it('操作按钮的 Enter / 空格 keydown 不冒泡到父级 role=button 触发器', () => {
     const onWrapperKeyDown = vi.fn((event: ReactKeyboardEvent<HTMLDivElement>) => {
       if (event.key === 'Enter' || event.key === ' ') {

@@ -16,18 +16,23 @@ import type { AgentTeamsSidebarTeam } from '../runtime/data/team-runtime-types.j
 import type { TeamRuntimeReferenceViewData } from '../runtime/data/team-runtime-reference-types.js';
 import type { TeamPageMode } from '../runtime/hooks/use-team-page-state.js';
 import { ConversationArea } from '../runtime/shell/controls/ConversationArea.js';
-import { ErrorDiagnosticsPanel } from '../runtime/shell/controls/ErrorDiagnosticsPanel.js';
 import { SmartSuggestionBubble } from '../runtime/shell/controls/SmartInputGuide.js';
-import type { OfficeSceneState } from '../runtime/tabs/office/OfficeScene.js';
+import { TeamWorkflowCanvasDock } from '../runtime/shell/controls/TeamWorkflowCanvasDock.js';
+import { WorkflowCanvasTab } from '../runtime/tabs/canvas/WorkflowCanvasTab.js';
+import type { StudioSharedState } from '../runtime/tabs/office/team-studio/shared-state.js';
 import { renderMiddleTabContent, type MiddleTabKey } from '../runtime/tabs/MiddleTabRouter.js';
 import { getDefaultLeafFor } from '../runtime/tabs/team-page-v2-tabs.js';
 import type { TeamRuntimeHandoffContextInput } from '../runtime/tabs/team-runtime-navigation.js';
+import type { TeamChangeScope } from '../runtime/data/team-change-access.js';
 import type { HandoffEntry, HandoffEvent } from '../../../stores/team/team-events.js';
 import type { TeamMiddleAreaState } from '../hooks/use-team-middle-area.js';
 import type { TeamEditorOverlayControls } from '../hooks/use-team-editor-overlay.js';
 import { IdleHint, TeamSharedConversationPanel } from './team-page-v2-panels.js';
 import { TeamPageEditorOverlay } from './TeamPageEditorOverlay.js';
 import { ClassicTeamLayerTodoSidePanel } from './workbench/ClassicTeamLayerTodoSidePanel.js';
+
+const NO_HANDOFFS: readonly HandoffEntry[] = [];
+const NO_HANDOFF_IDS: readonly string[] = [];
 
 const LEFT_AREA_STYLE: CSSProperties = {
   display: 'flex',
@@ -43,6 +48,8 @@ export interface TeamPageMiddleAreaProps {
   readonly canActOnRuntimeFailures: boolean;
   readonly canCreateWorkspace: boolean;
   readonly canManageSelectedRuntimeTree: boolean;
+  readonly changeRevision: number;
+  readonly changeScope: TeamChangeScope;
   readonly data: TeamRuntimeReferenceViewData;
   readonly dismissingHandoffIds?: readonly string[];
   readonly editorOverlay: TeamEditorOverlayControls;
@@ -57,7 +64,9 @@ export interface TeamPageMiddleAreaProps {
   readonly isMobile: boolean;
   readonly middleArea: TeamMiddleAreaState;
   readonly middleTab: MiddleTabKey;
-  readonly officeSceneState: OfficeSceneState;
+  readonly studioState: StudioSharedState;
+  /** 办公全屏浮层是否打开：打开时 3D 视图的对话面板交给全屏实例挂载，避免重复对话流。 */
+  readonly officeFullscreenOpen?: boolean;
   readonly onCancelHandoff: (handoffId: string) => void;
   readonly onClearFocusedHandoff: () => void;
   readonly onDismissFailed?: (handoffIds: readonly string[]) => void;
@@ -84,6 +93,8 @@ export interface TeamPageMiddleAreaProps {
   readonly selectedTeam: AgentTeamsSidebarTeam | null;
   readonly selectedTeamId: string;
   readonly teamWorkspaceDisplayName: string;
+  /** 终端面板（QuickTerminalPanel）：叠在中栏底部，由 TeamPageV2 控制开关。 */
+  readonly terminalPanel?: ReactNode;
   readonly topBar: ReactNode;
 }
 
@@ -92,6 +103,8 @@ export function TeamPageMiddleArea({
   canActOnRuntimeFailures,
   canCreateWorkspace,
   canManageSelectedRuntimeTree,
+  changeRevision,
+  changeScope,
   data,
   dismissingHandoffIds,
   editorOverlay,
@@ -106,7 +119,8 @@ export function TeamPageMiddleArea({
   isMobile,
   middleArea,
   middleTab,
-  officeSceneState,
+  studioState,
+  officeFullscreenOpen = false,
   onCancelHandoff,
   onClearFocusedHandoff,
   onDismissFailed,
@@ -130,6 +144,7 @@ export function TeamPageMiddleArea({
   selectedTeam,
   selectedTeamId,
   teamWorkspaceDisplayName,
+  terminalPanel,
   topBar,
 }: TeamPageMiddleAreaProps) {
   const renderTeamMiddleTabPanel = (targetMiddleTab: MiddleTabKey) => (
@@ -150,32 +165,62 @@ export function TeamPageMiddleArea({
         isolation: 'isolate',
       }}
     >
-      {renderMiddleTabContent({
-        middleTab: targetMiddleTab,
-        selectedAgentId,
-        selectedTeamId,
-        selectedTeam,
-        focusHandoffId: focusedHandoffId,
-        officeSceneState,
-        onSelectTeam,
-        onSelectAgent,
-        onOpenFullscreen,
-        onOpenClarifications: () => onMiddleTabChange('artifacts'),
-        onOpenHandoffContext,
-        onOpenBlockingTarget,
-        onClearFocusedHandoff,
-        onSelectLayerSession,
-        onCancelHandoff,
-        handoffs,
-        gatewayUrl,
-        accessToken,
-        activeWorkspaceName: fileTreeWorkspacePath ?? undefined,
-        onWorkspaceChanged,
-        teamWorkspaceId: resolvedTeamWorkspaceId,
-        onUseTemplate: onOpenNewSessionModal,
-        fileEditor: editorOverlay.fileEditor,
-        onSaveFile: editorOverlay.saveFile,
-      })}
+      {targetMiddleTab === 'workflow-canvas' ? (
+        <WorkflowCanvasTab
+          scopeSessionId={selectedTeamId || middleArea.conversationReceptionSessionId || null}
+          receptionSessionId={middleArea.conversationReceptionSessionId}
+          handoffs={scopedHandoffs}
+          // 画布是独立视图（对话内联卡与右侧工作台都不会同时出现），classic 工作台下也要
+          // 完整展示阻塞诊断；只有共享会话保持只读预览、不暴露诊断输入。
+          failedHandoffs={middleArea.isSelectedSharedSession ? NO_HANDOFFS : scopedHandoffs}
+          selectedTeam={middleArea.isSelectedSharedSession ? null : selectedTeam}
+          layerNodes={middleArea.classicLayerNodes}
+          taskLanes={data.taskLanes}
+          onRetryFailed={canActOnRuntimeFailures ? middleArea.handleRetryFailed : undefined}
+          retrying={middleArea.retryingFailed}
+          onDismissFailed={canActOnRuntimeFailures ? onDismissFailed : undefined}
+          dismissingHandoffIds={canActOnRuntimeFailures ? dismissingHandoffIds : NO_HANDOFF_IDS}
+          composerEnabled={inboundComposerEnabled}
+          classicWorkbench={isClassicWorkbench}
+          onOpenSession={onOpenSession}
+          onBackToConversation={() => onMiddleTabChange('conversation')}
+        />
+      ) : (
+        renderMiddleTabContent({
+          middleTab: targetMiddleTab,
+          selectedAgentId,
+          selectedTeamId,
+          selectedTeam,
+          focusHandoffId: focusedHandoffId,
+          studioState,
+          receptionSessionId: middleArea.conversationReceptionSessionId,
+          composerEnabled: inboundComposerEnabled,
+          classicWorkbench: isClassicWorkbench,
+          chatEnabled: !officeFullscreenOpen,
+          onOpenSession,
+          onSelectTeam,
+          onSelectAgent,
+          onOpenFullscreen,
+          onOpenClarifications: () => onMiddleTabChange('artifacts'),
+          onOpenHandoffContext,
+          onOpenBlockingTarget,
+          onClearFocusedHandoff,
+          onSelectLayerSession,
+          onCancelHandoff,
+          handoffs,
+          scopedHandoffs,
+          gatewayUrl,
+          accessToken,
+          activeWorkspaceName: fileTreeWorkspacePath ?? undefined,
+          onWorkspaceChanged,
+          teamWorkspaceId: resolvedTeamWorkspaceId,
+          onUseTemplate: onOpenNewSessionModal,
+          fileEditor: editorOverlay.fileEditor,
+          onSaveFile: editorOverlay.saveFile,
+          changeScope,
+          changeRevision,
+        })
+      )}
     </div>
   );
 
@@ -203,21 +248,28 @@ export function TeamPageMiddleArea({
   ) : null;
 
   /**
-   * 错误诊断简报（非 classic）：注入对话流尾部的 afterMessages，
-   * 跟随对话流渲染在消息末尾、composer 上方——与 classic 的 InlineOpsCard
-   * 共用同一落点。不再挂在主面板最顶部（原先会压在顶栏 tab 栏之上并
-   * 挤占顶部空间）；失败提醒本身由「任务」主 tab 的红色徽标承担。
+   * 工作流画布（非 classic 时含错误诊断）：替代原来堆叠在 composer 上方的
+   * TeamDynamicStrip + ErrorDiagnosticsPanel。画布可折叠，失败分组 / 动态时间线
+   * 改为画布上方浮层，不再随条目数撑高对话区。
+   *
+   * classic 模式仍由 ClassicTeamConversationInlineCards 承担失败 / 澄清处置，
+   * 因此不向画布传失败诊断输入（只保留动态与节点状态），避免同一失败告警两份。
    */
-  const errorDiagnosticsSlot = middleArea.showErrorDiagnostics ? (
-    <ErrorDiagnosticsPanel
-      failedHandoffs={scopedHandoffs}
-      selectedTeam={selectedTeam}
+  const workflowCanvasVisible = middleArea.showErrorDiagnostics || scopedHandoffs.length > 0;
+  const workflowCanvasSlot = (
+    <TeamWorkflowCanvasDock
+      scopeSessionId={selectedTeamId || middleArea.conversationReceptionSessionId || null}
+      handoffs={scopedHandoffs}
+      failedHandoffs={middleArea.showErrorDiagnostics ? scopedHandoffs : NO_HANDOFFS}
+      selectedTeam={middleArea.showErrorDiagnostics ? selectedTeam : null}
+      layerNodes={middleArea.classicLayerNodes}
       onRetryFailed={canActOnRuntimeFailures ? middleArea.handleRetryFailed : undefined}
       retrying={middleArea.retryingFailed}
       onDismissFailed={canActOnRuntimeFailures ? onDismissFailed : undefined}
-      dismissingHandoffIds={canActOnRuntimeFailures ? dismissingHandoffIds : []}
+      dismissingHandoffIds={canActOnRuntimeFailures ? dismissingHandoffIds : NO_HANDOFF_IDS}
+      onOpenCanvas={() => onMiddleTabChange('workflow-canvas')}
     />
-  ) : null;
+  );
 
   /**
    * 智能输入引导气泡（非 classic）：失败态给出「改写需求 / 针对性修复 / 拆分任务」
@@ -243,17 +295,16 @@ export function TeamPageMiddleArea({
   ) : null;
 
   /**
-   * 对话流尾部的运行反馈卡：classic InlineOpsCard、非 classic 错误诊断简报
-   * 与智能输入引导气泡共用同一落点（自上而下：诊断 → 引导）。
+   * 对话流尾部的运行反馈区：classic InlineOpsCard 与智能输入引导仍跟随消息流
+   * （afterMessages，渲染在滚动区内）；工作流画布走 fixedAfterMessages，
+   * 固定在滚动区外、输入框上方（贴近 composer），不再置顶到消息流顶部。
    */
-  const conversationTailCards =
-    classicInlineCards || errorDiagnosticsSlot || smartSuggestionSlot ? (
-      <>
-        {classicInlineCards}
-        {errorDiagnosticsSlot}
-        {smartSuggestionSlot}
-      </>
-    ) : null;
+  const conversationTailCards = (
+    <>
+      {classicInlineCards}
+      {smartSuggestionSlot}
+    </>
+  );
 
   const conversationMessagesOverride = middleArea.isSelectedSharedSession ? (
     <div
@@ -295,8 +346,10 @@ export function TeamPageMiddleArea({
         conversationReceptionSessionId={middleArea.conversationReceptionSessionId}
         composerEnabled={inboundComposerEnabled}
         classicWorkbench={isClassicWorkbench}
+        compactCurrentState={workflowCanvasVisible}
         beforeMessages={classicOpsChrome}
         afterMessages={conversationTailCards}
+        fixedAfterMessages={workflowCanvasSlot}
         onOpenSession={onOpenSession}
       />
     </div>
@@ -322,8 +375,8 @@ export function TeamPageMiddleArea({
       className="team-v2-pane team-v2-pane--main"
       style={{ ...LEFT_AREA_STYLE, position: 'relative' }}
     >
-      {/* 失败诊断简报已迁至对话流尾部（afterMessages）；classic 的
-        失败/澄清/重试入口由左侧 ops chrome 与 InlineOpsCard 承载。 */}
+      {/* 失败诊断简报已并入工作流画布（fixedAfterMessages，固定在输入框上方、
+        不随消息流滚动）；classic 的失败/澄清/重试入口由左侧 ops chrome 与 InlineOpsCard 承载。 */}
 
       {/* 专注模式切换按钮（classic 用 ChatOpsBar「专注对话」） */}
       {!isClassicWorkbench && !isMobile ? (
@@ -442,6 +495,7 @@ export function TeamPageMiddleArea({
             receptionSessionId={selectedTeamId ? middleArea.conversationReceptionSessionId : null}
             receptionComposerEnabled={true}
             classicWorkbench={isClassicWorkbench}
+            compactCurrentState={workflowCanvasVisible}
             onOpenSession={onOpenSession}
             conversationBeforeMessages={
               // reception 内嵌路径也挂 classic 运营条；子 session 覆盖路径在 messagesOverride 内已注入
@@ -454,6 +508,11 @@ export function TeamPageMiddleArea({
             conversationAfterMessages={
               selectedTeamId && selectedTeamId === middleArea.conversationReceptionSessionId
                 ? conversationTailCards
+                : undefined
+            }
+            conversationFixedAfterMessages={
+              selectedTeamId && selectedTeamId === middleArea.conversationReceptionSessionId
+                ? workflowCanvasSlot
                 : undefined
             }
             topBar={topBar}
@@ -470,7 +529,7 @@ export function TeamPageMiddleArea({
                   style={{
                     fontSize: 12,
                     color: 'var(--fg-muted)',
-                    padding: 12,
+                    padding: '4px 12px',
                     fontStyle: 'italic',
                   }}
                 >
@@ -483,6 +542,7 @@ export function TeamPageMiddleArea({
 
         <TeamPageEditorOverlay controls={editorOverlay} />
       </div>
+      {terminalPanel}
     </section>
   );
 }

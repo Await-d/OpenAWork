@@ -12,6 +12,13 @@
  */
 
 import { useEffect, useState, type CSSProperties, type RefObject } from 'react';
+import { TEAM_CONVERSATION_COLUMN_MAX_WIDTH } from '../team-conversation-column.js';
+
+/**
+ * 悬浮轨道会贴在滚动区右侧（right:14，宽约 38px）。只有滚动区比对话内容列
+ * （860px）多出两侧轨道宽度时才放得下；窄窗口下它会直接压在消息正文上。
+ */
+const RAIL_RESERVED_WIDTH = 2 * (38 + 14);
 
 export interface TeamUserJumpRailProps {
   /** 滚动区域 ref，用于统计用户消息数与当前可见位置。 */
@@ -24,7 +31,9 @@ export interface TeamUserJumpRailProps {
 
 const RAIL_STYLE: CSSProperties = {
   position: 'absolute',
-  right: 14,
+  // 贴住内容列右缘外侧，而不是滚动区最右侧：宽屏时后者离正文太远，像一块孤立的浮层。
+  // 窄窗口（放不下内容列 + 轨道）已在下方直接隐藏，这里不再需要回退宽度。
+  right: `max(14px, calc((100% - ${TEAM_CONVERSATION_COLUMN_MAX_WIDTH}px) / 2 - 48px))`,
   top: '50%',
   transform: 'translateY(-50%)',
   zIndex: 16,
@@ -72,6 +81,21 @@ export function TeamUserJumpRail({
 }: TeamUserJumpRailProps) {
   // 当前大致定位：滚动区里第一个进入视口的用户消息序号（1-based），用于「N / 总数」。
   const [currentIndex, setCurrentIndex] = useState(0);
+  // null = 尚未量到（jsdom 下 clientWidth 为 0）：保持可见，不误伤既有行为。
+  const [regionWidth, setRegionWidth] = useState<number | null>(null);
+
+  useEffect(() => {
+    const region = scrollRegionRef.current;
+    if (!region) return undefined;
+    const measure = () => {
+      setRegionWidth(region.clientWidth > 0 ? region.clientWidth : null);
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return undefined;
+    const observer = new ResizeObserver(measure);
+    observer.observe(region);
+    return () => observer.disconnect();
+  }, [scrollRegionRef, userCount]);
 
   useEffect(() => {
     const region = scrollRegionRef.current;
@@ -98,6 +122,13 @@ export function TeamUserJumpRail({
   }, [scrollRegionRef, userCount]);
 
   if (userCount <= 1) return null;
+  // 窄窗口下没有轨道容身之处：宁可暂时不显示，也不能压在消息正文上。
+  if (
+    regionWidth !== null &&
+    regionWidth < TEAM_CONVERSATION_COLUMN_MAX_WIDTH + RAIL_RESERVED_WIDTH
+  ) {
+    return null;
+  }
 
   return (
     <div style={RAIL_STYLE} role="group" aria-label="用户输入快捷跳转">

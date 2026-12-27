@@ -13,6 +13,8 @@
 
 import { type CSSProperties, useEffect, useMemo } from 'react';
 import { TEAM_RUNTIME_LAYER_ORDER, type FixedTeamMemberSlot } from '@openAwork/shared';
+import { MEDIA } from '../../../../styles/breakpoints.js';
+import { useMediaQuery } from '../../../../styles/use-media-query.js';
 import type {
   WorkflowTeamTemplateModelRef,
   WorkflowTeamTemplateModelStrategy,
@@ -106,6 +108,8 @@ export function TemplateModelConfigModal({
   onChangeRoster,
   onClose,
 }: Props) {
+  /** 手机档（≤767）：行内控件允许折行，模型下拉不再保底 180/200px。 */
+  const isMobile = useMediaQuery(MEDIA.mobile);
   useEffect(() => {
     if (!open) return undefined;
     const onKey = (e: KeyboardEvent) => {
@@ -138,7 +142,10 @@ export function TemplateModelConfigModal({
         display: 'grid',
         placeItems: 'center',
         zIndex: 9998,
-        padding: 20,
+        padding: isMobile ? 12 : 20,
+        // 与 ModalShell 同口径：遮罩可整体滚动，卡片高度上限之外再兜一层。
+        overflowY: 'auto',
+        overscrollBehavior: 'contain',
       }}
     >
       <div
@@ -147,7 +154,7 @@ export function TemplateModelConfigModal({
           background: 'var(--bg-overlay)',
           borderRadius: 14,
           width: 'min(720px, 100%)',
-          maxHeight: '86vh',
+          maxHeight: isMobile ? 'calc(100vh - 24px)' : 'calc(100vh - 40px)',
           display: 'grid',
           gridTemplateRows: 'auto 1fr auto',
           boxShadow: 'var(--shadow-lg)',
@@ -197,10 +204,17 @@ export function TemplateModelConfigModal({
         </div>
 
         {/* Body */}
-        <div style={{ overflow: 'auto', padding: 18, display: 'grid', gap: 18 }}>
+        <div
+          style={{
+            overflow: 'auto',
+            padding: isMobile ? 12 : 18,
+            display: 'grid',
+            gap: isMobile ? 12 : 18,
+          }}
+        >
           {/* ① 模型池 */}
           <section style={{ display: 'grid', gap: 8 }}>
-            <div style={{ display: 'flex', alignItems: 'baseline', gap: 8 }}>
+            <div style={{ display: 'flex', alignItems: 'baseline', gap: 8, flexWrap: 'wrap' }}>
               <span style={SECTION_TITLE}>① 模型池</span>
               <span style={SECTION_HINT}>
                 从「设置 → 连接」已添加的渠道勾选参与分配的候选模型（同名模型按渠道分别列出）
@@ -226,7 +240,7 @@ export function TemplateModelConfigModal({
               borderTop: '1px solid var(--border-subtle)',
             }}
           >
-            <div style={{ display: 'flex', alignItems: 'baseline', gap: 8 }}>
+            <div style={{ display: 'flex', alignItems: 'baseline', gap: 8, flexWrap: 'wrap' }}>
               <span style={SECTION_TITLE}>② 智能分配</span>
               <span style={SECTION_HINT}>
                 {poolEmpty
@@ -303,7 +317,7 @@ export function TemplateModelConfigModal({
               borderTop: '1px solid var(--border-subtle)',
             }}
           >
-            <div style={{ display: 'flex', alignItems: 'baseline', gap: 8 }}>
+            <div style={{ display: 'flex', alignItems: 'baseline', gap: 8, flexWrap: 'wrap' }}>
               <span style={SECTION_TITLE}>③ 按层 / 按成员微调</span>
               <span style={SECTION_HINT}>「整层统一」覆盖全层；也可逐个成员单独指定</span>
             </div>
@@ -359,7 +373,9 @@ export function TemplateModelConfigModal({
                         background: 'var(--bg-base)',
                       }}
                     >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <div
+                        style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}
+                      >
                         <span
                           style={{
                             width: 9,
@@ -386,7 +402,7 @@ export function TemplateModelConfigModal({
                           onChange={(assignment) =>
                             onChangeRoster(setLayerModel(roster, layer, assignment))
                           }
-                          style={{ minWidth: 180 }}
+                          style={isMobile ? { minWidth: 0, flex: '1 1 140px' } : { minWidth: 180 }}
                         />
                         <ThinkingConfigControl
                           value={getLayerThinking(roster, layer)}
@@ -439,7 +455,7 @@ export function TemplateModelConfigModal({
                             >
                               <span
                                 style={{
-                                  flex: 1,
+                                  flex: isMobile ? '1 1 100%' : 1,
                                   minWidth: 0,
                                   fontSize: 11,
                                   color: 'var(--fg-default)',
@@ -472,7 +488,9 @@ export function TemplateModelConfigModal({
                                 onChange={(assignment) =>
                                   onChangeRoster(setSlotModel(roster, slot.id, assignment))
                                 }
-                                style={{ minWidth: 200 }}
+                                style={
+                                  isMobile ? { minWidth: 0, flex: '1 1 140px' } : { minWidth: 200 }
+                                }
                               />
                               <ThinkingConfigControl
                                 value={

@@ -8,7 +8,12 @@
  * E · Nebula 约束：颜色全部来自 CSS 变量；同组只用一种色相，深度用「向背景混合」的明度差表达。
  */
 
-import type { GraphNodeGroup } from '../../../data/build-knowledge-graph.js';
+import type {
+  GraphEdgeKind,
+  GraphNodeGroup,
+  GraphRoleLayer,
+} from '../../../data/build-knowledge-graph.js';
+import type { GraphNodeModel } from './knowledge-graph-model.js';
 
 export type GraphColorMode = 'group' | 'role' | 'persistence';
 
@@ -264,4 +269,65 @@ export function relativeLuminance(value: string): number | null {
     0.7152 * channelLuminance(color.g) +
     0.0722 * channelLuminance(color.b)
   );
+}
+
+/** 角色层 → 语义 token；优先取 `roleLayers[0]`。 */
+const ROLE_TOKEN: Record<GraphRoleLayer, keyof GraphPalette> = {
+  reception: 'aux',
+  pm1: 'accent',
+  pm2: 'contrast',
+  executor: 'success',
+  reviewer: 'warning',
+};
+
+/** persistence 模式：已入库用 success，未入库用 fg-muted。 */
+function resolvePersistenceColor(node: GraphNodeModel, palette: GraphPalette): string {
+  return node.persisted ? palette.success : palette.fgMuted;
+}
+
+/** role 模式：`roleLayers[0]` → 语义 token，缺失时回退 accent。 */
+function resolveRoleColor(node: GraphNodeModel, palette: GraphPalette): string {
+  const primary = node.roleLayers?.[0];
+  if (!primary) {
+    return palette.accent;
+  }
+  return palette[ROLE_TOKEN[primary]];
+}
+
+/**
+ * 节点填充色：
+ * - `group`：组语义色 → 静息表面色（统一明度带）→ 按深度继续向 `bg-base` 混合（同一色相，越深越沉）。
+ * - `role`：角色语义色（不随深度变化）。
+ * - `persistence`：success / fg-muted。
+ */
+export function resolveNodeColor(
+  mode: GraphColorMode,
+  node: GraphNodeModel,
+  palette: GraphPalette,
+): string {
+  if (mode === 'persistence') {
+    return resolvePersistenceColor(node, palette);
+  }
+  if (mode === 'role') {
+    return resolveRoleColor(node, palette);
+  }
+  const surface = resolveGroupSurfaceColor(node.group, palette);
+  return mixColorToward(surface, palette.bgBase, depthMixAmount(node.depth));
+}
+
+/**
+ * 边颜色：
+ * - `contains`：结构线，安静但可追踪（fg-muted），聚焦时抬到 fg-default。
+ * - `derives`：知识派生流，base/dim 用 aux，聚焦时用 accent（active）。
+ * `dim` 与 `base` 同色相——变暗由透明度完成，不改变色相。
+ */
+export function resolveEdgeColor(
+  kind: GraphEdgeKind,
+  role: 'base' | 'focus' | 'dim',
+  palette: GraphPalette,
+): string {
+  if (kind === 'contains') {
+    return role === 'focus' ? palette.fgDefault : palette.fgMuted;
+  }
+  return role === 'focus' ? palette.accent : palette.aux;
 }

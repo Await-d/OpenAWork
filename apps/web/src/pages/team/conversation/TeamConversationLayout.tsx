@@ -39,13 +39,14 @@ import type { useChatSearch } from '../../../components/chat/search/chat-search-
 import { ChatSessionSkeleton } from '../../../components/chat/session/chat-session-skeleton.js';
 import { InlineQuestionPanel } from '../../../components/chat/misc/InlineQuestionPanel.js';
 import { UnifiedComposer } from '../../../components/chat/composer/UnifiedComposer.js';
-import type {
-  UnifiedComposerFeatures,
-  UnifiedComposerSubmitPayload,
-} from '../../../components/chat/composer/UnifiedComposer.js';
+import type { UnifiedComposerSubmitPayload } from '../../../components/chat/composer/UnifiedComposer.js';
+import {
+  buildComposerFeatures,
+  type ConversationComposerExtras,
+} from '../../../components/chat/composer/composer-features.js';
 import type { MentionFileSearchFn } from '../../../components/chat/composer/use-mention-file-search.js';
 import { WelcomeScreen } from '../../../components/chat/session/ChatPageSections.js';
-import type { DialogueMode } from '../../chat-page/mode/dialogue-mode.js';
+import type { DialogueMode } from '../../../utils/chat/dialogue-mode.js';
 import type { ComposerWorkspaceCatalog } from '../../../hooks/chat/useComposerWorkspaceCatalog.js';
 import type {
   ChatSettingsProvider,
@@ -56,8 +57,9 @@ import {
   CHAT_SCROLL_BOTTOM_SPACER_HEIGHT,
 } from '../../../components/conversation-runtime/scroll/scroll-constants.js';
 import type { ChatImageGenerationReferenceArtifact } from '../../../components/chat/image/ChatImageGenerationControls.js';
-import HistoryEditInlineEditor from '../../chat-page/conversation/views/history-edit-dialog.js';
-import RetryModeDialog from '../../chat-page/conversation/views/retry-mode-dialog.js';
+import type { ComposerStatsData } from '../../../components/chat/composer/ComposerStatsBar.js';
+import HistoryEditInlineEditor from '../../../components/conversation-runtime/views/history-edit-dialog.js';
+import RetryModeDialog from '../../../components/conversation-runtime/views/retry-mode-dialog.js';
 import { ChatScrollBottomButton } from '../../../components/conversation-runtime/views/scroll-bottom-button.js';
 import { ChatStreamErrorBarV2 as ChatStreamErrorBar } from '../../../components/conversation-runtime/views/stream-error-bar-v2.js';
 // ChatTodoFloatingPanel 现在由 ChatTopBar 内部挂载（顶部右侧），本组件不再渲染浮层；
@@ -75,19 +77,7 @@ import type {
 /** session 来源标识。仅用于埋点 / 调试，不参与业务分支。 */
 export type SessionConversationSource = 'chat' | 'team';
 
-/** chat-only composer 能力开关。team 只关闭 chat 专属能力，保留共享模型能力。 */
-export interface ConversationComposerExtras {
-  imageGeneration?: boolean;
-  skillRecommendation?: boolean;
-  multiSelect?: boolean;
-  bookmarks?: boolean;
-  promptTemplate?: boolean;
-  commandPalette?: boolean;
-  dialogueModeToggle?: boolean;
-  permissionMode?: boolean;
-  agentSwitch?: boolean;
-  voice?: boolean;
-}
+export type { ConversationComposerExtras } from '../../../components/chat/composer/composer-features.js';
 
 /**
  * 历史编辑提示。team 端由 `useTeamConversationViewComposerActions` 持有
@@ -95,7 +85,7 @@ export interface ConversationComposerExtras {
  * 在下方消息列表里原位渲染 `HistoryEditInlineEditor`；回调落到 `truncateAndResend`
  * （`sessionsClient.truncateMessages` 真实截断后重发）。
  * 注意：team 只支持「当前会话重发 / 追加到末尾」，分支入口 `onCreateBranchFromHistoryEdit`
- * 刻意不接线（见 conversation/AGENTS.md 的跨引段）。
+ * 刻意不接线（见 conversation/AGENTS.md 的依赖约束段）。
  */
 export interface HistoryEditPromptInput {
   text: string;
@@ -137,6 +127,12 @@ export interface TeamConversationLayoutProps {
   // ─── chrome slots ───────────────────────────────────────────────────
   topBar?: ReactNode;
   beforeMessages?: ReactNode;
+  /**
+   * 渲染在内容列**内部**（消息流之前、随滚动一起流动）的额外内容。
+   * 与 `beforeMessages`（滚动区外、固定占高）区分：适合体量较大、
+   * 应随对话滚动而不是长期挤占滚动区高度的过程回放 / 上下文摘要。
+   */
+  beforeMessagesInline?: ReactNode;
   afterMessages?: ReactNode;
   /**
    * 渲染在内容列**内部**（消息流之内，紧跟最后一条消息之后、随滚动一起流动）的
@@ -146,13 +142,6 @@ export interface TeamConversationLayoutProps {
    * 紧贴在最后一条消息下方，而不是孤零零地飘在输入框上方。
    */
   afterMessagesInline?: ReactNode;
-  /**
-   * 是否把对话整体贴底对齐（消息很少时）。开启后内容列顶部插入一个弹性 spacer
-   * 吃掉多余高度，让首条消息 + 尾随活动贴近 composer，消除"消息在最顶、中间一大
-   * 片空白"的割裂感；消息撑满后 spacer 塌缩为 0，回到正常滚动。team 默认开启，
-   * chat 走经典自顶向下布局不传此项。
-   */
-  anchorConversationToBottom?: boolean;
   /**
    * 悬浮在对话流容器（相对定位）内的额外内容，与「滚动到底部」按钮同层。
    * team 用它渲染右侧「用户输入快捷跳转」控件。
@@ -357,6 +346,14 @@ export interface TeamConversationLayoutProps {
   composerRightSlot?: ReactNode;
   /** 当前 session 的接收身份；与多层历史面板的选中层无关。 */
   composerRecipient?: TeamComposerRecipient;
+  /** 输入框下方统计栏数据；不传时按 contextUsedTokens 三件套回退（与 chat 同契约）。 */
+  statsData?: ComposerStatsData | null;
+  /** 当前 Provider 是否开启 OpenAI Fast 模式。 */
+  fastEnabled?: boolean;
+  /** 切换 OpenAI Fast 模式；不传时模型设置里的开关禁用。 */
+  onFastModeToggle?: (enabled: boolean) => Promise<void>;
+  /** 双击 Esc（输入框为空）时编辑上一条用户消息。 */
+  onEditPreviousUserMessage?: () => void;
 }
 
 // ─── 内部样式常量（提到顶层避免每次渲染创建新对象）────────────────────────
@@ -389,16 +386,6 @@ const SKELETON_BOTTOM_SPACER_STYLE: CSSProperties = {
 
 const EMPTY_BOTTOM_REF_STYLE: CSSProperties = { flexShrink: 0 };
 
-/**
- * Bottom-anchor spacer：内容列顶部的弹性占位。消息很少时它撑开吃掉多余高度，
- * 把对话 + 尾随活动（typing / 推送条）整体推到底部贴近 composer；消息撑满后
- * 它自然塌缩为 0，回到正常自顶向下滚动。仅 team 在「贴底」模式下渲染。
- */
-const BOTTOM_ANCHOR_SPACER_STYLE: CSSProperties = {
-  flex: '1 1 auto',
-  minHeight: 0,
-};
-
 const LOAD_EARLIER_BTN_STYLE: CSSProperties = {
   alignSelf: 'center',
   display: 'inline-flex',
@@ -417,33 +404,6 @@ const LOAD_EARLIER_BTN_STYLE: CSSProperties = {
   flexShrink: 0,
 };
 
-// ─── 默认 features 计算（基于 composerExtras 推导）─────────────────────────
-
-function buildComposerFeatures(
-  extras: ConversationComposerExtras | undefined,
-): UnifiedComposerFeatures {
-  const ex = extras ?? {};
-  return {
-    attachments: true, // 附件是基础能力，不通过 extras 控制
-    voice: ex.voice ?? false,
-    modelPicker: true,
-    modelSettings: true,
-    webSearch: false,
-    permissionMode: false,
-    imageGen: ex.imageGeneration ?? false,
-    promptOptimize: true,
-    slashCommands: true,
-    mentions: true,
-    agentSwitch: ex.agentSwitch ?? false,
-    queuedMessages: true,
-    // 「立刻发送」要求宿主能把网关插入的 user 消息渲染出来。team 虽然复用同一个
-    // `useConversationStream.handleEvent`（因此会跑到 `user_message` 分支），但 team 的
-    // snapshot / 分组渲染路径没有针对「运行中被插入一条 user 消息」做过验证，先只保留
-    // 排队语义；接入时把这里改成 true 即可（无需改网关）。
-    queuedMessageSteering: false,
-  };
-}
-
 // ─── 主组件 ────────────────────────────────────────────────────────────────
 
 export function TeamConversationLayout(props: TeamConversationLayoutProps): React.ReactElement {
@@ -456,9 +416,9 @@ export function TeamConversationLayout(props: TeamConversationLayoutProps): Reac
 
     topBar,
     beforeMessages,
+    beforeMessagesInline,
     afterMessages,
     afterMessagesInline,
-    anchorConversationToBottom,
     rightFloatingSlot,
 
     composerDisabled,
@@ -583,9 +543,18 @@ export function TeamConversationLayout(props: TeamConversationLayoutProps): Reac
     composerPlaceholder,
     composerRightSlot,
     composerRecipient,
+    statsData,
+    fastEnabled,
+    onFastModeToggle,
+    onEditPreviousUserMessage,
   } = props;
 
-  const composerFeatures = buildComposerFeatures(composerExtras);
+  // team 保留 chat 的 composer 能力推导，只关闭 team 不支持的三项：
+  // webSearch（网关 inbound 未透传）/ permissionMode（固定每次询问）/
+  // queuedMessageSteering（team 流未处理运行中注入 user 消息）。
+  const composerFeatures = buildComposerFeatures(composerExtras, {
+    permissionModeAvailable: false,
+  });
 
   const groupsWithHistoryEdit = useMemo(() => {
     if (!historyEditPrompt) return groupedMessageEntries;
@@ -701,15 +670,7 @@ export function TeamConversationLayout(props: TeamConversationLayoutProps): Reac
               data-testid="chat-content-column"
               style={contentColumnStyle}
             >
-              {/* 贴底锚点：仅在「有对话内容 + 非骨架 + 非欢迎页」时插入弹性
-                  spacer，消息少时把对话推到底部贴近 composer，消除顶部消息与
-                  底部 composer 之间的大段空白。 */}
-              {anchorConversationToBottom &&
-              !showSessionSwitchSkeleton &&
-              !(showWelcome && welcomeScreen) &&
-              (messages.length > 0 || visibleStreaming || remoteSessionBusyState) ? (
-                <div data-testid="team-bottom-anchor-spacer" style={BOTTOM_ANCHOR_SPACER_STYLE} />
-              ) : null}
+              {beforeMessagesInline}
               {showSessionSwitchSkeleton ? <ChatSessionSkeleton /> : null}
               {showWelcome && welcomeScreen ? (
                 <WelcomeScreen
@@ -899,6 +860,7 @@ export function TeamConversationLayout(props: TeamConversationLayoutProps): Reac
           manualAgentId={manualAgentId}
           // team 端不渲染审批方式控件（features.permissionMode=false），档位固定为每次询问。
           permissionMode="ask"
+          fastEnabled={fastEnabled}
           webSearchEnabled={webSearchEnabled}
           thinkingEnabled={thinkingEnabled}
           reasoningEffort={reasoningEffort}
@@ -929,12 +891,14 @@ export function TeamConversationLayout(props: TeamConversationLayoutProps): Reac
           onModelSelect={onComposerModelSelect}
           onRefreshProviders={onRefreshProviders}
           providersRefreshing={providersRefreshing}
+          onFastModeToggle={onFastModeToggle}
           onContextWindowOverrideChange={onContextWindowOverrideChange}
           onToggleWebSearch={onToggleWebSearch}
           onThinkingEnabledChange={onThinkingEnabledChange}
           onReasoningEffortChange={onReasoningEffortChange}
           onManualAgentChange={onManualAgentChange}
           onClearManualAgentId={onClearManualAgentId}
+          onEditPreviousUserMessage={onEditPreviousUserMessage}
           onContinueEditingImage={onContinueEditingImage}
           onNavigateToArtifacts={onNavigateToArtifacts}
           onSelectImageReferenceArtifactId={onSelectImageReferenceArtifactId}
@@ -942,6 +906,7 @@ export function TeamConversationLayout(props: TeamConversationLayoutProps): Reac
           contextUsedTokens={contextUsedTokens}
           contextMaxTokens={contextMaxTokens}
           contextIsEstimated={contextIsEstimated}
+          statsData={statsData}
           placeholder={composerPlaceholder}
           composerRightSlot={composerRightSlot}
           composerFooterSlot={

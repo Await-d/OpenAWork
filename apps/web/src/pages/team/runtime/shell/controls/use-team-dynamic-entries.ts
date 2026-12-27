@@ -49,7 +49,10 @@ export function buildTeamDynamicScopeNodes(input: {
   return Array.from(merged.values());
 }
 
-export function useTeamDynamicEntries(receptionSessionId: string | null): TeamDynamicEntry[] {
+export function useTeamDynamicEntries(
+  receptionSessionId: string | null,
+  limit = 4,
+): TeamDynamicEntry[] {
   const { sessions } = useTeamRuntimeReferenceViewData();
   const events = useTeamNotificationStore((state) => state.events);
   const rollbackVoidWindows = useRollbackVoidWindows();
@@ -96,7 +99,7 @@ export function useTeamDynamicEntries(receptionSessionId: string | null): TeamDy
   );
 
   return useMemo(
-    () => buildTeamDynamicEntries([...scopedEvents, ...clarificationEvents]),
-    [clarificationEvents, scopedEvents],
+    () => buildTeamDynamicEntries([...scopedEvents, ...clarificationEvents], limit),
+    [clarificationEvents, limit, scopedEvents],
   );
 }

@@ -1,3 +1,4 @@
+import { parseServerTimestamp } from '@openAwork/shared';
 import type { HandoffEntry, HandoffEvent, LayerNode } from '../../../../stores/team/team-events.js';
 import { SUBSTATES_C, SUBSTATES_D, SUBSTATES_RECEPTION } from './substates.js';
 
@@ -19,11 +20,7 @@ export interface PendingInteractionSnapshotLike {
 }
 
 function parseIsoTimestampMs(value: string | null | undefined): number | null {
-  if (!value) {
-    return null;
-  }
-  const parsed = Date.parse(value);
-  return Number.isFinite(parsed) ? parsed : null;
+  return parseServerTimestamp(value);
 }
 
 function isScopeEmpty(sessionScope: ReadonlySet<string> | null | undefined): boolean {

@@ -483,7 +483,7 @@ export function buildReviewCardsProjection(input: {
           reviewKind: 'permission',
           sessionId: input.activeSharedSession?.share.sessionId,
           status:
-            request.status === 'pending'
+            request.status === 'pending' || request.status === 'deciding'
               ? 'pending'
               : request.status === 'approved'
                 ? 'approved'
@@ -787,7 +787,9 @@ export function buildRuntimeActivityProjection(input: {
 
 export function buildOfficeAgentsProjection(input: {
   activeSharedSession: SharedSessionDetailRecord | null;
-  collaborationTasks: Array<Pick<TeamTaskRecord, 'status'>>;
+  collaborationTasks: Array<
+    Pick<TeamTaskRecord, 'status'> & Partial<Pick<TeamTaskRecord, 'assignedAgent' | 'assigneeId'>>
+  >;
   isSelectedTeamPaused: boolean;
   roleBindings: Array<{
     role?: string;
@@ -817,25 +819,43 @@ export function buildOfficeAgentsProjection(input: {
           ? `推进 ${input.taskLaneCount} 个进行中任务`
           : `待回答 ${input.activeSharedSession?.pendingQuestions.length ?? 0} 个问题`;
 
-    const extraNote =
-      index === 2 && input.collaborationTasks.filter((task) => task.status === 'failed').length > 0
-        ? `阻塞 ${input.collaborationTasks.filter((task) => task.status === 'failed').length} 项`
-        : undefined;
+    const failedTaskCount = input.collaborationTasks.filter(
+      (task) => task.status === 'failed',
+    ).length;
+    const extraNote = index === 2 && failedTaskCount > 0 ? `阻塞 ${failedTaskCount} 项` : undefined;
 
     const agentStatus = input.isSelectedTeamPaused
       ? 'resting'
       : mapOfficeStatusFromRole(effectiveRole);
+    const agentId = boundAgent?.id ?? chip.id;
+    const assignedTasks = input.collaborationTasks.filter(
+      (task) => task.assignedAgent === agentId || task.assigneeId === agentId,
+    );
+    const completedTasks = assignedTasks.filter((task) => task.status === 'completed').length;
+    const pendingPermissionCount = input.activeSharedSession?.pendingPermissions.length ?? 0;
+    const fallbackProgress =
+      agentStatus === 'resting'
+        ? 100
+        : agentStatus === 'discussing'
+          ? Math.min(95, 35 + (index === 0 ? pendingPermissionCount : 0) * 12)
+          : Math.min(95, 45 + Math.min(40, input.taskLaneCount * 8));
+    const progress =
+      assignedTasks.length > 0
+        ? Math.round((completedTasks / assignedTasks.length) * 100)
+        : fallbackProgress;
 
     return {
       accent: chip.accent,
       crown: effectiveRole === 'planner' || chip.leader,
       extraNote,
-      id: boundAgent?.id ?? chip.id,
+      id: agentId,
       label:
         effectiveRole === 'planner'
           ? `[L] ${boundAgent?.label ?? chip.role}`
           : (boundAgent?.label ?? chip.role),
       note: taskNote,
+      progress,
+      role: binding?.roleLabel ?? ROLE_SLOT_CONFIG[index]?.fallbackLabel ?? '执行层',
       status: agentStatus,
       x: position.x,
       y: position.y,

@@ -41,6 +41,25 @@ export interface TitlebarTabProps {
    */
   lastTurnStatus?: 'completed' | 'cancelled' | 'error' | null;
   isPinned?: boolean;
+  /**
+   * 工作区展示名（别名优先）。
+   *
+   * - `string`：已绑定工作区
+   * - `null`：确认未绑定工作区
+   * - `undefined`：工作区信息尚未就绪（不渲染工作区段，避免闪一下「未绑定」）
+   */
+  workspaceLabel?: string | null;
+  /** 工作区色调（1–8，`resolveWorkspaceTone`）；未绑定时为 null。 */
+  workspaceTone?: number | null;
+  /** 工作区是否绑定在 SSH 远端主机（渲染 SSH 微标 / 副行前缀）。 */
+  workspaceIsSsh?: boolean;
+  /**
+   * 工作区标识的布局档位：
+   *
+   * - `inline`（大屏 ≥1180）：标题后追加「色点 + 工作区短名」
+   * - `stacked`（小屏 ≤1179）：标题下方第二行展示工作区名，用纵向空间换横向空间
+   */
+  workspaceLayout?: 'inline' | 'stacked';
   /** 该标签的右键菜单是否正在展示（用于高亮当前操作的标签）。 */
   menuOpen?: boolean;
   /**
@@ -59,6 +78,25 @@ export interface TitlebarTabProps {
   onDrop: () => void;
 }
 
+/** 工作区副行（小屏 stacked）的文件夹图标。 */
+function FolderGlyph() {
+  return (
+    <svg
+      aria-hidden="true"
+      width="9"
+      height="9"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+    </svg>
+  );
+}
+
 function TitlebarTabComponent({
   tab,
   active,
@@ -68,6 +106,10 @@ function TitlebarTabComponent({
   sessionStateStatus,
   lastTurnStatus,
   isPinned = false,
+  workspaceLabel,
+  workspaceTone = null,
+  workspaceIsSsh = false,
+  workspaceLayout = 'inline',
   menuOpen = false,
   onSelect,
   onCloseTab,
@@ -78,6 +120,11 @@ function TitlebarTabComponent({
 }: TitlebarTabProps) {
   const isDraft = tab.type === 'draft';
   const isStreaming = tab.streaming === true;
+  const stackedWorkspaceLayout = workspaceLayout === 'stacked';
+  const hasWorkspace = workspaceLabel !== undefined;
+  const workspaceTitle = hasWorkspace
+    ? `${tab.title} · 工作区：${workspaceLabel ?? '未绑定工作区'}`
+    : tab.title;
   // 状态点的判定与文案只认 `resolveSessionStatusDot`：侧栏会话行
   // （`SessionRowIcon`）读的是同一份，两处各写一段判断必然漂移。
   const dotTone = resolveSessionStatusDot(sessionStateStatus, lastTurnStatus);
@@ -89,6 +136,42 @@ function TitlebarTabComponent({
   const statusText = formatSessionStatusDotLabel(dotTone);
   const statusLabel = isPinned ? `已固定 · ${statusText}` : statusText;
 
+  // 大屏（inline）：标题后追加「色点 + 工作区短名」；SSH 工作区加微标。
+  const inlineWorkspace = !hasWorkspace ? null : workspaceLabel === null ? (
+    <span className="titlebar-tab-strip__tab-ws titlebar-tab-strip__tab-ws--unbound">
+      <span
+        className="titlebar-tab-strip__tab-ws-dot titlebar-tab-strip__tab-ws-dot--unbound"
+        aria-hidden="true"
+      />
+      <span className="titlebar-tab-strip__tab-ws-name">未绑定</span>
+    </span>
+  ) : (
+    <span className="titlebar-tab-strip__tab-ws">
+      <span className="titlebar-tab-strip__tab-ws-dot" aria-hidden="true" />
+      {workspaceIsSsh ? <span className="titlebar-tab-strip__tab-ws-host">SSH</span> : null}
+      <span className="titlebar-tab-strip__tab-ws-name">{workspaceLabel}</span>
+    </span>
+  );
+
+  // 小屏（stacked）：标题下方第二行常驻工作区名（含文件夹图标），不占横向宽度。
+  const stackedWorkspace = !hasWorkspace ? null : workspaceLabel === null ? (
+    <span className="titlebar-tab-strip__tab-ws-line titlebar-tab-strip__tab-ws-line--unbound">
+      <FolderGlyph />
+      <span className="titlebar-tab-strip__tab-ws-line-name">未绑定工作区</span>
+    </span>
+  ) : (
+    <span
+      className={`titlebar-tab-strip__tab-ws-line${workspaceIsSsh ? ' titlebar-tab-strip__tab-ws-line--ssh' : ''}`}
+    >
+      <FolderGlyph />
+      <span className="titlebar-tab-strip__tab-ws-line-name">
+        {workspaceIsSsh ? `SSH · ${workspaceLabel}` : workspaceLabel}
+      </span>
+    </span>
+  );
+
+  const titleNode = <span className="titlebar-tab-strip__tab-title">{tab.title}</span>;
+
   return (
     <div
       role="tab"
@@ -98,6 +181,9 @@ function TitlebarTabComponent({
       data-tab-id={tab.id}
       data-active={active ? 'true' : 'false'}
       data-menu-open={menuOpen ? 'true' : 'false'}
+      data-workspace-layout={stackedWorkspaceLayout ? 'stacked' : 'inline'}
+      data-has-workspace={hasWorkspace ? 'true' : undefined}
+      data-workspace-tone={workspaceTone ?? undefined}
       className="titlebar-tab-strip__tab"
       onDragStart={() => onDragStart(index)}
       onDragOver={(e) => {
@@ -123,23 +209,7 @@ function TitlebarTabComponent({
         event.preventDefault();
         onCloseTab(tab.id);
       }}
-      title={tab.title}
-      style={{
-        display: 'flex',
-        alignItems: 'center',
-        gap: 4,
-        padding: '0 4px 0 10px',
-        height: 28,
-        minHeight: 28,
-        borderRadius: 6,
-        fontSize: 12,
-        fontWeight: active ? 600 : 500,
-        cursor: 'pointer',
-        flexShrink: 0,
-        maxWidth: 280,
-        userSelect: 'none',
-        whiteSpace: 'nowrap',
-      }}
+      title={workspaceTitle}
     >
       {/* Session icon (pinned/custom emoji/dialogue mode) */}
       {!isDraft && tab.type === 'session' && (
@@ -290,16 +360,17 @@ function TitlebarTabComponent({
           }}
         />
       )}
-      <span
-        style={{
-          overflow: 'hidden',
-          textOverflow: 'ellipsis',
-          whiteSpace: 'nowrap',
-          maxWidth: 220,
-        }}
-      >
-        {tab.title}
-      </span>
+      {stackedWorkspaceLayout ? (
+        <span className="titlebar-tab-strip__tab-body">
+          {titleNode}
+          {stackedWorkspace}
+        </span>
+      ) : (
+        <>
+          {titleNode}
+          {inlineWorkspace}
+        </>
+      )}
       {/* Streaming indicator */}
       {isStreaming && (
         <span

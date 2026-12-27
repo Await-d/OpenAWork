@@ -154,3 +154,30 @@ export function resolveInstanceLifecycle(input: {
     failureReason: null,
   };
 }
+
+/**
+ * 快照 reload 时保留本地的子会话流式占位。
+ *
+ * `/recovery` 返回的 children 只有落库消息，不含前端通过 multi-attach 累积的
+ * `streaming:<childId>` 占位；每次轮询 / 事件触发 reload 都直接 `setChildSessions`
+ * 会把正在输出的占位整条冲掉，表现为右侧角色窗口墙上的流式内容闪一下就不见了，
+ * 直到下一个 text_delta 才重新出现。子会话仍在 running / paused 时把旧占位接回末尾，
+ * 已结束的会话则交给服务端快照（不保留残留占位）。
+ */
+export function preserveChildStreamingPlaceholder(input: {
+  childRunning: boolean;
+  nextMessages: readonly ChatMessage[];
+  previousMessages: readonly ChatMessage[] | null | undefined;
+  sessionId: string;
+}): ChatMessage[] {
+  const next = [...input.nextMessages];
+  if (!input.childRunning || !input.previousMessages) {
+    return next;
+  }
+  const streamingId = `streaming:${input.sessionId}`;
+  const placeholder = input.previousMessages.findLast((message) => message.id === streamingId);
+  if (!placeholder) {
+    return next;
+  }
+  return [...next.filter((message) => message.id !== streamingId), placeholder];
+}

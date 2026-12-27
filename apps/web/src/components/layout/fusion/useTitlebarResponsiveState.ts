@@ -10,6 +10,9 @@ const STACKED_TEAM_TITLEBAR_QUERY = MEDIA.compactMobile;
  * （见 `TitlebarTabStrip` 的 `titlebar-tab-strip__sidebar-button`）。曾经的入口是
  * `FusionSidebar` 内一个 `position: fixed` 的悬浮按钮，它会压住聊天顶栏、并因
  * 祖先带 transform 而相对 0 宽容器定位被整体裁掉。
+ *
+ * 小平板（641–1179）**不**走 compact：与 chat 视图同口径，Rail + Panel 常驻
+ * （见 `FusionSidebar` 的 compactViewport 判据）。
  */
 const COMPACT_SIDEBAR_ENTRY_QUERY = MEDIA.compactMobile;
 

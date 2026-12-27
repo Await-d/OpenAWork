@@ -15,12 +15,13 @@ function makeState(overrides: Partial<TeamCurrentState> = {}): TeamCurrentState 
     reason: '生成超时',
     nextStep: '请前往「任务」页查看失败详情并重试。',
     stageIndex: 2,
-    stageCount: 5,
+    stageCount: 6,
     stages: [
       { layer: 'reception', label: '接待层', short: '接待', status: 'done' },
       { layer: 'pm1', label: '规划层', short: '规划', status: 'failed' },
       { layer: 'pm2', label: '管控层', short: '管控', status: 'pending' },
       { layer: 'executor', label: '执行层', short: '执行', status: 'pending' },
+      { layer: 'tester', label: '测试层', short: '测试', status: 'pending' },
       { layer: 'reviewer', label: '评审层', short: '评审', status: 'pending' },
     ],
     pendingClarificationCount: 0,
@@ -39,7 +40,7 @@ describe('TeamCurrentStateCard', () => {
     expect(screen.getByText('已重试 2 次')).toBeTruthy();
     expect(screen.getByText('生成超时')).toBeTruthy();
     expect(screen.getByText(/下一步：请前往「任务」页查看失败详情并重试。/)).toBeTruthy();
-    expect(screen.getByText('2 / 5')).toBeTruthy();
+    expect(screen.getByText('2 / 6')).toBeTruthy();
     expect(card.querySelectorAll('[data-stage-status="failed"]').length).toBeGreaterThan(0);
   });
 
@@ -61,6 +62,8 @@ describe('TeamCurrentStateCard', () => {
 
     expect(screen.getByText('等待你的回复')).toBeTruthy();
     const button = screen.getByRole('button', { name: '回答澄清 2' });
+    expect(button.className).toBe('team-v2-control team-v2-control--transparent');
+    expect(button.style.background).toBe('');
     fireEvent.click(button);
     expect(onFocus).toHaveBeenCalledTimes(1);
   });
@@ -80,13 +83,15 @@ describe('TeamCurrentStateCard', () => {
     expect(screen.queryByRole('button')).toBeNull();
   });
 
-  it('超长失败原因默认折叠为两行，可展开 / 收起查看完整原因', () => {
+  it('失败态的超长原因默认最多折两行，可展开查看全文', () => {
     const longReason =
       'T005 任务标题不符合「文件/模块路径」动作 · 预期结果"格式：[apps/web/src/app/articles/[slug]/page.tsx, apps/web/src/test/reading-pages.test.tsx] 新增独立文章阅读页 - 读者可通过文章地址阅读对应文章并查看基础页面信息';
     render(<TeamCurrentStateCard state={makeState({ reason: longReason })} />);
 
     const toggle = screen.getByRole('button', { name: '展开完整原因' });
     expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    expect(toggle.className).toBe('team-v2-control team-v2-control--transparent');
+    expect(toggle.style.background).toBe('');
     expect(screen.getByText(longReason).style.webkitLineClamp).toBe('2');
 
     fireEvent.click(toggle);
@@ -96,6 +101,13 @@ describe('TeamCurrentStateCard', () => {
     expect(screen.getByText(longReason).style.webkitLineClamp).toBe('');
   });
 
+  it('等待澄清态没有对话流提示卡兜底，超长原因仍折两行', () => {
+    const longReason = '团队已提出问题，回答后会自动继续推进。'.repeat(4);
+    render(<TeamCurrentStateCard state={makeState({ tone: 'waiting', reason: longReason })} />);
+
+    expect(screen.getByText(longReason).style.webkitLineClamp).toBe('2');
+  });
+
   it('卡片刻度与对话内容列同轴：限制在 860px 并由外层居中', () => {
     render(<TeamCurrentStateCard state={makeState()} />);
 
@@ -103,5 +115,40 @@ describe('TeamCurrentStateCard', () => {
     expect(card.style.maxWidth).toBe(`${TEAM_CONVERSATION_COLUMN_MAX_WIDTH}px`);
     expect(card.style.borderRadius).toBe('12px');
     expect(card.parentElement?.style.justifyContent).toBe('center');
+  });
+
+  it('compact 模式只保留单行状态，隐藏原因 / 下一步 / 阶段进度', () => {
+    render(
+      <TeamCurrentStateCard
+        state={makeState()}
+        compact
+        rightSlot={<button type="button">右侧操作</button>}
+      />,
+    );
+
+    const card = screen.getByTestId('team-current-state-card');
+    expect(card.getAttribute('data-compact')).toBe('true');
+    expect(screen.getByText('当前卡点')).toBeTruthy();
+    expect(screen.getByText('规划层任务执行失败')).toBeTruthy();
+    expect(screen.getByText('已重试 2 次')).toBeTruthy();
+    expect(screen.getByRole('button', { name: '右侧操作' })).toBeTruthy();
+    expect(screen.queryByText('生成超时')).toBeNull();
+    expect(screen.queryByText(/下一步：/)).toBeNull();
+    expect(screen.queryByText('2 / 5')).toBeNull();
+    expect(card.querySelectorAll('[data-stage-status]')).toHaveLength(0);
+  });
+
+  it('rightSlot 在窄屏下允许内部折行（避免与 chip / 视图切换组成 375px 溢出）', () => {
+    render(
+      <TeamCurrentStateCard
+        state={makeState()}
+        rightSlot={<button type="button">右侧操作</button>}
+      />,
+    );
+
+    const wrapper = screen.getByRole('button', { name: '右侧操作' }).parentElement;
+    expect(wrapper?.style.flexWrap).toBe('wrap');
+    expect(wrapper?.style.maxWidth).toBe('100%');
+    expect(wrapper?.style.minWidth).toBe('0px');
   });
 });

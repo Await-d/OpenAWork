@@ -19,6 +19,10 @@ const WORKBENCH_MAP_COPY = {
     summary: '对话层级追踪。',
     signal: '协作流',
   },
+  canvas: {
+    summary: '层级工作流画布。',
+    signal: '协作画布',
+  },
   tasks: {
     summary: '看板产物评审。',
     signal: '交付面',

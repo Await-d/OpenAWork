@@ -264,6 +264,33 @@ describe('LayeredConversationView — 追踪瀑布', () => {
     expect(screen.queryByText('🧬 角色提示词')).toBeNull();
   });
 
+  it('范围标题、聚焦过滤与统计胶囊收在同一行头部，窄屏再折行', () => {
+    seedLayerNodes([
+      {
+        sessionId: 'sess-root',
+        roleLayer: 'reception',
+        parentSessionId: null,
+        state: 'completed',
+        title: '根会话',
+      },
+      {
+        sessionId: 'sess-pm1',
+        roleLayer: 'pm1',
+        parentSessionId: 'sess-root',
+        state: 'completed',
+        title: 'PM1 历史会话',
+      },
+    ]);
+
+    render(<LayeredConversationView />);
+
+    const header = screen.getByText('全部 · 2').closest('.team-conv-panel-header');
+    expect(header).toBeTruthy();
+    expect(header?.classList.contains('team-conv-panel-header--with-filters')).toBe(true);
+    expect(header?.textContent).toContain('层级会话');
+    expect(header?.textContent).toContain('交接记录');
+  });
+
   it('交接与时间跨度进入统计胶囊', () => {
     seedLayerNodes([
       {

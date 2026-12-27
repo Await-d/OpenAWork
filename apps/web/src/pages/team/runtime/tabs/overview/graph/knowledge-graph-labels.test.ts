@@ -12,7 +12,7 @@ import {
   aggregateLabelFontSizeForRadius,
   aggregateLabelMaxWidthForRadius,
 } from './knowledge-graph-label-text.js';
-import { aggregateRadiusFor } from './knowledge-graph-layout.js';
+import { aggregateRadiusFor } from './knowledge-graph-radius.js';
 import type { GraphNodeModel } from './knowledge-graph-model.js';
 import {
   LABEL_OFFSET_Y,

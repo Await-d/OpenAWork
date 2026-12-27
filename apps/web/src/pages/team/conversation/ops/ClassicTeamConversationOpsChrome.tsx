@@ -65,7 +65,7 @@ export function ClassicTeamConversationOpsChrome({
       return {
         show: true,
         title: `${clarifyCount} 项澄清待你回答`,
-        hint: '到「任务 → 待澄清」面板统一回答',
+        hint: '在输入框上方「需要你回答」面板直接回答',
         count: clarifyCount,
       };
     }

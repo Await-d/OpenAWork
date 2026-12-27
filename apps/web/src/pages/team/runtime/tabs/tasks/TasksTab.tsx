@@ -4,6 +4,11 @@ import { useTeamTabState } from '../../../hooks/team-session-view-state-context.
 import type { AgentTeamsSidebarTeam, AgentTeamsTaskCard } from '../../data/team-runtime-types.js';
 import { resolveSidebarTeamSubtitle } from '../../data/team-runtime-status.js';
 import { useTeamRuntimeReferenceViewData } from '../../data/team-runtime-reference-data.js';
+import type {
+  TeamTabFailureHandoffSnapshot,
+  TeamTabFailureItem,
+} from '../../data/team-tab-failure.js';
+import { buildTeamTabFailureItems } from '../../data/team-tab-failure.js';
 import { PANEL_STYLE, PRIORITY_META } from '../../shared/team-runtime-shared.js';
 import {
   CheckIcon,
@@ -19,6 +24,7 @@ import {
   TeamTasksWorkbenchHeader,
   type TaskBoardFilterMode,
 } from './TeamTasksWorkbenchHeader.js';
+import { TeamTabFailureSummary } from './TeamTabFailureSummary.js';
 
 /* ──────────────────────────────────────────────────────────────
  * Constants & Style Tokens
@@ -47,6 +53,8 @@ const ACTION_BTN_STYLE: CSSProperties = {
 
 /** 展开态按会话记忆的 fallback：模块级常量，保证跨渲染引用稳定。 */
 const EMPTY_STRING_LIST: readonly string[] = [];
+/** 未传入失败 handoff 时的稳定空引用（避免 React Compiler 依赖抖动）。 */
+const EMPTY_FAILED_HANDOFFS: readonly TeamTabFailureHandoffSnapshot[] = [];
 
 /* ──────────────────────────────────────────────────────────────
  * TaskCard
@@ -84,6 +92,7 @@ function TaskCard({
       className="team-card-soft"
       style={{
         display: 'grid',
+        alignContent: 'start',
         gap: 6,
         padding: '10px 12px',
         borderRadius: 8,
@@ -91,13 +100,22 @@ function TaskCard({
         border: `1px solid color-mix(in oklch, ${priorityMeta.color} 40%, var(--border-default) 60%)`,
         boxShadow: `0 1px 3px color-mix(in oklch, ${priorityMeta.color} 10%, transparent)`,
         transition: 'border-color 150ms ease, box-shadow 150ms ease',
+        minWidth: 0,
+        width: '100%',
+        boxSizing: 'border-box',
       }}
     >
       {/* Title row */}
       <div
-        style={{ display: 'flex', justifyContent: 'space-between', gap: 6, alignItems: 'center' }}
+        style={{
+          display: 'flex',
+          justifyContent: 'space-between',
+          gap: 6,
+          alignItems: 'flex-start',
+          minWidth: 0,
+        }}
       >
-        <div style={{ display: 'flex', gap: 5, alignItems: 'center', minWidth: 0, flex: 1 }}>
+        <div style={{ display: 'flex', gap: 5, alignItems: 'flex-start', minWidth: 0, flex: 1 }}>
           <button
             type="button"
             onClick={onToggleExpand}
@@ -107,6 +125,7 @@ function TaskCard({
               border: 'none',
               cursor: 'pointer',
               padding: 0,
+              height: 17,
               display: 'inline-flex',
               alignItems: 'center',
               transition: 'transform 0.15s',
@@ -117,13 +136,23 @@ function TaskCard({
             <ChevronRightIcon size={10} color="var(--fg-muted)" />
           </button>
           <span
+            title={card.title}
             style={{
               fontSize: 12,
               fontWeight: 600,
               color: 'var(--fg-strong)',
-              overflow: 'hidden',
-              textOverflow: 'ellipsis',
-              whiteSpace: 'nowrap',
+              lineHeight: 1.45,
+              minWidth: 0,
+              flex: 1,
+              overflowWrap: 'anywhere',
+              ...(expanded
+                ? {}
+                : {
+                    display: '-webkit-box',
+                    WebkitBoxOrient: 'vertical',
+                    WebkitLineClamp: 2,
+                    overflow: 'hidden',
+                  }),
             }}
           >
             {card.title}
@@ -154,6 +183,11 @@ function TaskCard({
             padding: '4px 6px',
             background: 'color-mix(in oklch, var(--bg-base) 50%, transparent)',
             borderRadius: 6,
+            minWidth: 0,
+            overflowWrap: 'anywhere',
+            whiteSpace: 'pre-wrap',
+            maxHeight: 120,
+            overflowY: 'auto',
           }}
         >
           {card.description}
@@ -161,7 +195,15 @@ function TaskCard({
       ) : null}
 
       {/* Footer: assignee + tags + actions */}
-      <div style={{ display: 'flex', gap: 4, alignItems: 'center', flexWrap: 'wrap' }}>
+      <div
+        style={{
+          display: 'flex',
+          gap: 4,
+          alignItems: 'center',
+          flexWrap: 'wrap',
+          minWidth: 0,
+        }}
+      >
         <span
           style={{
             display: 'inline-flex',
@@ -173,6 +215,10 @@ function TaskCard({
             color: card.assigneeAccent,
             fontSize: 9,
             fontWeight: 600,
+            maxWidth: '100%',
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+            whiteSpace: 'nowrap',
           }}
         >
           {card.assignee}
@@ -186,58 +232,68 @@ function TaskCard({
               background: 'var(--border-subtle)',
               color: 'var(--fg-muted)',
               fontSize: 9,
+              whiteSpace: 'nowrap',
             }}
           >
             {tag}
           </span>
         ))}
-        <span style={{ flex: 1 }} />
-        <button
-          type="button"
-          onClick={() => onMove(card.id, 'left')}
-          aria-label={`任务 ${card.title} 向左移动`}
-          title={leftEnabled ? '向左移动' : '当前卡片无法再向左移动'}
-          disabled={!leftEnabled}
+        <div
           style={{
-            ...ACTION_BTN_STYLE,
-            cursor: leftEnabled ? 'pointer' : 'not-allowed',
-            color: 'var(--fg-muted)',
-            fontSize: 10,
-            opacity: leftEnabled ? 0.7 : 0.25,
+            marginLeft: 'auto',
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 2,
+            flexShrink: 0,
           }}
         >
-          <CollapseLeftIcon size={11} color="currentColor" />
-        </button>
-        <button
-          type="button"
-          onClick={() => onMove(card.id, 'right')}
-          aria-label={`任务 ${card.title} 向右移动`}
-          title={rightEnabled ? '向右移动' : '当前卡片无法再向右移动'}
-          disabled={!rightEnabled}
-          style={{
-            ...ACTION_BTN_STYLE,
-            cursor: rightEnabled ? 'pointer' : 'not-allowed',
-            color: 'var(--fg-muted)',
-            fontSize: 10,
-            opacity: rightEnabled ? 0.7 : 0.25,
-          }}
-        >
-          <ExpandRightIcon size={11} color="currentColor" />
-        </button>
-        <button
-          type="button"
-          onClick={() => onAdvance(card.id)}
-          aria-label={`任务 ${card.title} ${advanceTitle}`}
-          title={advanceTitle}
-          disabled={!advanceEnabled}
-          style={{
-            ...ACTION_BTN_STYLE,
-            cursor: advanceEnabled ? 'pointer' : 'not-allowed',
-            opacity: advanceEnabled ? 0.8 : 0.25,
-          }}
-        >
-          <CheckIcon size={11} color={advanceEnabled ? 'var(--success)' : 'var(--fg-muted)'} />
-        </button>
+          <button
+            type="button"
+            onClick={() => onMove(card.id, 'left')}
+            aria-label={`任务 ${card.title} 向左移动`}
+            title={leftEnabled ? '向左移动' : '当前卡片无法再向左移动'}
+            disabled={!leftEnabled}
+            style={{
+              ...ACTION_BTN_STYLE,
+              cursor: leftEnabled ? 'pointer' : 'not-allowed',
+              color: 'var(--fg-muted)',
+              fontSize: 10,
+              opacity: leftEnabled ? 0.7 : 0.25,
+            }}
+          >
+            <CollapseLeftIcon size={11} color="currentColor" />
+          </button>
+          <button
+            type="button"
+            onClick={() => onMove(card.id, 'right')}
+            aria-label={`任务 ${card.title} 向右移动`}
+            title={rightEnabled ? '向右移动' : '当前卡片无法再向右移动'}
+            disabled={!rightEnabled}
+            style={{
+              ...ACTION_BTN_STYLE,
+              cursor: rightEnabled ? 'pointer' : 'not-allowed',
+              color: 'var(--fg-muted)',
+              fontSize: 10,
+              opacity: rightEnabled ? 0.7 : 0.25,
+            }}
+          >
+            <ExpandRightIcon size={11} color="currentColor" />
+          </button>
+          <button
+            type="button"
+            onClick={() => onAdvance(card.id)}
+            aria-label={`任务 ${card.title} ${advanceTitle}`}
+            title={advanceTitle}
+            disabled={!advanceEnabled}
+            style={{
+              ...ACTION_BTN_STYLE,
+              cursor: advanceEnabled ? 'pointer' : 'not-allowed',
+              opacity: advanceEnabled ? 0.8 : 0.25,
+            }}
+          >
+            <CheckIcon size={11} color={advanceEnabled ? 'var(--success)' : 'var(--fg-muted)'} />
+          </button>
+        </div>
       </div>
     </div>
   );
@@ -291,6 +347,7 @@ function LaneColumn({
         display: 'flex',
         flexDirection: 'column',
         overflow: 'hidden',
+        minWidth: 0,
         minHeight: 0,
       }}
     >
@@ -304,9 +361,11 @@ function LaneColumn({
           padding: '10px 12px',
           background: `linear-gradient(135deg, color-mix(in oklch, ${meta.color} 10%, var(--bg-overlay)), var(--bg-overlay))`,
           borderBottom: '1px solid var(--border-subtle)',
+          flexShrink: 0,
+          minWidth: 0,
         }}
       >
-        <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+        <div style={{ display: 'flex', gap: 6, alignItems: 'center', minWidth: 0 }}>
           <span
             style={{
               width: 8,
@@ -317,7 +376,17 @@ function LaneColumn({
               boxShadow: `0 0 6px ${meta.color}60`,
             }}
           />
-          <span style={{ fontSize: 12, fontWeight: 700, color: 'var(--fg-strong)' }}>
+          <span
+            style={{
+              fontSize: 12,
+              fontWeight: 700,
+              color: 'var(--fg-strong)',
+              minWidth: 0,
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+              whiteSpace: 'nowrap',
+            }}
+          >
             {lane.title}
           </span>
         </div>
@@ -332,6 +401,7 @@ function LaneColumn({
             color: 'var(--fg-default)',
             fontSize: 10,
             fontWeight: 700,
+            flexShrink: 0,
           }}
         >
           {cards.length}
@@ -339,16 +409,7 @@ function LaneColumn({
       </div>
 
       {/* Cards */}
-      <div
-        style={{
-          display: 'grid',
-          gap: 6,
-          padding: '8px 10px',
-          minHeight: 60,
-          flex: 1,
-          overflowY: 'auto',
-        }}
-      >
+      <div className="team-task-lane-cards">
         {cards.length === 0 ? (
           <div
             style={{
@@ -382,7 +443,7 @@ function LaneColumn({
       </div>
 
       {/* Add task */}
-      <div style={{ padding: '0 10px 10px' }}>
+      <div style={{ padding: '0 10px 10px', flexShrink: 0 }}>
         {addingLane === lane.id ? (
           <div style={{ display: 'grid', gap: 6 }}>
             <input
@@ -408,7 +469,6 @@ function LaneColumn({
                 background: 'var(--bg-overlay)',
                 color: 'var(--fg-strong)',
                 fontSize: 12,
-                outline: 'none',
               }}
             />
             <div style={{ display: 'flex', gap: 6 }}>
@@ -487,12 +547,24 @@ function LaneColumn({
  * TasksTab (main)
  * ────────────────────────────────────────────────────────────── */
 
-export function TasksTab({ selectedTeam = null }: { selectedTeam?: AgentTeamsSidebarTeam | null }) {
+export function TasksTab({
+  selectedTeam = null,
+  failedHandoffs = EMPTY_FAILED_HANDOFFS,
+}: {
+  selectedTeam?: AgentTeamsSidebarTeam | null;
+  failedHandoffs?: readonly TeamTabFailureHandoffSnapshot[];
+}) {
   const statusSubtitle = selectedTeam
     ? resolveSidebarTeamSubtitle(selectedTeam.status, selectedTeam.subtitle)
     : null;
-  const { busy, canManageSessionEntries, createTask, moveTask, taskLanes } =
-    useTeamRuntimeReferenceViewData();
+  const {
+    busy,
+    canManageSessionEntries,
+    createTask,
+    moveTask,
+    runRuntimeAlertRemediation,
+    taskLanes,
+  } = useTeamRuntimeReferenceViewData();
   const [addingLane, setAddingLane] = useState<string | null>(null);
   // Set 不是可持久化类型：展开态按 readonly string[] 记忆，渲染时再派生 Set 做查找。
   const [expandedTaskIds, setExpandedTaskIds] = useTeamTabState<readonly string[]>(
@@ -560,6 +632,31 @@ export function TasksTab({ selectedTeam = null }: { selectedTeam?: AgentTeamsSid
     [canManageSessionEntries, moveTask],
   );
 
+  const handleRetryFailedHandoff = useCallback(
+    async (item: TeamTabFailureItem) => {
+      if (!item.handoffId) {
+        return;
+      }
+      const sessionId = selectedTeam?.id ?? item.sessionId ?? null;
+      await runRuntimeAlertRemediation('handoff-failure', {
+        handoffId: item.handoffId,
+        ...(sessionId ? { sessionId } : {}),
+      });
+    },
+    [runRuntimeAlertRemediation, selectedTeam?.id],
+  );
+
+  // 失败摘要是否真的会有内容：有它就说明上方已经占了一块红色区域，
+  // 下方「暂无任务」应收成单行，避免两个大块叠在首屏。
+  const hasFailureSummary = useMemo(
+    () =>
+      buildTeamTabFailureItems({
+        handoffs: failedHandoffs,
+        taskFailedCount: selectedTeam?.taskFailed ?? 0,
+      }).length > 0,
+    [failedHandoffs, selectedTeam?.taskFailed],
+  );
+
   /* ── 统计 ── */
   const stats = useMemo(() => {
     const todo = taskLanes.find((l) => l.id === 'todo')?.cards.length ?? 0;
@@ -606,22 +703,21 @@ export function TasksTab({ selectedTeam = null }: { selectedTeam?: AgentTeamsSid
           onFilterChange={setFilter}
         />
 
+        <TeamTabFailureSummary
+          handoffs={failedHandoffs}
+          taskFailedCount={selectedTeam.taskFailed ?? 0}
+          onRetryHandoff={canManageSessionEntries ? handleRetryFailedHandoff : undefined}
+        />
+
         {/* ── 看板列 ── */}
         {stats.total === 0 ? (
           <TeamTasksEmptyBoardState
             canManageSessionEntries={canManageSessionEntries}
+            compact={hasFailureSummary}
             onAddTask={() => setAddingLane('todo')}
           />
         ) : (
-          <div
-            style={{
-              display: 'grid',
-              gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))',
-              gap: 10,
-              flex: 1,
-              minHeight: 0,
-            }}
-          >
+          <div className="team-task-board">
             {filteredLanes.map((lane) => (
               <LaneColumn
                 key={lane.id}

@@ -56,17 +56,29 @@ function resolveDisplayedSessionStatus(input: {
   liveTreeOverride?: LiveTreeRunStateOverride;
   localOverride?: SidebarRunStateOverride;
 }): AgentTeamsSidebarTeam['status'] {
-  if (input.liveTreeOverride === 'running' || input.localOverride === 'running') {
+  if (input.liveTreeOverride === 'running') {
     return 'running';
   }
-  if (input.liveTreeOverride === 'paused' || input.localOverride === 'paused') {
+  if (input.liveTreeOverride === 'paused') {
+    return 'paused';
+  }
+  // 快照已明确「已暂停」（例如 pause-all 写了 session.paused=1，但会话的
+  // state_status 仍是 running）时，本地缓存的那条 running（来自 session.state.changed
+  // / notification sync，状态列不带 paused 位）不得把暂停态压回运行中——否则
+  // 暂停全部之后顶部状态栏仍显示待命/运行中，恢复全部入口也不会出现。
+  if (input.baseStatus === 'paused') {
+    return 'paused';
+  }
+  if (input.localOverride === 'running') {
+    return 'running';
+  }
+  if (input.localOverride === 'paused') {
     return 'paused';
   }
   if (
     input.localOverride === 'idle' &&
     input.baseStatus !== 'completed' &&
-    input.baseStatus !== 'failed' &&
-    input.baseStatus !== 'paused'
+    input.baseStatus !== 'failed'
   ) {
     // 这里刻意**不**排除 `baseStatus === 'running'`：本端流刚结束时，服务端快照
     // 往往还停在 running（落库晚于客户端收到 done），此刻由本地 idle 给出即时

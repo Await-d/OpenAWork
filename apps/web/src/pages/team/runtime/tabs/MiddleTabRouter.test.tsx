@@ -37,6 +37,17 @@ const childState = vi.hoisted(() => ({
   flow: null as null | { selectedTeam?: { id: string; title: string } | null },
   layered: null as null | { selectedTeam?: { id: string; title: string } | null },
   messages: null as null | { selectedTeam?: { id: string; title: string } | null },
+  fileChanges: null as null | {
+    gatewayUrl: string | null;
+    token: string | null;
+    scope: unknown;
+    revision: number;
+  },
+  sourceControl: null as null | {
+    gatewayUrl: string | null;
+    token: string | null;
+    scope: unknown;
+  },
   placeholderTitles: [] as string[],
 }));
 
@@ -186,6 +197,27 @@ vi.mock('./governance/SharesView.js', () => ({
 vi.mock('./governance/TemplatesTab.js', () => ({
   TemplatesTab: () => <div data-testid="templates-view" />,
 }));
+vi.mock('./files/TeamFileChangesTab.js', () => ({
+  TeamFileChangesTab: (props: {
+    gatewayUrl: string | null;
+    token: string | null;
+    scope: unknown;
+    revision: number;
+  }) => {
+    childState.fileChanges = props;
+    return <div data-testid="file-changes-view" />;
+  },
+}));
+vi.mock('./files/TeamSourceControlTab.js', () => ({
+  TeamSourceControlTab: (props: {
+    gatewayUrl: string | null;
+    token: string | null;
+    scope: unknown;
+  }) => {
+    childState.sourceControl = props;
+    return <div data-testid="source-control-view" />;
+  },
+}));
 
 beforeEach(() => {
   cleanup();
@@ -205,6 +237,8 @@ beforeEach(() => {
   childState.artifacts = null;
   childState.review = null;
   childState.reviewQueue = 0;
+  childState.fileChanges = null;
+  childState.sourceControl = null;
   childState.placeholderTitles = [];
 });
 
@@ -224,7 +258,7 @@ function buildArgs(overrides: Partial<MiddleTabRenderArgs> = {}): MiddleTabRende
       subtitle: '共享运行',
       title: '共享会话 A',
     },
-    officeSceneState: {} as MiddleTabRenderArgs['officeSceneState'],
+    studioState: {} as MiddleTabRenderArgs['studioState'],
     onSelectTeam: vi.fn(),
     onSelectAgent: vi.fn(),
     onOpenFullscreen: vi.fn(),
@@ -239,6 +273,12 @@ function buildArgs(overrides: Partial<MiddleTabRenderArgs> = {}): MiddleTabRende
     accessToken: 'token-test',
     activeWorkspaceName: '团队工作区',
     teamWorkspaceId: 'workspace-1',
+    changeScope: {
+      sessionId: 'shared-1',
+      workspacePath: '/repo/shared',
+      access: { kind: 'owner' },
+    },
+    changeRevision: 0,
     ...overrides,
   };
 }
@@ -380,6 +420,43 @@ describe('renderMiddleTabContent', () => {
       title: '运行会话 1',
     });
   });
+
+  it('文件主 tab 的 file-changes / source-control 叶子 key 渲染对应 tab 并透传 scope 与刷新信号', () => {
+    const changeScope = {
+      sessionId: 'shared-1',
+      workspacePath: '/repo/shared',
+      access: { kind: 'shared', permission: 'comment' },
+    } as const;
+
+    render(
+      renderMiddleTabContent(
+        buildArgs({ middleTab: 'file-changes', changeScope, changeRevision: 7 }),
+      ),
+    );
+    expect(screen.getByTestId('file-changes-view')).toBeTruthy();
+    expect(childState.fileChanges).toMatchObject({
+      gatewayUrl: 'https://gateway.test',
+      token: 'token-test',
+      revision: 7,
+    });
+    expect(childState.fileChanges?.scope).toEqual(changeScope);
+    expect(childState.sourceControl).toBeNull();
+
+    cleanup();
+    childState.fileChanges = null;
+    render(
+      renderMiddleTabContent(
+        buildArgs({ middleTab: 'source-control', changeScope, changeRevision: 7 }),
+      ),
+    );
+    expect(screen.getByTestId('source-control-view')).toBeTruthy();
+    expect(childState.sourceControl).toMatchObject({
+      gatewayUrl: 'https://gateway.test',
+      token: 'token-test',
+    });
+    expect(childState.sourceControl?.scope).toEqual(changeScope);
+    expect(childState.fileChanges).toBeNull();
+  });
 });
 
 /**
@@ -406,6 +483,7 @@ describe('TB-024 · 全屏入口按钮交互态与间距', () => {
 
     const button = screen.getByRole('button', { name: '全屏 3D 办公场景' });
     expect(button.className).toBe('team-v2-control team-v2-control--surface');
+    expect(button.parentElement?.className).toContain('team-office-tab');
     expect(button.style.background).toBe('');
     expect(button.style.padding).toBe('8px 12px');
     expect(button.getAttribute('type')).toBe('button');
@@ -418,7 +496,7 @@ describe('TB-024 · 全屏入口按钮交互态与间距', () => {
     const onExitFullscreen = vi.fn();
     render(
       <TeamPageOfficeScene
-        officeSceneState={{} as MiddleTabRenderArgs['officeSceneState']}
+        studioState={{} as MiddleTabRenderArgs['studioState']}
         selectedAgentId="agent-1"
         runtimeStatus="running"
         selectedSessionTitle="共享会话 A"

@@ -27,8 +27,18 @@ import { resolveFlowHandoffSessionId } from './layer-flow-state.js';
 
 /** 时间条最小宽度占比（保证零时长交接仍可点击）。 */
 export const TRACE_MIN_BAR_RATIO = 0.014;
+/** 轨道左右留白占比：时间条 / 刻度 / 选中描边不贴边，避免被面板边框裁切。 */
+export const TRACE_TRACK_INSET_RATIO = 0.012;
 /** 判定时间范围是否退化所需的最小有效时间点数。 */
 const MIN_VALID_TIMESTAMPS = 2;
+/** 同层时间条堆叠上限：超出后复用最早结束的行，避免瀑布无限增高。 */
+const MAX_TRACE_LANE_ROWS = 12;
+/** 同层相邻时间条之间的最小间隔（比例），避免贴边重叠难以点击。 */
+const TRACE_BAR_ROW_GAP_RATIO = 0.005;
+/** 时间条内嵌标签所需的额外留白（左右内边距 + 边框）。 */
+export const TRACE_BAR_LABEL_PADDING_PX = 20;
+/** 参与最小宽度计算的标题宽度上限（超长标题在条内省略，不无限撑宽时间条）。 */
+const TRACE_BAR_LABEL_MAX_PX = 220;
 
 const ACTIVE_TRACE_STATES = new Set<LayerConversationState>([
   'pending',
@@ -45,6 +55,8 @@ export interface TraceBar {
   endMs: number;
   handoffCount: number;
   layer: TeamRoleLayer;
+  /** 同轨道内的堆叠行号（0 起）：时间重叠的条分行摆放，避免互相遮挡。 */
+  laneRow: number;
   row: LayerConversationRow;
   sessionId: string;
   startMs: number;
@@ -56,6 +68,8 @@ export interface TraceBar {
 export interface TraceLane {
   bars: TraceBar[];
   layer: TeamRoleLayer;
+  /** 轨道内堆叠行数（至少 1），决定该轨道高度。 */
+  rowCount: number;
   sessionCount: number;
   totalDurationMs: number;
 }
@@ -111,6 +125,7 @@ export function buildLayerTraceModel({
       durationMs: Math.max(0, range.endMs - range.startMs),
       endMs: range.endMs,
       handoffCount: row.handoffCount,
+      laneRow: 0,
       layer: row.roleLayer,
       row,
       sessionId: row.sessionId,
@@ -129,7 +144,7 @@ export function buildLayerTraceModel({
   const spanMs = rangeEndMs - rangeStartMs;
   const totalDurationMs = bars.reduce((sum, bar) => sum + bar.durationMs, 0);
 
-  return {
+  const model: TraceModel = {
     bars,
     edges,
     lanes,
@@ -140,6 +155,143 @@ export function buildLayerTraceModel({
     ticks: buildTicks(rangeStartMs, rangeEndMs, sequential),
     totalDurationMs,
   };
+  assignTraceLaneRows(model);
+  return model;
+}
+
+/** 把一条区间贪心分配到不重叠的行，返回行号（必要时新开一行）。 */
+function allocateTraceRow(rowEnds: number[], startRatio: number, endRatio: number): number {
+  let row = rowEnds.findIndex((end) => end + TRACE_BAR_ROW_GAP_RATIO <= startRatio);
+  if (row < 0) {
+    if (rowEnds.length < MAX_TRACE_LANE_ROWS) {
+      row = rowEnds.length;
+      rowEnds.push(endRatio);
+    } else {
+      row = rowEnds.indexOf(Math.min(...rowEnds));
+      rowEnds[row] = Math.max(rowEnds[row] ?? 0, endRatio);
+    }
+  } else {
+    rowEnds[row] = endRatio;
+  }
+  return row;
+}
+
+/**
+ * 同层并发/重叠的会话条按时间区间贪心分道（最多 MAX_TRACE_LANE_ROWS 行）：
+ * 每条时间条都落在不与自己重叠的一行里，标签与点击热区不再互相覆盖。
+ */
+function assignTraceLaneRows(model: TraceModel): void {
+  for (const lane of model.lanes) {
+    const rowEnds: number[] = [];
+    const sorted = lane.bars
+      .map((bar) => ({ bar, placement: resolveTraceBarPlacement(bar, model) }))
+      .sort((left, right) => {
+        if (left.placement.leftRatio !== right.placement.leftRatio) {
+          return left.placement.leftRatio - right.placement.leftRatio;
+        }
+        return right.placement.widthRatio - left.placement.widthRatio;
+      });
+
+    for (const { bar, placement } of sorted) {
+      bar.laneRow = allocateTraceRow(
+        rowEnds,
+        placement.leftRatio,
+        placement.leftRatio + placement.widthRatio,
+      );
+    }
+    lane.rowCount = Math.max(rowEnds.length, 1);
+  }
+}
+
+/** 估算标签文字宽度（像素）：全角字符按 1.04em、其余按 0.58em 计。 */
+export function estimateTraceTextWidthPx(text: string, fontSizePx = 11): number {
+  let units = 0;
+  for (const char of text) {
+    units += char.charCodeAt(0) > 0xff ? 1.04 : 0.58;
+  }
+  return Math.ceil(units * fontSizePx);
+}
+
+export interface TraceBarLayout {
+  bar: TraceBar;
+  laneRow: number;
+  placement: TraceBarPlacement;
+}
+
+export interface TraceLaneLayout {
+  bars: TraceBarLayout[];
+  layer: TeamRoleLayer;
+  rowCount: number;
+}
+
+/**
+ * 结合实测轨道宽度的布局：
+ * - 每条时间条都有最小宽度保证能放下标题（名称一律内嵌；超长标题按上限省略）；
+ * - 贴近轨道右缘的时间条向左收拢，避免被面板裁切；
+ * - 分道按放大后的区间计算，同层时间条互不重叠。
+ * trackWidthPx ≤ 0（首帧尚未测量）时退回模型默认分道。
+ */
+export function resolveTraceLaneLayouts(
+  model: TraceModel,
+  trackWidthPx: number,
+): TraceLaneLayout[] {
+  const width = trackWidthPx > 0 ? trackWidthPx : 0;
+  const inset = TRACE_TRACK_INSET_RATIO;
+  const inner = 1 - inset * 2;
+  const maxRight = 1 - inset;
+  return model.lanes.map((lane) => {
+    const entries = lane.bars.map((bar) => {
+      const base = resolveTraceBarPlacement(bar, model);
+      if (width <= 0) {
+        return { bar, placement: base };
+      }
+      const titlePx = Math.min(estimateTraceTextWidthPx(bar.title), TRACE_BAR_LABEL_MAX_PX);
+      const minWidthRatio = Math.min((titlePx + TRACE_BAR_LABEL_PADDING_PX) / width, inner);
+      const widthRatio = Math.min(Math.max(base.widthRatio, minWidthRatio), inner);
+      const leftRatio = Math.max(Math.min(base.leftRatio, maxRight - widthRatio), inset);
+      return { bar, placement: { leftRatio, widthRatio } };
+    });
+
+    if (width <= 0) {
+      return {
+        bars: entries.map((entry) => ({
+          bar: entry.bar,
+          laneRow: entry.bar.laneRow,
+          placement: entry.placement,
+        })),
+        layer: lane.layer,
+        rowCount: lane.rowCount,
+      };
+    }
+
+    const sorted = [...entries].sort((left, right) => {
+      if (left.placement.leftRatio !== right.placement.leftRatio) {
+        return left.placement.leftRatio - right.placement.leftRatio;
+      }
+      return right.placement.widthRatio - left.placement.widthRatio;
+    });
+    const rowEnds: number[] = [];
+    const rowBySession = new Map<string, number>();
+    for (const entry of sorted) {
+      rowBySession.set(
+        entry.bar.sessionId,
+        allocateTraceRow(
+          rowEnds,
+          entry.placement.leftRatio,
+          entry.placement.leftRatio + entry.placement.widthRatio,
+        ),
+      );
+    }
+    return {
+      bars: entries.map((entry) => ({
+        bar: entry.bar,
+        laneRow: rowBySession.get(entry.bar.sessionId) ?? 0,
+        placement: entry.placement,
+      })),
+      layer: lane.layer,
+      rowCount: Math.max(rowEnds.length, 1),
+    };
+  });
 }
 
 export interface TraceBarPlacement {
@@ -147,27 +299,37 @@ export interface TraceBarPlacement {
   widthRatio: number;
 }
 
-/** 时间条在轨道内的水平位置（比例坐标 0..1）。 */
+/** 时间刻度在轨道内的水平位置（比例坐标，已避开左右留白）。 */
+export function resolveTraceTickLeftRatio(ratio: number): number {
+  return TRACE_TRACK_INSET_RATIO + clampRatio(ratio) * (1 - TRACE_TRACK_INSET_RATIO * 2);
+}
+
+/** 时间条在轨道内的水平位置（比例坐标 0..1，已避开左右留白）。 */
 export function resolveTraceBarPlacement(bar: TraceBar, model: TraceModel): TraceBarPlacement {
+  const inset = TRACE_TRACK_INSET_RATIO;
+  const inner = 1 - inset * 2;
+  const maxRight = 1 - inset;
+
   if (model.sequential) {
     const index = model.bars.indexOf(bar);
     const count = Math.max(model.bars.length, 1);
     const slot = 1 / count;
-    const widthRatio = Math.max(slot * 0.8, TRACE_MIN_BAR_RATIO);
-    const center = slot * index + slot / 2;
+    const widthRatio = Math.min(Math.max(slot * 0.8 * inner, TRACE_MIN_BAR_RATIO), inner);
+    const center = inset + (slot * index + slot / 2) * inner;
     return {
-      leftRatio: clampRatio(center - widthRatio / 2),
+      leftRatio: Math.min(Math.max(center - widthRatio / 2, inset), maxRight - widthRatio),
       widthRatio,
     };
   }
 
   const ratio = (timeMs: number): number =>
-    model.spanMs > 0 ? (timeMs - model.rangeStartMs) / model.spanMs : 0;
-  const leftRatio = clampRatio(ratio(bar.startMs));
-  const rawWidth = ratio(bar.endMs) - leftRatio;
-  const widthRatio = Math.max(clampRatio(rawWidth), TRACE_MIN_BAR_RATIO);
+    model.spanMs > 0 ? clampRatio((timeMs - model.rangeStartMs) / model.spanMs) : 0;
+  const startRatio = ratio(bar.startMs);
+  const rawWidth = ratio(bar.endMs) - startRatio;
+  const widthRatio = Math.min(Math.max(rawWidth * inner, TRACE_MIN_BAR_RATIO), inner);
+  const leftRatio = Math.min(inset + startRatio * inner, maxRight - widthRatio);
   return {
-    leftRatio: Math.min(leftRatio, 1 - widthRatio),
+    leftRatio: Math.max(leftRatio, inset),
     widthRatio,
   };
 }
@@ -176,16 +338,20 @@ export function resolveTraceBarPlacement(bar: TraceBar, model: TraceModel): Trac
 export function buildTraceEdgePath(input: {
   fromLaneIndex: number;
   fromRatio: number;
+  /** 源条中心的绝对 Y 坐标；缺省时按等高的 fromLaneIndex * laneHeight 居中。 */
+  fromY?: number;
   laneHeight: number;
   toLaneIndex: number;
   toRatio: number;
+  /** 目标条中心的绝对 Y 坐标；缺省时按等高的 toLaneIndex * laneHeight 居中。 */
+  toY?: number;
   trackWidth: number;
 }): string {
   const { fromLaneIndex, fromRatio, laneHeight, toLaneIndex, toRatio, trackWidth } = input;
   const x1 = fromRatio * trackWidth;
-  const y1 = fromLaneIndex * laneHeight + laneHeight / 2;
+  const y1 = input.fromY ?? fromLaneIndex * laneHeight + laneHeight / 2;
   const x2 = toRatio * trackWidth;
-  const y2 = toLaneIndex * laneHeight + laneHeight / 2;
+  const y2 = input.toY ?? toLaneIndex * laneHeight + laneHeight / 2;
   const controlOffset = Math.max(24, Math.abs(x2 - x1) * 0.4);
 
   return [
@@ -286,6 +452,7 @@ function buildLanes(bars: readonly TraceBar[]): TraceLane[] {
     lanes.push({
       bars: laneBars,
       layer,
+      rowCount: 1,
       sessionCount: laneBars.length,
       totalDurationMs: laneBars.reduce((sum, bar) => sum + bar.durationMs, 0),
     });

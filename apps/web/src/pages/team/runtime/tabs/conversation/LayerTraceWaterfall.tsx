@@ -4,6 +4,9 @@
  * 每层一条轨道，每个层级会话一条时间条；条与条之间按交接关系连线，
  * 打回 / 重试在图中表现为向上回折。条位置按时间比例（范围退化时等宽），
  * 跨轨连线用 SVG 绘制（宽度经 ResizeObserver 实测，避免 stroke 拉伸变形）。
+ *
+ * 名称显示：每条时间条的最小宽度保证能放下自己的名称（名称一律内嵌），
+ * 条宽按实测轨道宽度放大并在同层内重新分道，避免文字被隐藏或互相遮挡。
  */
 
 import { useMemo, useRef, type CSSProperties } from 'react';
@@ -14,18 +17,32 @@ import { useElementWidth } from './use-element-width.js';
 import { STATE_COLOR } from './layer-flow-state.js';
 import type { LayerConversationState } from './layered-conversation-model.js';
 import {
+  TRACE_BAR_LABEL_PADDING_PX,
   buildTraceEdgePath,
+  estimateTraceTextWidthPx,
   formatTraceDuration,
-  resolveTraceBarPlacement,
-  type TraceBar,
+  resolveTraceLaneLayouts,
+  resolveTraceTickLeftRatio,
+  type TraceBarLayout,
   type TraceLane,
+  type TraceLaneLayout,
   type TraceModel,
 } from './layer-trace-model.js';
 
-const TRACE_LANE_HEIGHT = 44;
-const TRACE_BAR_HEIGHT = 26;
-/** 条宽小于该像素时不渲染内嵌文字（仅保留 title 提示），避免文字挤压。 */
-const TRACE_BAR_LABEL_MIN_PX = 74;
+const TRACE_BAR_HEIGHT = 20;
+const TRACE_BAR_GAP = 4;
+const TRACE_LANE_PADDING_Y = 6;
+const TRACE_LANE_ROW_HEIGHT = TRACE_BAR_HEIGHT + TRACE_BAR_GAP;
+
+/** 单条轨道高度随同层堆叠行数增长，单行时仍保持紧凑。 */
+function resolveTraceLaneHeight(rowCount: number): number {
+  const rows = Math.max(rowCount, 1);
+  return rows * TRACE_BAR_HEIGHT + (rows - 1) * TRACE_BAR_GAP + TRACE_LANE_PADDING_Y * 2;
+}
+
+function resolveTraceBarTop(laneRow: number): number {
+  return TRACE_LANE_PADDING_Y + laneRow * TRACE_LANE_ROW_HEIGHT;
+}
 
 type BarStyle = CSSProperties & {
   '--trace-bar-color': string;
@@ -56,11 +73,29 @@ export function LayerTraceWaterfall({
     () => new Map(model.lanes.map((lane, index) => [lane.layer, index] as const)),
     [model.lanes],
   );
-  const barBySession = useMemo(
-    () => new Map(model.bars.map((bar) => [bar.sessionId, bar] as const)),
-    [model.bars],
+  const laneLayouts = useMemo(
+    () => resolveTraceLaneLayouts(model, trackWidth),
+    [model, trackWidth],
   );
-  const totalHeight = Math.max(model.lanes.length, 1) * TRACE_LANE_HEIGHT;
+  const laneLayout = useMemo(() => {
+    const byLayer = new Map<TeamRoleLayer, { height: number; top: number; rowCount: number }>();
+    let totalHeight = 0;
+    for (const lane of laneLayouts) {
+      const height = resolveTraceLaneHeight(lane.rowCount);
+      byLayer.set(lane.layer, { height, rowCount: lane.rowCount, top: totalHeight });
+      totalHeight += height;
+    }
+    return { byLayer, totalHeight };
+  }, [laneLayouts]);
+  const barLayoutBySession = useMemo(
+    () =>
+      new Map(
+        laneLayouts.flatMap((lane) =>
+          lane.bars.map((barLayout) => [barLayout.bar.sessionId, barLayout] as const),
+        ),
+      ),
+    [laneLayouts],
+  );
 
   return (
     <div className="team-conv-trace">
@@ -72,10 +107,8 @@ export function LayerTraceWaterfall({
               key={`${tick.ratio}-${tick.label}`}
               className="team-conv-trace__tick"
               style={{
-                left: `${tick.ratio * 100}%`,
+                left: `${resolveTraceTickLeftRatio(tick.ratio) * 100}%`,
                 transform: tick.ratio === 1 ? 'translateX(-100%)' : undefined,
-                paddingLeft: tick.ratio === 0 ? 8 : 0,
-                paddingRight: tick.ratio === 1 ? 8 : 0,
               }}
             >
               {tick.label}
@@ -87,57 +120,59 @@ export function LayerTraceWaterfall({
       <div className="team-conv-trace__body">
         <div className="team-conv-trace__labels">
           {model.lanes.map((lane) => (
-            <TraceLaneLabel key={lane.layer} lane={lane} />
+            <TraceLaneLabel
+              key={lane.layer}
+              height={
+                laneLayout.byLayer.get(lane.layer)?.height ?? resolveTraceLaneHeight(lane.rowCount)
+              }
+              lane={lane}
+            />
           ))}
         </div>
 
-        <div className="team-conv-trace__tracks" ref={tracksRef} style={{ height: totalHeight }}>
-          {model.lanes.map((lane) => (
-            <div
-              key={lane.layer}
-              className="team-conv-trace__lane"
-              style={{ height: TRACE_LANE_HEIGHT }}
-            >
-              {lane.bars.map((bar) => (
-                <TraceBarItem
-                  key={bar.sessionId}
-                  bar={bar}
-                  dim={focusLayer !== null && bar.layer !== focusLayer}
-                  model={model}
-                  onSelect={onSelectSession}
-                  selected={bar.sessionId === selectedSessionId}
-                  showLabel={
-                    trackWidth > 0 &&
-                    resolveTraceBarPlacement(bar, model).widthRatio * trackWidth >=
-                      TRACE_BAR_LABEL_MIN_PX
-                  }
-                />
-              ))}
-            </div>
+        <div
+          className="team-conv-trace__tracks"
+          ref={tracksRef}
+          style={{ height: laneLayout.totalHeight }}
+        >
+          {laneLayouts.map((laneLayoutItem) => (
+            <TraceLaneRow
+              key={laneLayoutItem.layer}
+              focusLayer={focusLayer}
+              laneLayout={laneLayoutItem}
+              onSelect={onSelectSession}
+              selectedSessionId={selectedSessionId}
+              trackWidth={trackWidth}
+            />
           ))}
 
           {trackWidth > 0 ? (
             <svg
               aria-hidden="true"
               className="team-conv-trace__edges"
-              height={totalHeight}
-              viewBox={`0 0 ${trackWidth} ${totalHeight}`}
+              height={laneLayout.totalHeight}
+              viewBox={`0 0 ${trackWidth} ${laneLayout.totalHeight}`}
               width={trackWidth}
             >
               {model.edges.map((edge) => {
-                const from = barBySession.get(edge.fromSessionId);
-                const to = barBySession.get(edge.toSessionId);
+                const from = barLayoutBySession.get(edge.fromSessionId);
+                const to = barLayoutBySession.get(edge.toSessionId);
                 if (!from || !to) {
                   return null;
                 }
-                const fromPlacement = resolveTraceBarPlacement(from, model);
-                const toPlacement = resolveTraceBarPlacement(to, model);
+                const fromLane = laneLayout.byLayer.get(from.bar.layer);
+                const toLane = laneLayout.byLayer.get(to.bar.layer);
+                if (!fromLane || !toLane) {
+                  return null;
+                }
                 const path = buildTraceEdgePath({
-                  fromLaneIndex: laneIndexByLayer.get(from.layer) ?? 0,
-                  fromRatio: fromPlacement.leftRatio + fromPlacement.widthRatio,
-                  laneHeight: TRACE_LANE_HEIGHT,
-                  toLaneIndex: laneIndexByLayer.get(to.layer) ?? 0,
-                  toRatio: toPlacement.leftRatio,
+                  fromLaneIndex: laneIndexByLayer.get(from.bar.layer) ?? 0,
+                  fromRatio: from.placement.leftRatio + from.placement.widthRatio,
+                  fromY: fromLane.top + resolveTraceBarTop(from.laneRow) + TRACE_BAR_HEIGHT / 2,
+                  laneHeight: fromLane.height,
+                  toLaneIndex: laneIndexByLayer.get(to.bar.layer) ?? 0,
+                  toRatio: to.placement.leftRatio,
+                  toY: toLane.top + resolveTraceBarTop(to.laneRow) + TRACE_BAR_HEIGHT / 2,
                   trackWidth,
                 });
                 return (
@@ -159,11 +194,43 @@ export function LayerTraceWaterfall({
   );
 }
 
-function TraceLaneLabel({ lane }: { lane: TraceLane }) {
+function TraceLaneRow({
+  focusLayer,
+  laneLayout,
+  onSelect,
+  selectedSessionId,
+  trackWidth,
+}: {
+  focusLayer: TeamRoleLayer | null;
+  laneLayout: TraceLaneLayout;
+  onSelect: (sessionId: string) => void;
+  selectedSessionId: string | null;
+  trackWidth: number;
+}) {
+  return (
+    <div
+      className="team-conv-trace__lane"
+      style={{ height: resolveTraceLaneHeight(laneLayout.rowCount) }}
+    >
+      {laneLayout.bars.map((barLayout) => (
+        <TraceBarItem
+          key={barLayout.bar.sessionId}
+          barLayout={barLayout}
+          dim={focusLayer !== null && barLayout.bar.layer !== focusLayer}
+          onSelect={onSelect}
+          selected={barLayout.bar.sessionId === selectedSessionId}
+          trackWidth={trackWidth}
+        />
+      ))}
+    </div>
+  );
+}
+
+function TraceLaneLabel({ height, lane }: { height: number; lane: TraceLane }) {
   const identity = getRoleLayerIdentity(lane.layer);
   const style: LaneLabelStyle = {
     '--trace-layer-color': identity.color,
-    height: TRACE_LANE_HEIGHT,
+    height,
   };
 
   return (
@@ -182,27 +249,26 @@ function TraceLaneLabel({ lane }: { lane: TraceLane }) {
 }
 
 function TraceBarItem({
-  bar,
+  barLayout,
   dim,
-  model,
   onSelect,
   selected,
-  showLabel,
+  trackWidth,
 }: {
-  bar: TraceBar;
+  barLayout: TraceBarLayout;
   dim: boolean;
-  model: TraceModel;
   onSelect: (sessionId: string) => void;
   selected: boolean;
-  showLabel: boolean;
+  trackWidth: number;
 }) {
-  const placement = resolveTraceBarPlacement(bar, model);
+  const { bar, laneRow, placement } = barLayout;
   const identity = getRoleLayerIdentity(bar.layer);
   const substateLabel = substateLabelAny(bar.substate);
   const style: BarStyle = {
     '--trace-bar-color': traceStateColor(bar.state),
     '--trace-layer-color': identity.color,
     height: TRACE_BAR_HEIGHT,
+    top: resolveTraceBarTop(laneRow),
     left: `${placement.leftRatio * 100}%`,
     width: `${placement.widthRatio * 100}%`,
   };
@@ -215,6 +281,14 @@ function TraceBarItem({
   ]
     .filter((item): item is string => typeof item === 'string' && item.length > 0)
     .join(' · ');
+  const barPx = trackWidth > 0 ? placement.widthRatio * trackWidth : 0;
+  const showSubstate =
+    substateLabel !== null &&
+    barPx >=
+      estimateTraceTextWidthPx(bar.title) +
+        estimateTraceTextWidthPx(substateLabel, 9) +
+        6 +
+        TRACE_BAR_LABEL_PADDING_PX;
 
   return (
     <button
@@ -229,8 +303,8 @@ function TraceBarItem({
       style={style}
       title={title}
     >
-      {showLabel ? <span className="team-conv-trace__bar-title">{bar.title}</span> : null}
-      {showLabel && substateLabel ? (
+      <span className="team-conv-trace__bar-title">{bar.title}</span>
+      {showSubstate && substateLabel ? (
         <span className="team-conv-trace__bar-substate">{substateLabel}</span>
       ) : null}
     </button>

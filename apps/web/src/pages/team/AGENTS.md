@@ -36,6 +36,7 @@ team/
     ├── shared/              # 跨 tab 共享组件（含 content-kit/ 基础件）
     ├── tabs/                # 中间区 tab 页面
     │   ├── conversation/    #   对话 tab
+    │   ├── files/           #   文件 tab（工作区文件 / 变更 / 源代码）
     │   ├── tasks/           #   任务 tab
     │   ├── governance/      #   治理 tab（宪法 / 设置 / 审计）
     │   ├── metrics/         #   指标 tab
@@ -78,7 +79,9 @@ team/
 
 ### controls/ — 交互控件
 
-**放什么**：对话输入区及其状态视图、暂停/恢复、失败流指示器、动态条、欢迎屏、智能输入引导（`SmartInputGuide`）、错误诊断面板（`ErrorDiagnosticsPanel`）等交互控件与其 hook。
+**放什么**：对话输入区及其状态视图、暂停/恢复、失败流指示器、团队工作流画布（`TeamWorkflowCanvas`，合并团队动态与错误诊断）、欢迎屏、智能输入引导（`SmartInputGuide`）等交互控件与其 hook。
+
+**工作流画布位置**：`TeamWorkflowCanvasDock` 走 `TeamConversationView.fixedAfterMessages` → `TeamConversationLayout.afterMessages`，渲染在滚动区之外、固定在输入框上方（贴近 composer），不随消息流滚动；不要置顶到消息流顶部，也不要挂回随消息流滚动的 `afterMessagesInline` 槽位。浮层向上展开（`bottom: calc(100% + gap)`），高度按裁剪祖先顶边收敛。
 
 **不放什么**：完整页面布局（属 header/）；弹窗（属 modals/）。
 
@@ -143,7 +146,7 @@ sidebar/      ──→ session-view/      ❌ 禁止
 controls/     ──→ session-view/      ❌ 禁止（通过 props 通信）
 ```
 
-`conversation/` 自带更严格的依赖约束（含对 `pages/chat-page/**` 的禁令与历史例外清单），
+`conversation/` 自带更严格的依赖约束（含对 `pages/chat-page/**` 的禁令，TB-007 收口后当前 0 条例外），
 以 `conversation/AGENTS.md` 为准。
 
 ---

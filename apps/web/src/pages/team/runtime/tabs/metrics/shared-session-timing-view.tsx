@@ -1,5 +1,5 @@
 import { useMemo, type CSSProperties } from 'react';
-import type { Message } from '@openAwork/shared';
+import { parseServerTimestamp, type Message } from '@openAwork/shared';
 import type {
   SharedSessionCommentRecord,
   SharedSessionDetailRecord,
@@ -34,11 +34,7 @@ function formatTime(timestampMs: number): string {
 }
 
 function parseIsoMs(value: string | null | undefined): number | null {
-  if (!value) {
-    return null;
-  }
-  const parsed = Date.parse(value);
-  return Number.isNaN(parsed) ? null : parsed;
+  return parseServerTimestamp(value);
 }
 
 function summarizeText(message: Message): string | null {

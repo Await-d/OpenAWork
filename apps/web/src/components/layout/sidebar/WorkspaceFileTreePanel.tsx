@@ -35,6 +35,10 @@ import { FileTreeView, type FileTreeContextTarget } from './SidebarHelpers.js';
 import type { FileTreeNode } from '../../common/modal/WorkspacePickerModal.js';
 import { toast } from '../../common/feedback/ToastNotification.js';
 import { dispatchComposerReference } from '../../../utils/chat/composer-reference-events.js';
+import {
+  notifyWorkspaceFileRenamed,
+  notifyWorkspaceFilesDeleted,
+} from '../../../utils/file/workspace-file-entry-events.js';
 import { getParentPath } from '../../../utils/workspace-path.js';
 
 function getParentDir(path: string): string {
@@ -276,8 +280,16 @@ export function WorkspaceFileTreePanel({
     nodes: fileTree,
     onEntriesDeleted: (paths) => {
       for (const path of paths) applyDeletedEntry(path);
+      notifyWorkspaceFilesDeleted({ workspaceRoot: fileTreeRootPath, deletedPaths: paths });
     },
-    onEntryMoved: (input) => applyRenamedEntry(input),
+    onEntryMoved: (input) => {
+      applyRenamedEntry(input);
+      notifyWorkspaceFileRenamed({
+        workspaceRoot: fileTreeRootPath,
+        oldPath: input.oldPath,
+        newPath: input.newPath,
+      });
+    },
     // 刷新按目录去重由 hook 负责；这里只把每个目录真正刷新一遍并推进树版本，
     // 否则文件预览与树缓存会停在旧内容。
     onRefreshDirectories: (directories) => {
@@ -1020,6 +1032,11 @@ export function WorkspaceFileTreePanel({
                             oldPath: targetPath,
                             newPath,
                             newName: newName.trim(),
+                          });
+                          notifyWorkspaceFileRenamed({
+                            workspaceRoot: fileTreeRootPath,
+                            oldPath: targetPath,
+                            newPath,
                           });
                           toast(`已重命名为: ${newName.trim()}`, 'success');
                           void refreshDirectoryWithVersion(fileTreeContextMenu.directoryPath);

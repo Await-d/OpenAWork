@@ -21,6 +21,10 @@
 
 import { getRoleLayerIdentity } from '../../runtime/data/role-layer-identity.js';
 import { humanizeTeamFailureReason } from './team-current-state.js';
+import {
+  readAssistantTracePayload,
+  type ChatMessage,
+} from '../../../../components/conversation-runtime/messages/support.js';
 
 export type TeamRuntimeNoticeTone = 'warning' | 'danger' | 'info';
 
@@ -34,24 +38,28 @@ export interface TeamRuntimeNotice {
   nextStep: string | null;
   /** 补充提示（💡 行 / 涉及模型 / 上游返回等）。 */
   hint: string | null;
+  /** 「最新情况」等富文本正文（markdown，展开后渲染）。 */
+  bodyMarkdown: string | null;
   /** 技术详情（默认折叠展示）。 */
   technicalDetail: string | null;
 }
 
-type NoticeSection = 'reason' | 'next' | 'hint' | 'technical';
+type NoticeSection = 'reason' | 'next' | 'hint' | 'body' | 'technical';
 
 const NOTICE_LEADING_EMOJI = /^(?:⚠️|⚠|❌|⛔|🚨)\s*/u;
 const DANGER_LEADING_EMOJI = /^(?:❌|⛔|🚨)/u;
 const LAYER_FAILURE_PATTERN = /^❌\s*(\S+?)\s*层任务执行失败\s*[:：]\s*(.*)$/su;
-const FAILURE_CONTEXT_PATTERN = /失败|未能|无法|异常|错误|已停止|中断/u;
+const FAILURE_CONTEXT_PATTERN = /失败|未能|无法|异常|错误|已停止|中断|仍有问题|需要你确认/u;
 const REASON_MARKER_PATTERN = /^\*\*原因\*\*\s*[:：]/u;
 const ACTION_MARKER_PATTERN = /^\*\*(?:下一步|建议)\*\*\s*[:：]/u;
+const BODY_MARKER_PATTERN = /^\*\*最新情况\*\*\s*[:：]/u;
 
 const SECTION_MARKERS: ReadonlyArray<{ pattern: RegExp; section: NoticeSection }> = [
   { pattern: /^\*\*原因\*\*\s*[:：]\s*(.*)$/u, section: 'reason' },
   { pattern: /^\*\*下一步\*\*\s*[:：]\s*(.*)$/u, section: 'next' },
   { pattern: /^\*\*建议\*\*\s*[:：]\s*(.*)$/u, section: 'next' },
   { pattern: /^\*\*上游返回\*\*\s*[:：]\s*(.*)$/u, section: 'hint' },
+  { pattern: /^\*\*最新情况\*\*\s*[:：]\s*(.*)$/u, section: 'body' },
   { pattern: /^💡\s*(.*)$/u, section: 'hint' },
   { pattern: /^_\s*技术详情\s*[:：]\s*(.*?)\s*_?$/u, section: 'technical' },
   { pattern: /^技术详情\s*[:：]\s*(.*)$/u, section: 'technical' },
@@ -63,8 +71,9 @@ function looksLikeTeamRuntimeNotice(lines: string[]): boolean {
   const startsWithMarker = NOTICE_LEADING_EMOJI.test(firstLine);
   const hasReasonMarker = lines.some((line) => REASON_MARKER_PATTERN.test(line.trim()));
   const hasActionMarker = lines.some((line) => ACTION_MARKER_PATTERN.test(line.trim()));
+  const hasBodyMarker = lines.some((line) => BODY_MARKER_PATTERN.test(line.trim()));
 
-  if (!hasReasonMarker && !hasActionMarker) {
+  if (!hasReasonMarker && !hasActionMarker && !hasBodyMarker) {
     // 只有 emoji 开头、且首行是失败 / 异常语境时才认 —— 普通带 emoji 的回复不卡片化。
     return startsWithMarker && FAILURE_CONTEXT_PATTERN.test(firstLine);
   }
@@ -130,6 +139,7 @@ export function parseTeamRuntimeNotice(
     reason: [],
     next: [],
     hint: [],
+    body: [],
     technical: [],
   };
   if (initialReason) {
@@ -169,6 +179,40 @@ export function parseTeamRuntimeNotice(
     reason: humanizeTeamFailureReason(join(buckets.reason)),
     nextStep: join(buckets.next),
     hint: join(buckets.hint),
+    bodyMarkdown: join(buckets.body),
     technicalDetail: join(buckets.technical),
   };
+}
+
+/**
+ * 从一条 `ChatMessage` 里取出可解析的提示文本。
+ *
+ * 刷新 / 恢复历史后，assistant 消息的 `content` 会被规范化成 `assistant_trace`
+ * JSON（正文挪到 `parts` / trace payload.text 里），直接拿 `message.content` 去
+ * 解析会匹配不到首行的 ⚠️，于是整条提示退回 markdown 文字墙 —— 卡片只在实时
+ * 流式那一下生效。这里先取 trace 正文，取不到再回退原始 content。
+ */
+export function readTeamNoticeSourceText(
+  message: Pick<ChatMessage, 'content' | 'modifiedFilesSummary' | 'parts' | 'role'>,
+): string | null {
+  if (message.role !== 'assistant') {
+    return typeof message.content === 'string' && message.content.trim().length > 0
+      ? message.content
+      : null;
+  }
+  const trace = readAssistantTracePayload(message);
+  if (trace && trace.text.trim().length > 0) {
+    return trace.text;
+  }
+  return typeof message.content === 'string' && message.content.trim().length > 0
+    ? message.content
+    : null;
+}
+
+/** 消息版本的结构化提示解析（历史恢复后也能命中）。 */
+export function parseTeamRuntimeNoticeFromMessage(
+  message: Pick<ChatMessage, 'content' | 'modifiedFilesSummary' | 'parts' | 'role'>,
+): TeamRuntimeNotice | null {
+  const text = readTeamNoticeSourceText(message);
+  return text ? parseTeamRuntimeNotice(text) : null;
 }

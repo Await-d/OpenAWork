@@ -290,3 +290,60 @@ describe('ClarificationsPanel — 跨轮收敛（同一 nodeId 只保留最新�
     expect(screen.getAllByRole('button', { name: '忽略' })).toHaveLength(2);
   });
 });
+
+describe('ClarificationsPanel — 对话内联模式（sessionScope / pendingOnly）', () => {
+  const originalItems = [...storeState.items];
+
+  beforeEach(() => {
+    storeState.items.length = 0;
+  });
+
+  afterEach(() => {
+    storeState.items.length = 0;
+    storeState.items.push(...originalItems);
+  });
+
+  it('sessionScope 只展示当前会话子树内的澄清', () => {
+    storeState.items.push(makeItem('in-scope'), {
+      ...makeItem('out-of-scope'),
+      sessionId: 'session-other',
+      fromSessionId: 'session-other',
+    });
+
+    render(<ClarificationsPanel sessionScope={new Set(['session-pm1'])} pendingOnly />);
+
+    expect(screen.getByText('问题 in-scope')).toBeTruthy();
+    expect(screen.queryByText('问题 out-of-scope')).toBeNull();
+  });
+
+  it('pendingOnly 隐藏已取代旧轮次与已回答条目，只剩确认节点时标题为「需要你确认」', () => {
+    storeState.items.push(
+      makeItem('__grill_confirm__@r0', 0, undefined, '__grill_confirm__'),
+      makeItem('__grill_confirm__@r1', 1, undefined, '__grill_confirm__'),
+      { ...makeItem('answered-1'), status: 'answered' as const, answer: '已答' },
+    );
+
+    render(<ClarificationsPanel sessionScope={new Set(['session-pm1'])} pendingOnly />);
+
+    expect(screen.queryByText('问题 __grill_confirm__@r0')).toBeNull();
+    expect(screen.queryByText('已被新一轮取代')).toBeNull();
+    expect(screen.getByText('问题 __grill_confirm__@r1')).toBeTruthy();
+    expect(screen.getByText('需要你确认')).toBeTruthy();
+    expect(screen.getByText('1 项待确认（确认后才进入执行）')).toBeTruthy();
+    expect(screen.queryByText(/已回答/)).toBeNull();
+  });
+
+  it('pendingOnly 下没有可回答的待办时返回 null', () => {
+    storeState.items.push({
+      ...makeItem('answered-only'),
+      status: 'answered' as const,
+      answer: '已答',
+    });
+
+    const { container } = render(
+      <ClarificationsPanel sessionScope={new Set(['session-pm1'])} pendingOnly />,
+    );
+
+    expect(container.firstChild).toBeNull();
+  });
+});

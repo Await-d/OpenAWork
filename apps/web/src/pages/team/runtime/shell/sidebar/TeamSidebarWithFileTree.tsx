@@ -34,6 +34,10 @@ import {
   type UseFileTreeSelectionResult,
 } from '../../../../../components/layout/file-tree/use-file-tree-selection.js';
 import { dispatchComposerReference } from '../../../../../utils/chat/composer-reference-events.js';
+import {
+  notifyWorkspaceFileRenamed,
+  notifyWorkspaceFilesDeleted,
+} from '../../../../../utils/file/workspace-file-entry-events.js';
 import { getParentPath } from '../../../../../utils/workspace-path.js';
 import type {
   AgentTeamsSidebarTeam,
@@ -516,6 +520,11 @@ export function TeamSidebarWithFileTree({
           newPath,
           newName: trimmed,
         });
+        notifyWorkspaceFileRenamed({
+          workspaceRoot: workspacePath,
+          oldPath: contextMenu.target.path,
+          newPath,
+        });
         void refreshDirectory(parentDirectory);
         toast(`已重命名为：${trimmed}`, 'success');
       },
@@ -624,8 +633,16 @@ export function TeamSidebarWithFileTree({
     nodes: treeNodes,
     onEntriesDeleted: (paths) => {
       for (const path of paths) applyDeletedEntry(path);
+      notifyWorkspaceFilesDeleted({ workspaceRoot: workspacePath, deletedPaths: paths });
     },
-    onEntryMoved: (input) => applyRenamedEntry(input),
+    onEntryMoved: (input) => {
+      applyRenamedEntry(input);
+      notifyWorkspaceFileRenamed({
+        workspaceRoot: workspacePath,
+        oldPath: input.oldPath,
+        newPath: input.newPath,
+      });
+    },
     onRefreshDirectories: (directories) => {
       for (const directory of directories) void refreshDirectory(directory);
     },
@@ -963,6 +980,7 @@ export function TeamSidebarWithFileTree({
           onClose={filePreview.close}
           onOpenInEditor={onOpenFile ? () => onOpenFile(filePreview.path ?? '') : undefined}
           workspacePath={workspacePath}
+          refreshToken={filePreview.refreshToken}
         />
       )}
     </div>

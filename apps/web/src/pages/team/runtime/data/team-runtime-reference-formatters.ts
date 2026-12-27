@@ -1,3 +1,4 @@
+import { parseServerTimestamp } from '@openAwork/shared';
 import type {
   SessionTask,
   TeamAuditLogRecord,
@@ -25,7 +26,10 @@ export function formatWorkspaceLabel(workspacePath: string | null): string {
 }
 
 export function formatClock(value: number | string): string {
-  const date = typeof value === 'number' ? new Date(value) : new Date(value);
+  // 服务端下发的 SQLite 时间原文是 UTC、无时区后缀，必须走 parseServerTimestamp，
+  // 否则 `new Date(str)` 会按本地时区解释（东八区下整体少 8 小时）。
+  const parsed = parseServerTimestamp(value);
+  const date = parsed === null ? new Date(value) : new Date(parsed);
   return date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
 }
 

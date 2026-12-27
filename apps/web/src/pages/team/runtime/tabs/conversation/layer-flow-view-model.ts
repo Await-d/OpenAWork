@@ -6,6 +6,7 @@ import type {
   TeamRoleLayer,
 } from '../../../../../stores/team/team-events.js';
 import { getRoleLayerIdentity } from '../../data/role-layer-identity.js';
+import { resolveDisplayRoleLayer } from '../../../../../stores/team/team-layer-display.js';
 import type { AgentTeamsSidebarTeam } from '../../data/team-runtime-types.js';
 import {
   FLOW_LAYERS,
@@ -37,7 +38,12 @@ export interface LayerNodeView {
 export function buildSnapshotNodes(sessions: readonly TeamRuntimeSessionRecord[]): LayerNode[] {
   const result: LayerNode[] = [];
   for (const session of sessions) {
-    const roleLayer = normalizeFlowRoleLayer(session.roleLayer ?? session.roleInstance?.roleLayer);
+    const roleLayer = normalizeFlowRoleLayer(
+      resolveDisplayRoleLayer({
+        roleLayer: session.roleLayer ?? session.roleInstance?.roleLayer,
+        personaKey: session.roleInstance?.personaKey,
+      }),
+    );
     if (!roleLayer || !isFlowLayer(roleLayer)) {
       continue;
     }

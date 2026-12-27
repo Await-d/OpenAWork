@@ -31,7 +31,11 @@ import {
   type TeamSessionCreationDraft,
 } from '../../data/team-session-creation.types.js';
 import { CheckIcon, ChevronRightIcon, XIcon } from '../../shared/TeamIcons.js';
-import { recordTemplateUsage } from '../../../views/templates/template-preferences.js';
+import {
+  loadPreferences,
+  recordTemplateUsage,
+} from '../../../views/templates/template-preferences.js';
+import { NewTeamSessionTemplatePicker } from './new-team-session-template-picker.js';
 import {
   AGENT_CHIP_BASE_STYLE,
   AGENT_CHIP_SELECTED_STYLE,
@@ -51,6 +55,7 @@ import {
   ICON_TEMPLATE,
   INPUT_STYLE,
   LABEL_STYLE,
+  MODAL_RESPONSIVE_STYLES,
   MODAL_STYLE,
   OVERLAY_STYLE,
   PRIMARY_BTN_STYLE,
@@ -140,10 +145,19 @@ export function NewTeamSessionModal({
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [templateRefreshPending, setTemplateRefreshPending] = useState(true);
 
-  // 来源 tab：根据当前 source 推断（workflow 已移除，仅保留 blank / template）
-  const [sourceTab, setSourceTab] = useState<SourceTab>(
-    creation.draft.source.kind === 'saved-template' ? 'template' : 'blank',
-  );
+  // 来源 tab：根据当前 source 推断（workflow 已移除，仅保留 blank / template）。
+  // 有模板使用记录 / 收藏时默认落到「已保存模板」，让之前用得多的模板打开即见。
+  const [sourceTab, setSourceTab] = useState<SourceTab>(() => {
+    if (creation.draft.source.kind === 'saved-template') {
+      return 'template';
+    }
+    const prefs = loadPreferences();
+    const hasTemplateHistory =
+      prefs.favorites.length > 0 ||
+      Object.keys(prefs.recent).length > 0 ||
+      Object.keys(prefs.usage).length > 0;
+    return hasTemplateHistory ? 'template' : 'blank';
+  });
   const appliedInitialTemplateRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -178,6 +192,17 @@ export function NewTeamSessionModal({
 
   const templatesRefreshing = templateLoading || templateRefreshPending;
 
+  // 默认落到模板页签但实际没有任何可用模板时，回落到空白会话，避免打开即见空态。
+  useEffect(() => {
+    if (sourceTab !== 'template' || templatesRefreshing) {
+      return;
+    }
+    if (templates.length > 0 || creation.draft.source.kind === 'saved-template') {
+      return;
+    }
+    setSourceTab('blank');
+  }, [creation.draft.source.kind, sourceTab, templates.length, templatesRefreshing]);
+
   useEffect(() => {
     if (!initialTemplateId || templatesRefreshing || templates.length === 0) {
       return;
@@ -194,23 +219,6 @@ export function NewTeamSessionModal({
     appliedInitialTemplateRef.current = initialTemplateId;
   }, [applyTemplate, initialTemplateId, templatesRefreshing, templates]);
 
-  const groupedTemplates = useMemo(() => {
-    const groups = new Map<string, { items: typeof templates; title: string; priority: number }>();
-    for (const template of templates) {
-      const groupId = template.groupId ?? 'ungrouped';
-      const current = groups.get(groupId) ?? {
-        items: [] as typeof templates,
-        title: template.groupTitle ?? '模板',
-        priority: template.groupPriority ?? Number.MAX_SAFE_INTEGER,
-      };
-      current.items.push(template);
-      groups.set(groupId, current);
-    }
-    return Array.from(groups.entries())
-      .sort(([, left], [, right]) => left.priority - right.priority)
-      .map(([id, group]) => ({ id, ...group }));
-  }, [templates]);
-
   const availableOptionalAgents = useMemo(() => {
     const requiredAgentIds = new Set(
       Object.values(creation.draft.requiredRoleBindings).filter((value): value is string =>
@@ -222,6 +230,11 @@ export function NewTeamSessionModal({
 
   const agentById = useMemo(
     () => new Map(roleBindings.agents.map((agent) => [agent.id, agent])),
+    [roleBindings.agents],
+  );
+
+  const agentLabelById = useMemo(
+    () => new Map(roleBindings.agents.map((agent) => [agent.id, agent.label])),
     [roleBindings.agents],
   );
 
@@ -274,10 +287,17 @@ export function NewTeamSessionModal({
           cursor: 'pointer',
         }}
       />
-      <div style={MODAL_STYLE} role="dialog" aria-modal="true" aria-labelledby="new-session-title">
+      <div
+        style={MODAL_STYLE}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="new-session-title"
+        data-team-session-modal="true"
+      >
+        <style>{MODAL_RESPONSIVE_STYLES}</style>
         {/* ─── 左侧步骤指示器 ─── */}
-        <aside style={STEPPER_PANE_STYLE} aria-label="创建步骤">
-          <div style={STEPPER_HEADER_STYLE}>
+        <aside style={STEPPER_PANE_STYLE} aria-label="创建步骤" data-team-session-stepper="true">
+          <div style={STEPPER_HEADER_STYLE} data-team-session-stepper-header="true">
             <div style={STEPPER_BADGE_STYLE}>
               <svg aria-hidden="true" width="9" height="9" viewBox="0 0 24 24" fill="currentColor">
                 <circle cx="12" cy="12" r="6" />
@@ -299,10 +319,14 @@ export function NewTeamSessionModal({
             </span>
           </div>
 
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+          <div
+            style={{ display: 'flex', flexDirection: 'column', gap: 4 }}
+            data-team-session-steps="true"
+          >
             {STEPS.map((s, i) => {
               const active = i === stepIndex;
               const done = i < stepIndex;
+              const reachable = i <= creation.maxVisitedStepIndex || creation.canAdvance;
               const itemStyle = active
                 ? STEP_ITEM_ACTIVE_STYLE
                 : done
@@ -314,7 +338,24 @@ export function NewTeamSessionModal({
                   ? STEP_INDEX_DONE_STYLE
                   : STEP_INDEX_BASE_STYLE;
               return (
-                <div key={s.key} style={itemStyle}>
+                <button
+                  key={s.key}
+                  type="button"
+                  data-team-session-step="true"
+                  aria-label={`步骤 ${s.index}：${s.title}`}
+                  aria-current={active ? 'step' : undefined}
+                  disabled={!reachable}
+                  onClick={() => {
+                    if (!active) {
+                      creation.goToStep(s.key);
+                    }
+                  }}
+                  style={{
+                    ...itemStyle,
+                    cursor: reachable ? 'pointer' : 'not-allowed',
+                    opacity: reachable ? 1 : 0.55,
+                  }}
+                >
                   <span style={indexStyle} aria-hidden="true">
                     {done ? (
                       <CheckIcon
@@ -336,6 +377,7 @@ export function NewTeamSessionModal({
                       {s.title}
                     </span>
                     <span
+                      data-team-session-step-hint="true"
                       style={{
                         fontSize: 10,
                         color: 'var(--fg-muted)',
@@ -345,7 +387,7 @@ export function NewTeamSessionModal({
                       {s.hint}
                     </span>
                   </div>
-                </div>
+                </button>
               );
             })}
           </div>
@@ -378,7 +420,7 @@ export function NewTeamSessionModal({
                 }}
               >
                 {creation.step === 'source' &&
-                  '选择新会话从何处启动：从空白开始、套用工作流，或复用已保存的模板配置。'}
+                  '选择新会话从何处启动：从空白开始，或复用已保存的模板配置（支持搜索，收藏与常用模板优先展示）。'}
                 {creation.step === 'required-roles' &&
                   '4 个核心角色由系统固定 agent 预绑定。可在此填写会话标题（留空则自动生成）。'}
                 {creation.step === 'optional-members' &&
@@ -500,118 +542,21 @@ export function NewTeamSessionModal({
                 ) : null}
 
                 {sourceTab === 'template' ? (
-                  <div style={{ display: 'grid', gap: 12 }}>
-                    {templatesRefreshing ? (
-                      <div
-                        style={{
-                          padding: 24,
-                          textAlign: 'center',
-                          color: 'var(--fg-muted)',
-                          fontSize: 12,
-                        }}
-                      >
-                        正在加载模板…
-                      </div>
-                    ) : templates.length === 0 ? (
-                      <div
-                        style={{
-                          padding: '32px 24px',
-                          textAlign: 'center',
-                          borderRadius: 12,
-                          border:
-                            '1px dashed color-mix(in srgb, var(--border-default) 60%, transparent)',
-                          color: 'var(--fg-muted)',
-                          fontSize: 12,
-                          display: 'grid',
-                          gap: 8,
-                          justifyItems: 'center',
-                        }}
-                      >
-                        <span style={{ fontSize: 24 }}>📋</span>
-                        <span>暂无可用模板</span>
-                        <span style={{ fontSize: 11 }}>切换到「空白会话」即可继续创建。</span>
-                      </div>
-                    ) : (
-                      groupedTemplates.map((group) => (
-                        <div key={group.id} style={{ display: 'grid', gap: 8 }}>
-                          <div style={SECTION_HEADER_STYLE}>
-                            <span>{group.title}</span>
-                            <span style={SECTION_HEADER_RULE_STYLE} />
-                          </div>
-                          {group.items.map((template) => {
-                            const selected =
-                              creation.draft.source.kind === 'saved-template' &&
-                              creation.draft.source.templateId === template.id;
-                            return (
-                              <button
-                                key={template.id}
-                                type="button"
-                                onClick={() => creation.applyTemplate(template)}
-                                style={selected ? CARD_SELECTED_STYLE : CARD_BASE_STYLE}
-                              >
-                                <div style={CARD_TITLE_STYLE}>
-                                  <span
-                                    style={{
-                                      width: 28,
-                                      height: 28,
-                                      borderRadius: 8,
-                                      display: 'grid',
-                                      placeItems: 'center',
-                                      background:
-                                        'color-mix(in srgb, var(--accent) 14%, transparent)',
-                                      color: 'var(--accent)',
-                                    }}
-                                  >
-                                    {ICON_TEMPLATE}
-                                  </span>
-                                  <span style={{ flex: 1 }}>{template.name}</span>
-                                  {selected ? <CheckIcon size={14} color="var(--accent)" /> : null}
-                                </div>
-                                {template.badges && template.badges.length > 0 ? (
-                                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                                    {template.badges.map((badge) => (
-                                      <span
-                                        key={`${template.id}-${badge.label}`}
-                                        style={{
-                                          ...BADGE_BASE_STYLE,
-                                          ...badgeToneStyle(badge.tone),
-                                        }}
-                                      >
-                                        {badge.label}
-                                      </span>
-                                    ))}
-                                  </div>
-                                ) : null}
-                                <div style={CARD_DESC_STYLE}>
-                                  {template.description ?? '已保存的团队模板'}
-                                </div>
-                                <div
-                                  style={{
-                                    fontSize: 11,
-                                    color: 'var(--fg-muted)',
-                                    lineHeight: 1.5,
-                                  }}
-                                >
-                                  采用后会自动带入模板的默认花名册、额外增援成员与默认模型策略。
-                                </div>
-                                {template.metaLine ? (
-                                  <div
-                                    style={{
-                                      fontSize: 11,
-                                      color: 'var(--fg-muted)',
-                                      lineHeight: 1.5,
-                                    }}
-                                  >
-                                    {template.metaLine}
-                                  </div>
-                                ) : null}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      ))
-                    )}
-                  </div>
+                  <NewTeamSessionTemplatePicker
+                    templates={templates}
+                    refreshing={templatesRefreshing}
+                    selectedTemplateId={
+                      creation.draft.source.kind === 'saved-template'
+                        ? (creation.draft.source.templateId ?? null)
+                        : null
+                    }
+                    agentLabelById={agentLabelById}
+                    onSelectTemplate={(template) => creation.applyTemplate(template)}
+                    onQuickCreate={(template) => {
+                      creation.applyTemplate(template);
+                      creation.goToStep('review');
+                    }}
+                  />
                 ) : null}
               </>
             ) : null}

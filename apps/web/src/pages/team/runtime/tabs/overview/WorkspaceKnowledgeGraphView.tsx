@@ -27,18 +27,27 @@ import type {
 import { ROLE_LAYER_ORDER } from './graph/knowledge-graph-constants.js';
 import { projectVisibleGraph } from './graph/knowledge-graph-aggregation.js';
 import { filterGraphByLocalDepth } from './graph/knowledge-graph-local-graph.js';
-import type { GraphViewportSize } from './graph/knowledge-graph-layout.js';
+import type { GraphViewportSize } from './graph/knowledge-graph-layered-layout.js';
 import { filterGraphByQuery, filterGraphSemanticOrphans } from './graph/knowledge-graph-search.js';
 import { KnowledgeNodeInspector } from './workspace-knowledge-graph-inspector.js';
 import { KnowledgeGraphNoMatchView } from './workspace-knowledge-graph-no-match-view.js';
 import { WorkspaceKnowledgeGraphFooter } from './workspace-knowledge-graph-footer.js';
 import { WorkspaceKnowledgeGraphStage } from './workspace-knowledge-graph-stage.js';
+import { WorkspaceKnowledgeMap } from './workspace-knowledge-map.js';
+import {
+  buildKnowledgeMapModel,
+  filterGraphByPersisted,
+  knowledgeMapCategoryLabel,
+  type KnowledgeMapCategory,
+} from './workspace-knowledge-map-model.js';
 import {
   GraphToolbar,
   type GraphExpandGroupControl,
   type GraphToolbarProps,
+  type KnowledgeGraphViewMode,
   type LocalGraphDepth,
 } from './workspace-knowledge-graph-toolbar.js';
+import { SegmentedToggle } from '../../shared/content-kit/SegmentedToggle.js';
 import { useKnowledgeGraphExpansion } from './use-workspace-knowledge-graph-expansion.js';
 import {
   canPersistNode,
@@ -158,6 +167,14 @@ export function WorkspaceKnowledgeGraphView({
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [resetVersion, setResetVersion] = useState(0);
+  const [viewMode, setViewMode] = useTeamTabState<KnowledgeGraphViewMode>('graph.viewMode', 'map');
+  const [persistedOnly, setPersistedOnly] = useTeamTabState<boolean>('graph.persistedOnly', false);
+  const [activeCategoryValue, setActiveCategoryValue] = useTeamTabState<KnowledgeMapCategory | ''>(
+    'graph.mapCategory',
+    '',
+  );
+  const activeCategory: KnowledgeMapCategory | null =
+    activeCategoryValue === '' ? null : activeCategoryValue;
   const [labelDensity, setLabelDensity] = useTeamTabState<KnowledgeGraphLabelDensity>(
     'graph.labelDensity',
     'auto',
@@ -203,10 +220,19 @@ export function WorkspaceKnowledgeGraphView({
     expandAll();
   }, [expandAll, expandAllDisabled]);
 
-  const graphBeforeLocalDepth = useMemo(() => {
-    const searched = filterGraphByQuery(graph, appliedQuery);
-    return hideOrphans ? filterGraphSemanticOrphans(searched) : searched;
-  }, [appliedQuery, graph, hideOrphans]);
+  const queryFilteredGraph = useMemo(
+    () => filterGraphByQuery(graph, appliedQuery),
+    [appliedQuery, graph],
+  );
+  const graphBeforeLocalDepth = useMemo(
+    () => (hideOrphans ? filterGraphSemanticOrphans(queryFilteredGraph) : queryFilteredGraph),
+    [hideOrphans, queryFilteredGraph],
+  );
+  const mapGraph = useMemo(
+    () => (persistedOnly ? filterGraphByPersisted(queryFilteredGraph) : queryFilteredGraph),
+    [persistedOnly, queryFilteredGraph],
+  );
+  const mapModel = useMemo(() => buildKnowledgeMapModel(mapGraph, graph), [graph, mapGraph]);
   const localGraphEnabled = selectedNodeId
     ? graphBeforeLocalDepth.nodes.some((node) => node.id === selectedNodeId)
     : false;
@@ -256,10 +282,16 @@ export function WorkspaceKnowledgeGraphView({
     setResetVersion((version) => version + 1);
   }, []);
 
-  const selectedNode = useMemo(
-    () => visibleGraph.nodes.find((node) => node.id === selectedNodeId) ?? null,
-    [selectedNodeId, visibleGraph.nodes],
-  );
+  const selectedNode = useMemo(() => {
+    if (!selectedNodeId) {
+      return null;
+    }
+    const nodes = viewMode === 'graph' ? visibleGraph.nodes : mapGraph.nodes;
+    return nodes.find((node) => node.id === selectedNodeId) ?? null;
+  }, [mapGraph.nodes, selectedNodeId, viewMode, visibleGraph.nodes]);
+  const selectedRelations = selectedNodeId
+    ? (mapModel.relationsByNode.get(selectedNodeId) ?? null)
+    : null;
 
   const clearSelectionContext = useCallback(() => {
     setSelectedNodeId(null);
@@ -308,13 +340,41 @@ export function WorkspaceKnowledgeGraphView({
     if (!selectedNodeId) {
       return;
     }
-    const selectedNodeStillVisible = graphBeforeLocalDepth.nodes.some(
-      (node) => node.id === selectedNodeId,
+    if (viewMode === 'graph') {
+      const selectedNodeStillVisible = graphBeforeLocalDepth.nodes.some(
+        (node) => node.id === selectedNodeId,
+      );
+      if (!selectedNodeStillVisible) {
+        clearSelectionContext();
+      }
+      return;
+    }
+    const selectedNodeVisibleInMap = mapModel.sections.some(
+      (section) =>
+        (activeCategory === null || section.group === activeCategory) &&
+        section.rows.some((row) => row.node.id === selectedNodeId),
     );
-    if (!selectedNodeStillVisible) {
+    if (!selectedNodeVisibleInMap) {
       clearSelectionContext();
     }
-  }, [clearSelectionContext, graphBeforeLocalDepth.nodes, selectedNodeId]);
+  }, [
+    activeCategory,
+    clearSelectionContext,
+    graphBeforeLocalDepth.nodes,
+    mapModel.sections,
+    selectedNodeId,
+    viewMode,
+  ]);
+
+  // 搜索 / 仅已入库过滤后，当前分类若已无节点但其他分类有结果，自动退回全部分类，避免空目录挡住结果。
+  useEffect(() => {
+    if (!activeCategory || mapModel.sections.length === 0) {
+      return;
+    }
+    if (!mapModel.sections.some((section) => section.group === activeCategory)) {
+      setActiveCategoryValue('');
+    }
+  }, [activeCategory, mapModel.sections, setActiveCategoryValue]);
 
   const handleSelectRoleLayer = useCallback(
     (roleLayer: GraphRoleLayer | null) => {
@@ -331,10 +391,11 @@ export function WorkspaceKnowledgeGraphView({
 
   const handleSelectNode = useCallback(
     (nodeId: string) => {
-      const node = visibleGraph.nodes.find((item) => item.id === nodeId) ?? null;
+      const nodes = viewMode === 'graph' ? visibleGraph.nodes : mapGraph.nodes;
+      const node = nodes.find((item) => item.id === nodeId) ?? null;
       setSelectedNodeId(nodeId);
       setSelectedRoleLayers(defaultRoleLayersForNode(node, activeRoleLayer));
-      if (localGraphSelectionMode === 'auto') {
+      if (viewMode === 'graph' && localGraphSelectionMode === 'auto') {
         setLocalGraphDepth(
           nextAutoLocalGraphDepth(localGraphDepth, defaultLocalGraphDepthForNode(node)),
         );
@@ -346,9 +407,25 @@ export function WorkspaceKnowledgeGraphView({
       activeRoleLayer,
       localGraphDepth,
       localGraphSelectionMode,
+      mapGraph.nodes,
       setLocalGraphDepth,
+      viewMode,
       visibleGraph.nodes,
     ],
+  );
+
+  const handleViewModeChange = useCallback(
+    (mode: KnowledgeGraphViewMode) => {
+      setViewMode(mode);
+    },
+    [setViewMode],
+  );
+
+  const handleSelectCategory = useCallback(
+    (category: KnowledgeMapCategory | null) => {
+      setActiveCategoryValue(category ?? '');
+    },
+    [setActiveCategoryValue],
   );
 
   const handleLocalGraphDepthChange = useCallback(
@@ -426,18 +503,46 @@ export function WorkspaceKnowledgeGraphView({
     });
   }, [saveKnowledge, selectedNode, selectedRoleLayers]);
 
-  const visiblePersistedNodeCount = visibleGraph.nodes.filter(
-    (node) => node.persistedMemoryId,
-  ).length;
+  const visiblePersistedNodeCount =
+    viewMode === 'graph'
+      ? visibleGraph.nodes.filter((node) => node.persistedMemoryId).length
+      : mapModel.totalPersistedCount;
   const persistedNodeCount = persistedKnowledge.filter((item) => item.enabled !== false).length;
-  const graphSubtitle = '工作区知识、记忆、架构与产物链关系图。';
-  const graphFilterActive = Boolean(appliedQuery) || activeRoleLayer !== null || hideOrphans;
+  const graphSubtitle = '按分类浏览工作区知识、记忆、架构与产物链，支持入库与派生关系查看。';
+  const graphFilterActive =
+    Boolean(appliedQuery) ||
+    activeRoleLayer !== null ||
+    (viewMode === 'graph' ? hideOrphans : persistedOnly);
+  const noVisibleNodes =
+    viewMode === 'graph' ? visibleGraph.nodes.length === 0 : mapModel.totalContentCount === 0;
+  const activeCategoryLabel = activeCategory
+    ? (mapModel.sections.find((section) => section.group === activeCategory)?.label ??
+      knowledgeMapCategoryLabel(activeCategory))
+    : null;
+  const footerVisibleNodeCount =
+    viewMode === 'graph' ? visibleGraph.nodes.length : mapGraph.nodes.length;
+  const footerVisibleEdgeCount =
+    viewMode === 'graph' ? visibleGraph.edges.length : mapGraph.edges.length;
+  const viewSwitch = (
+    <SegmentedToggle
+      size="sm"
+      ariaLabel="知识展示方式"
+      value={viewMode}
+      onChange={handleViewModeChange}
+      options={[
+        { value: 'map', label: '全景', title: '按分类与派生层级浏览知识' },
+        { value: 'graph', label: '关系图', title: '在力导向关系图中查看节点连接' },
+      ]}
+    />
+  );
   const localGraphAutoApplied = localGraphSelectionMode === 'auto' && localGraphDepth > 0;
   const toolbarProps: GraphToolbarProps = {
     activeRoleLayer,
     appliedQuery,
     colorMode,
     hideOrphans,
+    mode: viewMode,
+    persistedOnly,
     labelDensity,
     localGraphAutoApplied,
     localGraphEnabled,
@@ -455,6 +560,7 @@ export function WorkspaceKnowledgeGraphView({
     onHideOrphansChange: handleHideOrphansChange,
     onLabelDensityChange: setLabelDensity,
     onLocalGraphDepthChange: handleLocalGraphDepthChange,
+    onPersistedOnlyChange: setPersistedOnly,
     onUseAutoLocalGraph: handleUseAutoLocalGraph,
     onSelectRoleLayer: handleSelectRoleLayer,
     onQueryDraftChange: setQueryDraft,
@@ -484,6 +590,7 @@ export function WorkspaceKnowledgeGraphView({
     if (graphFilterActive) {
       return (
         <KnowledgeGraphNoMatchView
+          actions={viewSwitch}
           graphSubtitle={graphSubtitle}
           toolbar={toolbarProps}
           workspaceKnowledgeError={workspaceKnowledgeError}
@@ -492,7 +599,7 @@ export function WorkspaceKnowledgeGraphView({
       );
     }
     return (
-      <TabContainer title="知识图谱" subtitle={graphSubtitle}>
+      <TabContainer title="知识图谱" subtitle={graphSubtitle} actions={viewSwitch}>
         <EmptyState
           emoji="🕸️"
           title="暂无图谱数据"
@@ -502,9 +609,10 @@ export function WorkspaceKnowledgeGraphView({
     );
   }
 
-  if (visibleGraph.nodes.length === 0) {
+  if (noVisibleNodes) {
     return (
       <KnowledgeGraphNoMatchView
+        actions={viewSwitch}
         graphSubtitle={graphSubtitle}
         toolbar={toolbarProps}
         workspaceKnowledgeError={workspaceKnowledgeError}
@@ -514,7 +622,7 @@ export function WorkspaceKnowledgeGraphView({
   }
 
   return (
-    <TabContainer title="知识图谱" subtitle={graphSubtitle} scroll={false}>
+    <TabContainer title="知识图谱" subtitle={graphSubtitle} scroll={false} actions={viewSwitch}>
       <div className="workspace-knowledge-graph-content">
         <GraphToolbar {...toolbarProps} />
         {workspaceKnowledgeError ? (
@@ -522,59 +630,89 @@ export function WorkspaceKnowledgeGraphView({
             图谱数据可能不完整：{workspaceKnowledgeError}
           </span>
         ) : null}
-        {capacityNotice ? (
+        {viewMode === 'graph' && capacityNotice ? (
           <span className="workspace-knowledge-graph-capacity-notice" role="status">
             {capacityNotice}
           </span>
         ) : null}
-        <WorkspaceKnowledgeGraphStage
-          capacityBlockedIds={capacityBlockedIds}
-          collapsedIds={collapsedIds}
-          colorMode={colorMode}
-          counts={projection.hiddenCounts}
-          graph={visibleGraph}
-          labelDensity={labelDensity}
-          pan={pan}
-          resetVersion={resetVersion}
-          selectedNodeId={selectedNodeId}
-          zoom={zoom}
-          inspector={
-            <KnowledgeNodeInspector
-              error={operationError}
-              message={operationMessage}
-              node={selectedNode}
-              activeRoleLayer={activeRoleLayer}
-              onPersist={handlePersistSelectedNode}
-              onToggleRoleLayer={handleToggleRoleLayer}
-              onUseAllRoleLayers={handleUseAllRoleLayers}
-              onLocalGraphDepthChange={handleLocalGraphDepthChange}
-              onUseAutoLocalGraph={handleUseAutoLocalGraph}
-              localGraphAutoApplied={localGraphAutoApplied}
-              localGraphDepth={effectiveLocalGraphDepth}
-              persistable={selectedNode ? canPersistNode(selectedNode) : false}
-              selectedRoleLayers={selectedRoleLayers}
-              saving={savingNodeId === selectedNode?.id}
-            />
-          }
-          onPanChange={setPan}
-          onResetView={resetView}
-          onSelectNode={handleSelectNode}
-          onToggleExpand={toggleExpand}
-          onViewportSizeChange={setViewportSize}
-          onZoomChange={setZoom}
-          onZoomIn={() => setZoom((z) => Math.min(2.8, z + 0.2))}
-          onZoomOut={() => setZoom((z) => Math.max(0.35, z - 0.2))}
-        />
+        {viewMode === 'graph' ? (
+          <WorkspaceKnowledgeGraphStage
+            capacityBlockedIds={capacityBlockedIds}
+            collapsedIds={collapsedIds}
+            colorMode={colorMode}
+            counts={projection.hiddenCounts}
+            graph={visibleGraph}
+            labelDensity={labelDensity}
+            pan={pan}
+            resetVersion={resetVersion}
+            selectedNodeId={selectedNodeId}
+            zoom={zoom}
+            inspector={
+              <KnowledgeNodeInspector
+                error={operationError}
+                message={operationMessage}
+                node={selectedNode}
+                activeRoleLayer={activeRoleLayer}
+                onPersist={handlePersistSelectedNode}
+                onToggleRoleLayer={handleToggleRoleLayer}
+                onUseAllRoleLayers={handleUseAllRoleLayers}
+                onLocalGraphDepthChange={handleLocalGraphDepthChange}
+                onUseAutoLocalGraph={handleUseAutoLocalGraph}
+                localGraphAutoApplied={localGraphAutoApplied}
+                localGraphDepth={effectiveLocalGraphDepth}
+                persistable={selectedNode ? canPersistNode(selectedNode) : false}
+                selectedRoleLayers={selectedRoleLayers}
+                saving={savingNodeId === selectedNode?.id}
+              />
+            }
+            onPanChange={setPan}
+            onResetView={resetView}
+            onSelectNode={handleSelectNode}
+            onToggleExpand={toggleExpand}
+            onViewportSizeChange={setViewportSize}
+            onZoomChange={setZoom}
+            onZoomIn={() => setZoom((z) => Math.min(2.8, z + 0.2))}
+            onZoomOut={() => setZoom((z) => Math.max(0.35, z - 0.2))}
+          />
+        ) : (
+          <WorkspaceKnowledgeMap
+            activeCategory={activeCategory}
+            model={mapModel}
+            selectedNodeId={selectedNodeId}
+            onSelectCategory={handleSelectCategory}
+            onSelectNode={handleSelectNode}
+            inspector={
+              <KnowledgeNodeInspector
+                mode="map"
+                error={operationError}
+                message={operationMessage}
+                node={selectedNode}
+                activeRoleLayer={activeRoleLayer}
+                onPersist={handlePersistSelectedNode}
+                onSelectRelatedNode={handleSelectNode}
+                onToggleRoleLayer={handleToggleRoleLayer}
+                onUseAllRoleLayers={handleUseAllRoleLayers}
+                persistable={selectedNode ? canPersistNode(selectedNode) : false}
+                relations={selectedRelations}
+                selectedRoleLayers={selectedRoleLayers}
+                saving={savingNodeId === selectedNode?.id}
+              />
+            }
+          />
+        )}
         <WorkspaceKnowledgeGraphFooter
+          activeCategoryLabel={activeCategoryLabel}
           activeRoleLayer={activeRoleLayer}
           effectiveLocalGraphDepth={effectiveLocalGraphDepth}
           labelDensity={labelDensity}
+          mode={viewMode}
           persistedNodeCount={persistedNodeCount}
+          persistedOnly={persistedOnly}
           persistedTruncated={persistedKnowledgeTruncated}
           persistedVisibleCount={visiblePersistedNodeCount}
           totalNodeCount={graph.nodes.length}
-          visibleEdgeCount={visibleGraph.edges.length}
-          visibleNodeCount={visibleGraph.nodes.length}
+          visibleEdgeCount={footerVisibleEdgeCount}
+          visibleNodeCount={footerVisibleNodeCount}
         />
       </div>
     </TabContainer>

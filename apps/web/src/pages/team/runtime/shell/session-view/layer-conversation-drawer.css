@@ -1,0 +1,398 @@
+/**
+ * 层级对话抽屉（LayerConversationDrawer）
+ *
+ * 底部固定面板：可拖拽调整高度，桌面端左侧按层级分组导航 + 右侧只读会话，
+ * 窄屏（≤767px，mobileMax）导航收成横向滚动的层级胶囊条。
+ */
+
+.team-layer-drawer {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 100;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border-top: 1px solid color-mix(in srgb, var(--border-default) 82%, transparent);
+  background: var(--bg-overlay);
+  box-shadow: 0 -10px 30px color-mix(in srgb, black 26%, transparent);
+  color: var(--fg-default);
+  font-size: 12px;
+}
+
+.team-layer-drawer[data-collapsed='false'] {
+  height: clamp(300px, 52vh, 560px);
+  max-height: 86vh;
+}
+
+.team-layer-drawer__resize-handle {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 10px;
+  cursor: ns-resize;
+  touch-action: none;
+  outline: none;
+}
+
+.team-layer-drawer__resize-handle::before {
+  content: '';
+  width: 36px;
+  height: 3px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--fg-muted) 38%, transparent);
+  transition: background 120ms ease;
+}
+
+.team-layer-drawer__resize-handle:hover::before,
+.team-layer-drawer__resize-handle:focus-visible::before {
+  background: var(--accent);
+}
+
+.team-layer-drawer__header {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  padding: 2px 12px 6px;
+  border-bottom: 1px solid color-mix(in srgb, var(--border-default) 60%, transparent);
+}
+
+.team-layer-drawer[data-collapsed='true'] .team-layer-drawer__header {
+  padding: 6px 12px;
+  border-bottom-color: transparent;
+}
+
+.team-layer-drawer__toggle {
+  flex: 1;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.team-layer-drawer__chevron {
+  flex-shrink: 0;
+  color: var(--fg-muted);
+  font-size: 10px;
+  line-height: 1;
+}
+
+.team-layer-drawer__title {
+  flex-shrink: 0;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--fg-strong);
+}
+
+.team-layer-drawer__count {
+  flex-shrink: 0;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--fg-default) 8%, transparent);
+  color: var(--fg-muted);
+  font-size: 10px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.team-layer-drawer__header-hint {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-subtle);
+  font-size: 10px;
+}
+
+.team-layer-drawer__icon-btn {
+  flex-shrink: 0;
+  display: inline-grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--fg-muted);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.team-layer-drawer__icon-btn:hover {
+  background: color-mix(in srgb, var(--fg-default) 8%, transparent);
+  color: var(--fg-strong);
+}
+
+.team-layer-drawer__toggle:focus-visible,
+.team-layer-drawer__icon-btn:focus-visible,
+.team-layer-drawer__item:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.team-layer-drawer__body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+
+.team-layer-drawer__nav {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 236px;
+  padding: 8px;
+  overflow-y: auto;
+  border-right: 1px solid color-mix(in srgb, var(--border-default) 55%, transparent);
+}
+
+.team-layer-drawer__group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.team-layer-drawer__group-title {
+  padding: 2px 8px;
+  color: var(--fg-subtle);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+
+.team-layer-drawer__item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.team-layer-drawer__item:hover {
+  background: color-mix(in srgb, var(--fg-default) 6%, transparent);
+}
+
+.team-layer-drawer__item[data-active='true'] {
+  background: color-mix(in srgb, var(--accent) 11%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 28%, transparent);
+}
+
+.team-layer-drawer__item-icon {
+  flex-shrink: 0;
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 8px;
+  font-size: 13px;
+}
+
+.team-layer-drawer__item-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.team-layer-drawer__item-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-strong);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.team-layer-drawer__item-meta {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-muted);
+  font-size: 10px;
+}
+
+.team-layer-drawer__state-dot {
+  flex-shrink: 0;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--fg-subtle);
+}
+
+.team-layer-drawer__state-dot[data-tone='active'] {
+  background: var(--accent);
+}
+
+.team-layer-drawer__state-dot[data-tone='success'] {
+  background: var(--success);
+}
+
+.team-layer-drawer__state-dot[data-tone='danger'] {
+  background: var(--danger);
+}
+
+.team-layer-drawer__state-dot[data-tone='warning'] {
+  background: var(--warning);
+}
+
+.team-layer-drawer__state-dot[data-tone='muted'] {
+  background: var(--fg-subtle);
+}
+
+.team-layer-drawer__content {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.team-layer-drawer__context {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  border-bottom: 1px solid color-mix(in srgb, var(--border-default) 50%, transparent);
+  background: color-mix(in srgb, var(--bg-raised) 50%, transparent);
+}
+
+.team-layer-drawer__context-icon {
+  flex-shrink: 0;
+  display: inline-grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  font-size: 14px;
+}
+
+.team-layer-drawer__context-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.team-layer-drawer__context-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-strong);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.team-layer-drawer__context-meta {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-muted);
+  font-size: 10px;
+}
+
+.team-layer-drawer__readonly {
+  flex-shrink: 0;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--border-default) 60%, transparent);
+  color: var(--fg-subtle);
+  font-size: 10px;
+}
+
+.team-layer-drawer__conversation {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.team-layer-drawer__empty {
+  flex: 1;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  color: var(--fg-muted);
+  font-size: 12px;
+}
+
+@media (max-width: 767px) {
+  .team-layer-drawer[data-collapsed='false'] {
+    height: min(76vh, 560px);
+  }
+
+  .team-layer-drawer__body {
+    flex-direction: column;
+  }
+
+  .team-layer-drawer__nav {
+    width: 100%;
+    flex-direction: row;
+    align-items: stretch;
+    gap: 6px;
+    padding: 6px 8px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    border-right: 0;
+    border-bottom: 1px solid color-mix(in srgb, var(--border-default) 55%, transparent);
+  }
+
+  .team-layer-drawer__group {
+    flex-direction: row;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .team-layer-drawer__group-title,
+  .team-layer-drawer__header-hint {
+    display: none;
+  }
+
+  .team-layer-drawer__item {
+    width: auto;
+    max-width: 190px;
+    flex-shrink: 0;
+    padding: 6px 9px;
+  }
+
+  .team-layer-drawer__item-icon {
+    width: 22px;
+    height: 22px;
+  }
+
+  .team-layer-drawer__context {
+    padding: 6px 10px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .team-layer-drawer__resize-handle::before {
+    transition: none;
+  }
+}

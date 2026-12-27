@@ -9,7 +9,12 @@
 
 import { describe, expect, it } from 'vitest';
 import type { HandoffEntry, HandoffState } from '../../../../stores/team/team-events.js';
-import { buildLatestHandoffBySession, resolveInstanceLifecycle } from './team-layer-messages.js';
+import type { ChatMessage } from '../../../../components/conversation-runtime/messages/support.js';
+import {
+  buildLatestHandoffBySession,
+  preserveChildStreamingPlaceholder,
+  resolveInstanceLifecycle,
+} from './team-layer-messages.js';
 
 function handoff(
   overrides: Partial<HandoffEntry> & Pick<HandoffEntry, 'id' | 'state'>,
@@ -152,5 +157,47 @@ describe('resolveInstanceLifecycle', () => {
         layerNodes: noNodes(),
       }).lifecycle,
     ).toBe('cancelled');
+  });
+});
+
+describe('preserveChildStreamingPlaceholder', () => {
+  const placeholder = {
+    id: 'streaming:s-1',
+    role: 'assistant',
+    content: '正在输出第二步',
+    status: 'streaming',
+  } as ChatMessage;
+  const snapshotMessages = [
+    { id: 'm-1', role: 'assistant', content: '已完成第一步' },
+  ] as ChatMessage[];
+
+  it('子会话仍在运行时保留本地流式占位并放到末尾', () => {
+    expect(
+      preserveChildStreamingPlaceholder({
+        childRunning: true,
+        nextMessages: snapshotMessages,
+        previousMessages: [...snapshotMessages, placeholder],
+        sessionId: 's-1',
+      }),
+    ).toEqual([...snapshotMessages, placeholder]);
+  });
+
+  it('子会话已结束或没有旧占位时不保留残留流式消息', () => {
+    expect(
+      preserveChildStreamingPlaceholder({
+        childRunning: false,
+        nextMessages: snapshotMessages,
+        previousMessages: [...snapshotMessages, placeholder],
+        sessionId: 's-1',
+      }),
+    ).toEqual(snapshotMessages);
+    expect(
+      preserveChildStreamingPlaceholder({
+        childRunning: true,
+        nextMessages: snapshotMessages,
+        previousMessages: snapshotMessages,
+        sessionId: 's-1',
+      }),
+    ).toEqual(snapshotMessages);
   });
 });

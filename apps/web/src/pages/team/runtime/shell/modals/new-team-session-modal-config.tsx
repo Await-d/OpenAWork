@@ -1,5 +1,18 @@
 import type { CSSProperties, ReactNode } from 'react';
+import {
+  DEFAULT_FIXED_TEAM_MEMBER_SLOTS,
+  FIXED_TEAM_CORE_ROLE_ORDER,
+  TEAM_RUNTIME_LAYER_ORDER,
+} from '@openAwork/shared';
+import type { TeamRuntimeLayer } from '@openAwork/shared';
 import type { TeamSessionCreationStep } from '../../data/team-session-creation.types.js';
+import type { AgentTeamsWorkflowTemplateCard } from '../../data/team-runtime-types.js';
+import type { TemplatePreferences } from '../../../views/templates/template-preferences.js';
+import { recentTemplateIds } from '../../../views/templates/template-preferences.js';
+import {
+  SPECIALTY_LABEL,
+  TEAM_LAYER_META,
+} from '../../../views/templates/template-architecture.js';
 
 export interface StepDescriptor {
   key: TeamSessionCreationStep;
@@ -143,7 +156,7 @@ export const STEPS: StepDescriptor[] = [
     key: 'source',
     index: 1,
     title: '选择来源',
-    hint: '空白模板 / 工作流 / 已保存',
+    hint: '空白会话 / 已保存模板',
     icon: ICON_SPARKLES,
   },
   {
@@ -167,26 +180,78 @@ export const OVERLAY_STYLE: CSSProperties = {
   position: 'fixed',
   inset: 0,
   zIndex: 800,
-  display: 'grid',
-  placeItems: 'center',
+  display: 'flex',
+  flexDirection: 'column',
+  alignItems: 'center',
+  justifyContent: 'center',
   background: 'color-mix(in srgb, var(--bg-base) 60%, transparent)',
   backdropFilter: 'blur(4px)',
   padding: 16,
+  // 与 ModalShell 同口径：内容高于视口时遮罩可整体滚动，卡片不会把顶部裁掉。
+  overflowY: 'auto',
+  overscrollBehavior: 'contain',
 };
 
 export const MODAL_STYLE: CSSProperties = {
   position: 'relative',
-  width: 760,
-  maxWidth: '96vw',
-  maxHeight: '92vh',
+  // 不再用 96vw：padding 16 时 96vw + 32px 会溢出视口；100% 由遮罩内容盒约束。
+  width: 'min(760px, 100%)',
+  // 内联样式只能写一个长度单位：用全平台可用的 vh（dvh 在旧浏览器整条失效）。
+  maxHeight: 'calc(100vh - 32px)',
+  // auto margin 居中：内容高于视口时 auto margin 归零，卡片回到顶部、可完整滚动。
+  marginTop: 'auto',
+  marginBottom: 'auto',
   overflow: 'hidden',
   borderRadius: 18,
   background: 'var(--bg-overlay)',
   border: '1px solid var(--border-default)',
   boxShadow: 'var(--shadow-lg)',
   display: 'grid',
-  gridTemplateColumns: '240px 1fr',
+  gridTemplateColumns: '240px minmax(0, 1fr)',
+  // 行轨道必须能被压到 0：否则内容把卡片顶出视口，内部滚动区永远不生效。
+  gridTemplateRows: 'minmax(0, 1fr)',
 };
+
+/**
+ * 窄屏（≤640px）下把双栏（240px 步骤栏 + 1fr 表单）收成单栏：
+ * 步骤栏转为横向步骤条，表单拿到整行宽度。
+ *
+ * 内联样式表达不了 media query，且要覆盖内联值必须用 !important（同 ModalShell 的做法）。
+ */
+export const MODAL_RESPONSIVE_STYLES = `
+@media (max-width: 640px) {
+  [data-team-session-modal] {
+    grid-template-columns: minmax(0, 1fr) !important;
+    grid-template-rows: auto minmax(0, 1fr) !important;
+  }
+  [data-team-session-stepper] {
+    flex-direction: row !important;
+    align-items: center !important;
+    gap: 8px !important;
+    padding: 10px 12px !important;
+    border-right: none !important;
+    border-bottom: 1px solid color-mix(in srgb, var(--border-default) 50%, transparent);
+    overflow-x: auto !important;
+    overflow-y: hidden !important;
+  }
+  [data-team-session-stepper-header] {
+    display: none !important;
+  }
+  [data-team-session-steps] {
+    flex-direction: row !important;
+    gap: 4px !important;
+  }
+  [data-team-session-step] {
+    width: auto !important;
+    flex: 0 0 auto;
+    align-items: center !important;
+    padding: 6px 10px !important;
+  }
+  [data-team-session-step-hint] {
+    display: none !important;
+  }
+}
+`;
 
 export const STEPPER_PANE_STYLE: CSSProperties = {
   background:
@@ -196,6 +261,11 @@ export const STEPPER_PANE_STYLE: CSSProperties = {
   flexDirection: 'column',
   gap: 12,
   borderRight: '1px solid color-mix(in srgb, var(--border-default) 50%, transparent)',
+  // 矮视口下步骤条自身可滚，避免把表单区挤没。
+  minHeight: 0,
+  minWidth: 0,
+  overflowY: 'auto',
+  overscrollBehavior: 'contain',
 };
 
 export const STEPPER_HEADER_STYLE: CSSProperties = {
@@ -225,6 +295,11 @@ export const STEP_ITEM_BASE_STYLE: CSSProperties = {
   gap: 10,
   padding: '10px 12px',
   borderRadius: 10,
+  border: 'none',
+  background: 'transparent',
+  width: '100%',
+  textAlign: 'left',
+  fontFamily: 'inherit',
   fontSize: 12,
   color: 'var(--fg-muted)',
   position: 'relative',
@@ -274,7 +349,9 @@ export const STEP_INDEX_DONE_STYLE: CSSProperties = {
 export const FORM_PANE_STYLE: CSSProperties = {
   display: 'flex',
   flexDirection: 'column',
-  maxHeight: '92vh',
+  // 高度由外层 MODAL_STYLE 的 maxHeight + minmax(0, 1fr) 轨道约束；
+  // 这里再写 92vh 会在小视口（100vh - 32px < 92vh）反超卡片高度。
+  minHeight: 0,
   overflow: 'hidden',
 };
 
@@ -291,7 +368,9 @@ export const FORM_HEADER_STYLE: CSSProperties = {
 export const FORM_BODY_STYLE: CSSProperties = {
   padding: '18px 24px 20px',
   flex: 1,
+  minHeight: 0,
   overflowY: 'auto',
+  overscrollBehavior: 'contain',
   display: 'grid',
   gap: 12,
 };
@@ -400,6 +479,61 @@ export const CARD_DESC_STYLE: CSSProperties = {
   fontSize: 12,
   color: 'var(--fg-muted)',
   lineHeight: 1.5,
+};
+
+export const TEMPLATE_CARD_BODY_STYLE: CSSProperties = {
+  display: 'grid',
+  gap: 8,
+  padding: 0,
+  border: 'none',
+  background: 'transparent',
+  color: 'inherit',
+  fontFamily: 'inherit',
+  fontSize: 'inherit',
+  textAlign: 'left',
+  width: '100%',
+  cursor: 'pointer',
+};
+
+export const TEMPLATE_ACTION_BTN_STYLE: CSSProperties = {
+  padding: '5px 10px',
+  borderRadius: 8,
+  border: '1px solid color-mix(in srgb, var(--border-default) 60%, transparent)',
+  background: 'transparent',
+  color: 'var(--fg-default)',
+  fontSize: 11,
+  fontWeight: 600,
+  cursor: 'pointer',
+};
+
+export const TEMPLATE_QUICK_CREATE_BTN_STYLE: CSSProperties = {
+  ...TEMPLATE_ACTION_BTN_STYLE,
+  borderColor: 'color-mix(in srgb, var(--accent) 60%, transparent)',
+  background: 'color-mix(in srgb, var(--accent) 10%, transparent)',
+  color: 'var(--accent)',
+};
+
+export const TEMPLATE_PREVIEW_PANEL_STYLE: CSSProperties = {
+  display: 'grid',
+  gap: 8,
+  padding: '10px 12px',
+  borderRadius: 10,
+  background: 'color-mix(in srgb, var(--bg-base) 55%, transparent)',
+  border: '1px solid color-mix(in srgb, var(--border-default) 40%, transparent)',
+  cursor: 'default',
+};
+
+export const TEMPLATE_PREVIEW_CHIP_STYLE: CSSProperties = {
+  display: 'inline-flex',
+  alignItems: 'center',
+  gap: 4,
+  padding: '3px 8px',
+  borderRadius: 999,
+  border: '1px solid color-mix(in srgb, var(--border-default) 50%, transparent)',
+  background: 'var(--bg-overlay)',
+  color: 'var(--fg-default)',
+  fontSize: 10,
+  lineHeight: 1.4,
 };
 
 export const BADGE_BASE_STYLE: CSSProperties = {
@@ -655,4 +789,223 @@ export function badgeToneStyle(tone?: string): CSSProperties {
         color: 'var(--fg-default)',
       };
   }
+}
+
+/* ── 模板选择：搜索 / 偏好分组 / 花名册摘要（纯函数，便于单测） ───────────── */
+
+/** 按名称 / 描述 / 说明（metaLine）过滤模板，不区分大小写。 */
+export function filterTemplatesBySearch(
+  templates: AgentTeamsWorkflowTemplateCard[],
+  search: string,
+): AgentTeamsWorkflowTemplateCard[] {
+  const needle = search.trim().toLowerCase();
+  if (!needle) return templates;
+  return templates.filter((template) => {
+    const haystack = [template.name, template.description ?? '', template.metaLine ?? '']
+      .join('\n')
+      .toLowerCase();
+    return haystack.includes(needle);
+  });
+}
+
+export interface TemplateDisplaySection {
+  id: string;
+  title: string;
+  items: AgentTeamsWorkflowTemplateCard[];
+}
+
+function compareTemplatesByPreference(
+  left: AgentTeamsWorkflowTemplateCard,
+  right: AgentTeamsWorkflowTemplateCard,
+  prefs: TemplatePreferences,
+  recentIndex: ReadonlyMap<string, number>,
+): number {
+  // 「之前用得多的优先」：使用次数是主序，最近使用只作为同次数时的次序补充。
+  const leftUsage = prefs.usage[left.id] ?? 0;
+  const rightUsage = prefs.usage[right.id] ?? 0;
+  if (leftUsage !== rightUsage) return rightUsage - leftUsage;
+  const leftRecent = recentIndex.get(left.id);
+  const rightRecent = recentIndex.get(right.id);
+  if (leftRecent !== undefined || rightRecent !== undefined) {
+    if (leftRecent === undefined) return 1;
+    if (rightRecent === undefined) return -1;
+    if (leftRecent !== rightRecent) return leftRecent - rightRecent;
+  }
+  return 0;
+}
+
+/**
+ * 模板展示分组：
+ * 1. 收藏（favorites）单独置顶；
+ * 2. 常用模板（非收藏，使用次数 > 0 或有最近使用记录）紧随其后，按使用次数从多到少展示；
+ * 3. 其余模板按模板自带分组（groupId / groupPriority）展示。
+ * 组内排序：使用次数（多→少）→ 最近使用（时间倒序）→ 维持原次序。
+ */
+export function groupTemplatesForDisplay(
+  templates: AgentTeamsWorkflowTemplateCard[],
+  prefs: TemplatePreferences,
+): TemplateDisplaySection[] {
+  const recentOrder = recentTemplateIds(prefs);
+  const recentIndex = new Map(recentOrder.map((id, index) => [id, index]));
+  const favoriteIds = new Set(prefs.favorites);
+
+  const favorites: AgentTeamsWorkflowTemplateCard[] = [];
+  const frequent: AgentTeamsWorkflowTemplateCard[] = [];
+  const rest: AgentTeamsWorkflowTemplateCard[] = [];
+  for (const template of templates) {
+    if (favoriteIds.has(template.id)) {
+      favorites.push(template);
+    } else if ((prefs.usage[template.id] ?? 0) > 0 || recentIndex.has(template.id)) {
+      frequent.push(template);
+    } else {
+      rest.push(template);
+    }
+  }
+
+  const sections: TemplateDisplaySection[] = [];
+  if (favorites.length > 0) {
+    sections.push({
+      id: 'favorites',
+      title: '收藏',
+      items: favorites.toSorted((a, b) => compareTemplatesByPreference(a, b, prefs, recentIndex)),
+    });
+  }
+  if (frequent.length > 0) {
+    sections.push({
+      id: 'frequent',
+      title: '常用模板',
+      items: frequent.toSorted((a, b) => compareTemplatesByPreference(a, b, prefs, recentIndex)),
+    });
+  }
+
+  const groups = new Map<
+    string,
+    { items: AgentTeamsWorkflowTemplateCard[]; title: string; priority: number }
+  >();
+  for (const template of rest) {
+    const groupId = template.groupId ?? 'ungrouped';
+    const current = groups.get(groupId) ?? {
+      items: [] as AgentTeamsWorkflowTemplateCard[],
+      title: template.groupTitle ?? '模板',
+      priority: template.groupPriority ?? Number.MAX_SAFE_INTEGER,
+    };
+    current.items.push(template);
+    groups.set(groupId, current);
+  }
+  const groupSections = Array.from(groups.entries())
+    .sort(([, left], [, right]) => left.priority - right.priority)
+    .map(([id, group]) => ({
+      id,
+      title: group.title,
+      items: group.items.toSorted((a, b) => compareTemplatesByPreference(a, b, prefs, recentIndex)),
+    }));
+  return [...sections, ...groupSections];
+}
+
+export interface TemplateRosterMemberSummary {
+  id: string;
+  name: string;
+  specialtyLabel: string;
+  required: boolean;
+}
+
+export interface TemplateRosterLayerSummary {
+  key: string;
+  label: string;
+  color: string;
+  members: TemplateRosterMemberSummary[];
+}
+
+export interface TemplateRoleBindingSummary {
+  role: string;
+  agentId: string;
+}
+
+export interface TemplateRosterSummary {
+  totalMembers: number;
+  usesDefaultRoster: boolean;
+  layers: TemplateRosterLayerSummary[];
+  bindings: TemplateRoleBindingSummary[];
+  optionalAgentIds: string[];
+  defaultProvider: string | null;
+}
+
+function readBindingAgentId(binding: unknown): string | null {
+  if (typeof binding === 'string' && binding.trim().length > 0) {
+    return binding;
+  }
+  if (typeof binding === 'object' && binding !== null && 'agentId' in binding) {
+    const agentId = (binding as { agentId?: unknown }).agentId;
+    if (typeof agentId === 'string' && agentId.trim().length > 0) {
+      return agentId;
+    }
+  }
+  return null;
+}
+
+/** 汇总模板的花名册（按 layer 分组）、角色绑定与增援信息，供卡片预览展示。 */
+export function summarizeTemplateRoster(
+  template: AgentTeamsWorkflowTemplateCard,
+): TemplateRosterSummary {
+  const teamTemplate = template.metadata?.teamTemplate;
+  const rawSlots = Array.isArray(teamTemplate?.memberSlots) ? teamTemplate.memberSlots : [];
+  const usesDefaultRoster = rawSlots.length === 0;
+  const slots = usesDefaultRoster ? DEFAULT_FIXED_TEAM_MEMBER_SLOTS : rawSlots;
+
+  const buckets = new Map<string, TemplateRosterMemberSummary[]>();
+  for (const slot of slots) {
+    const layerKey = typeof slot.layer === 'string' && slot.layer ? slot.layer : 'executor';
+    const members = buckets.get(layerKey) ?? [];
+    members.push({
+      id: slot.id,
+      name: slot.displayName?.trim() || slot.specialty || slot.id,
+      specialtyLabel: SPECIALTY_LABEL[slot.specialty] ?? String(slot.specialty),
+      required: Boolean(slot.required),
+    });
+    buckets.set(layerKey, members);
+  }
+
+  const knownLayers = TEAM_RUNTIME_LAYER_ORDER as readonly string[];
+  const orderedLayerKeys = [
+    ...TEAM_RUNTIME_LAYER_ORDER.filter((layer) => buckets.has(layer)),
+    ...Array.from(buckets.keys()).filter((layer) => !knownLayers.includes(layer)),
+  ];
+  const layers: TemplateRosterLayerSummary[] = orderedLayerKeys.map((key) => {
+    const meta = TEAM_LAYER_META[key as TeamRuntimeLayer];
+    return {
+      key,
+      label: meta?.label ?? key,
+      color: meta?.color ?? 'var(--fg-muted)',
+      members: buckets.get(key) ?? [],
+    };
+  });
+
+  const bindingMap = new Map<string, string>();
+  const rawBindings = teamTemplate?.defaultBindings ?? {};
+  for (const [role, binding] of Object.entries(rawBindings)) {
+    const agentId = readBindingAgentId(binding);
+    if (agentId) {
+      bindingMap.set(role, agentId);
+    }
+  }
+  const coreRoles = FIXED_TEAM_CORE_ROLE_ORDER as readonly string[];
+  const orderedRoles = [
+    ...FIXED_TEAM_CORE_ROLE_ORDER.filter((role) => bindingMap.has(role)),
+    ...Array.from(bindingMap.keys()).filter((role) => !coreRoles.includes(role)),
+  ];
+  const bindings = orderedRoles.flatMap((role) => {
+    const agentId = bindingMap.get(role);
+    return agentId ? [{ role, agentId }] : [];
+  });
+
+  return {
+    totalMembers: slots.length,
+    usesDefaultRoster,
+    layers,
+    bindings,
+    optionalAgentIds: Array.isArray(teamTemplate?.optionalAgentIds)
+      ? [...teamTemplate.optionalAgentIds]
+      : [],
+    defaultProvider: teamTemplate?.defaultProvider ?? null,
+  };
 }

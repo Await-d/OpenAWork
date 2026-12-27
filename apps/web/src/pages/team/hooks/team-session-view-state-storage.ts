@@ -11,6 +11,7 @@
  * 所有 storage 访问与 JSON 解析均被 try/catch 包裹，非法数据一律回退默认值。
  */
 
+import { notifyTeamStateChanged } from '../../../utils/team/team-state-events.js';
 import {
   DEFAULT_TEAM_PAGE_VIEW_STATE,
   TEAM_PAGE_VIEW_STATE_STORAGE_KEY,
@@ -313,6 +314,7 @@ export function writeTeamSessionViewStateMap(
   }
   try {
     target.setItem(TEAM_SESSION_VIEW_STATE_STORAGE_KEY, JSON.stringify(map));
+    notifyTeamStateChanged();
   } catch {
     // 写入失败（隐私模式 / 配额不足等）时静默降级
   }

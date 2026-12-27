@@ -82,6 +82,7 @@ export function LayerLaneRow({
               ...LANE_CODE_STYLE,
               color: lane.identity.color,
               background: `color-mix(in srgb, ${lane.identity.color} 16%, transparent)`,
+              border: `1px solid color-mix(in srgb, ${lane.identity.color} 36%, transparent)`,
             }}
           >
             {ordinal === null ? '·' : String(ordinal)}

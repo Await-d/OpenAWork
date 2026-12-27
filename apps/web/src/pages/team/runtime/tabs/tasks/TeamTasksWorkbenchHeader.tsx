@@ -27,13 +27,15 @@ interface TeamTasksWorkbenchHeaderProps {
 
 interface TeamTasksEmptyBoardStateProps {
   readonly canManageSessionEntries: boolean;
+  /** 已有失败摘要在上方时收成单行提示：避免「失败卡 + 大虚线空态」把首屏全占满。 */
+  readonly compact?: boolean;
   readonly onAddTask: () => void;
 }
 
 const HERO_STYLE: CSSProperties = {
   display: 'grid',
-  gap: 12,
-  padding: '10px 12px',
+  gap: 8,
+  padding: '8px 12px',
   borderRadius: 12,
   border: '1px solid var(--border-default)',
   background:
@@ -42,10 +44,109 @@ const HERO_STYLE: CSSProperties = {
 };
 
 const HERO_TOP_STYLE: CSSProperties = {
-  display: 'grid',
-  gridTemplateColumns: 'auto minmax(0, 1fr) auto',
+  display: 'flex',
+  flexWrap: 'wrap',
+  alignItems: 'center',
   gap: 12,
-  alignItems: 'start',
+  minWidth: 0,
+};
+
+const HERO_HEADING_STYLE: CSSProperties = {
+  display: 'flex',
+  flexWrap: 'wrap',
+  alignItems: 'baseline',
+  gap: 8,
+  flex: '1 1 220px',
+  minWidth: 0,
+};
+
+const HERO_BADGES_STYLE: CSSProperties = {
+  display: 'flex',
+  alignItems: 'center',
+  flexWrap: 'wrap',
+  gap: 8,
+  minWidth: 0,
+  maxWidth: '100%',
+};
+
+const COMPACT_HERO_STYLE: CSSProperties = {
+  ...HERO_STYLE,
+  gap: 0,
+  padding: '8px 12px',
+};
+
+const COMPACT_HERO_TOP_STYLE: CSSProperties = {
+  display: 'flex',
+  flexWrap: 'wrap',
+  alignItems: 'center',
+  gap: 8,
+  minWidth: 0,
+};
+
+const COMPACT_HERO_HEADING_STYLE: CSSProperties = {
+  display: 'flex',
+  flexWrap: 'wrap',
+  alignItems: 'baseline',
+  gap: 8,
+  flex: '1 1 200px',
+  minWidth: 0,
+};
+
+const COMPACT_HERO_BADGES_STYLE: CSSProperties = {
+  display: 'flex',
+  alignItems: 'center',
+  flexWrap: 'wrap',
+  gap: 8,
+  justifyContent: 'flex-start',
+  minWidth: 0,
+  maxWidth: '100%',
+};
+
+const COMPACT_EMPTY_BOARD_STYLE: CSSProperties = {
+  display: 'flex',
+  alignItems: 'center',
+  gap: 8,
+  flexWrap: 'wrap',
+  padding: '8px 12px',
+  borderRadius: 12,
+  border: '1px dashed color-mix(in oklch, var(--border-default) 56%, transparent)',
+  color: 'var(--fg-muted)',
+  fontSize: 12,
+};
+
+const COMPACT_EMPTY_BOARD_TEXT_STYLE: CSSProperties = {
+  minWidth: 0,
+  flex: '1 1 220px',
+  lineHeight: 1.5,
+  overflowWrap: 'anywhere',
+};
+
+const ADD_TASK_BUTTON_BASE_STYLE: CSSProperties = {
+  display: 'inline-flex',
+  alignItems: 'center',
+  borderRadius: 8,
+  borderWidth: 1,
+  borderStyle: 'solid',
+  color: 'var(--accent)',
+  fontWeight: 700,
+  cursor: 'pointer',
+  flexShrink: 0,
+};
+
+const COMPACT_ADD_TASK_BUTTON_STYLE: CSSProperties = {
+  ...ADD_TASK_BUTTON_BASE_STYLE,
+  gap: 4,
+  minHeight: 28,
+  padding: '4px 12px',
+  fontSize: 11,
+};
+
+const EMPTY_ADD_TASK_BUTTON_STYLE: CSSProperties = {
+  ...ADD_TASK_BUTTON_BASE_STYLE,
+  gap: 8,
+  minHeight: 30,
+  padding: '8px 16px',
+  fontSize: 12,
 };
 
 const ICON_FRAME_STYLE: CSSProperties = {
@@ -57,6 +158,7 @@ const ICON_FRAME_STYLE: CSSProperties = {
   border: '1px solid var(--accent-border)',
   background: 'var(--accent-subtle)',
   color: 'var(--accent)',
+  flexShrink: 0,
 };
 
 const EYEBROW_STYLE: CSSProperties = {
@@ -72,31 +174,46 @@ const TITLE_STYLE: CSSProperties = {
   fontWeight: 800,
   color: 'var(--fg-strong)',
   lineHeight: 1.25,
-  wordBreak: 'keep-all',
+  minWidth: 0,
+  overflowWrap: 'anywhere',
 };
 
 const DESCRIPTION_STYLE: CSSProperties = {
-  fontSize: 11.5,
+  fontSize: 12,
   lineHeight: 1.55,
   color: 'var(--fg-muted)',
-  wordBreak: 'keep-all',
+  minWidth: 0,
+  overflowWrap: 'anywhere',
   textWrap: 'pretty',
 };
 
-const SUMMARY_GRID_STYLE: CSSProperties = {
-  display: 'grid',
-  gridTemplateColumns: 'repeat(auto-fit, minmax(104px, 1fr))',
+const STATS_ROW_STYLE: CSSProperties = {
+  display: 'flex',
+  flexWrap: 'wrap',
+  alignItems: 'center',
   gap: 8,
+  minWidth: 0,
+};
+
+const SUMMARY_GRID_STYLE: CSSProperties = {
+  display: 'flex',
+  flexWrap: 'wrap',
+  alignItems: 'center',
+  gap: 8,
+  flex: '1 1 320px',
+  minWidth: 0,
 };
 
 const SUMMARY_CARD_STYLE: CSSProperties = {
-  display: 'grid',
-  gap: 3,
-  padding: '9px 10px',
+  display: 'inline-flex',
+  alignItems: 'baseline',
+  gap: 4,
+  padding: '4px 8px',
   borderRadius: 8,
   border: '1px solid var(--border-subtle)',
   background: 'color-mix(in oklch, var(--bg-overlay) 72%, transparent)',
   minWidth: 0,
+  maxWidth: '100%',
 };
 
 const SUMMARY_LABEL_STYLE: CSSProperties = {
@@ -107,17 +224,21 @@ const SUMMARY_LABEL_STYLE: CSSProperties = {
 };
 
 const SUMMARY_VALUE_STYLE: CSSProperties = {
-  fontSize: 20,
-  fontWeight: 800,
-  lineHeight: 1.05,
+  fontSize: 12,
+  fontWeight: 700,
+  lineHeight: 1.3,
   fontVariantNumeric: 'tabular-nums',
+  minWidth: 0,
+  overflow: 'hidden',
+  textOverflow: 'ellipsis',
+  whiteSpace: 'nowrap',
 };
 
 const PROGRESS_ROW_STYLE: CSSProperties = {
   display: 'grid',
-  gridTemplateColumns: 'minmax(140px, 1fr) auto',
-  gap: 12,
-  alignItems: 'center',
+  gap: 8,
+  flex: '1 1 160px',
+  minWidth: 140,
 };
 
 const PROGRESS_TRACK_STYLE: CSSProperties = {
@@ -137,15 +258,13 @@ const FILTER_GROUP_STYLE: CSSProperties = {
 
 const FILTER_BTN_BASE: CSSProperties = {
   minHeight: 24,
-  padding: '3px 10px',
-  borderRadius: 6,
+  padding: '4px 12px',
+  borderRadius: 8,
   border: 'none',
-  background: 'transparent',
   fontSize: 11,
   fontWeight: 600,
   cursor: 'pointer',
   whiteSpace: 'nowrap',
-  transition: 'background 120ms ease, color 120ms ease',
 };
 
 const READ_ONLY_NOTICE_STYLE: CSSProperties = {
@@ -153,7 +272,7 @@ const READ_ONLY_NOTICE_STYLE: CSSProperties = {
   alignItems: 'center',
   gap: 8,
   minHeight: 30,
-  padding: '7px 10px',
+  padding: '8px 12px',
   borderRadius: 8,
   border: '1px solid var(--warning-border)',
   background: 'var(--warning-muted)',
@@ -181,7 +300,7 @@ function ProgressBar({ progress }: { readonly progress: number }) {
     progress === 1 ? 'var(--success)' : progress > 0.5 ? 'var(--accent)' : 'var(--warning)';
 
   return (
-    <div style={{ display: 'grid', gap: 6 }}>
+    <div style={{ display: 'grid', gap: 8 }}>
       <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
         <span style={{ fontSize: 10, fontWeight: 700, color: 'var(--fg-muted)' }}>完成度</span>
         <span
@@ -229,7 +348,11 @@ function FilterButton({
       type="button"
       aria-pressed={active}
       onClick={onClick}
-      className="team-hover-surface"
+      className={
+        active
+          ? 'team-v2-control team-hover-surface'
+          : 'team-v2-control team-v2-control--transparent team-hover-surface'
+      }
       style={{
         ...FILTER_BTN_BASE,
         ...(active
@@ -255,60 +378,96 @@ export function TeamTasksWorkbenchHeader({
   onFilterChange,
 }: TeamTasksWorkbenchHeaderProps) {
   const totalLabel = stats.total > 0 ? `${stats.done}/${stats.total}` : '0/0';
+  // 没有任何任务时，五行统计全是 0，再加上标题 / 说明两段文字会占掉首屏近 150px。
+  // 此时收成一行：图标 + 标题 + 状态徽标，把高度让给失败摘要与看板。
+  const isEmptyBoard = stats.total === 0;
+
+  if (isEmptyBoard) {
+    return (
+      <section aria-label="任务工作台摘要" style={COMPACT_HERO_STYLE}>
+        <div style={COMPACT_HERO_TOP_STYLE}>
+          <span style={ICON_FRAME_STYLE} aria-hidden>
+            <Icon name="tasks" size={16} color="currentColor" />
+          </span>
+          <div style={COMPACT_HERO_HEADING_STYLE}>
+            <span style={TITLE_STYLE}>任务编排面板</span>
+            <span style={DESCRIPTION_STYLE}>当前会话还没有任务图。</span>
+          </div>
+          <div style={COMPACT_HERO_BADGES_STYLE}>
+            <ChromeBadge>{formatSidebarTeamStatus(selectedTeam.status)}</ChromeBadge>
+            {statusSubtitle ? <ChromeBadge>{statusSubtitle}</ChromeBadge> : null}
+            {!canManageSessionEntries ? <ChromeBadge>只读</ChromeBadge> : null}
+          </div>
+        </div>
+        {!canManageSessionEntries ? (
+          <div style={{ ...READ_ONLY_NOTICE_STYLE, marginTop: 8 }}>
+            <span aria-hidden="true" style={{ fontSize: 10 }}>
+              ●
+            </span>
+            <span>当前工作区只读，无法新增或推进任务。</span>
+          </div>
+        ) : null}
+      </section>
+    );
+  }
 
   return (
     <section aria-label="任务工作台摘要" style={HERO_STYLE}>
       <div style={HERO_TOP_STYLE}>
-        <span style={ICON_FRAME_STYLE}>
-          <Icon name="tasks" size={18} color="currentColor" />
+        <span style={ICON_FRAME_STYLE} aria-hidden>
+          <Icon name="tasks" size={16} color="currentColor" />
         </span>
-        <div style={{ display: 'grid', gap: 4, minWidth: 0 }}>
-          <span style={EYEBROW_STYLE}>Team tasks</span>
+        <div style={HERO_HEADING_STYLE}>
           <span style={TITLE_STYLE}>任务编排面板</span>
+          <span style={EYEBROW_STYLE}>Team tasks</span>
           <span style={DESCRIPTION_STYLE}>
             按会话子树追踪待办、执行与评审，让任务流和产物状态在同一首屏对齐。
           </span>
         </div>
-        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+        <div style={HERO_BADGES_STYLE}>
           <ChromeBadge>{formatSidebarTeamStatus(selectedTeam.status)}</ChromeBadge>
           {statusSubtitle ? <ChromeBadge>{statusSubtitle}</ChromeBadge> : null}
           {!canManageSessionEntries ? <ChromeBadge>只读</ChromeBadge> : null}
         </div>
       </div>
 
-      <div style={SUMMARY_GRID_STYLE}>
-        <SummaryCard label="当前会话" value={selectedTeam.title} compact />
-        <SummaryCard label="完成/总数" value={totalLabel} color="var(--fg-strong)" />
-        <SummaryCard label="进行中" value={String(stats.doing)} color="var(--accent)" />
-        <SummaryCard label="待办" value={String(stats.todo)} color="var(--fg-muted)" />
-        <SummaryCard label="待评审" value={String(stats.review)} color="var(--warning)" />
-      </div>
-
-      {stats.total > 0 ? (
-        <div style={PROGRESS_ROW_STYLE}>
-          <ProgressBar progress={stats.progress} />
-          <div style={FILTER_GROUP_STYLE} role="group" aria-label="任务筛选">
-            <FilterButton
-              active={filter === 'all'}
-              label={`全部 ${stats.total}`}
-              onClick={() => onFilterChange('all')}
-              tone="accent"
-            />
-            <FilterButton
-              active={filter === 'active'}
-              label={`活跃 ${stats.active}`}
-              onClick={() => onFilterChange('active')}
-              tone="accent"
-            />
-            <FilterButton
-              active={filter === 'done'}
-              label={`完成 ${stats.done}`}
-              onClick={() => onFilterChange('done')}
-              tone="warning"
-            />
-          </div>
+      <div style={STATS_ROW_STYLE}>
+        <div style={SUMMARY_GRID_STYLE}>
+          <SummaryCard label="当前会话" value={selectedTeam.title} compact />
+          <SummaryCard label="完成/总数" value={totalLabel} color="var(--fg-strong)" compact />
+          <SummaryCard label="进行中" value={String(stats.doing)} color="var(--accent)" compact />
+          <SummaryCard label="待办" value={String(stats.todo)} color="var(--fg-muted)" compact />
+          <SummaryCard label="待评审" value={String(stats.review)} color="var(--warning)" compact />
         </div>
-      ) : null}
+
+        {stats.total > 0 ? (
+          <>
+            <div style={PROGRESS_ROW_STYLE}>
+              <ProgressBar progress={stats.progress} />
+            </div>
+            <div style={FILTER_GROUP_STYLE} role="group" aria-label="任务筛选">
+              <FilterButton
+                active={filter === 'all'}
+                label={`全部 ${stats.total}`}
+                onClick={() => onFilterChange('all')}
+                tone="accent"
+              />
+              <FilterButton
+                active={filter === 'active'}
+                label={`活跃 ${stats.active}`}
+                onClick={() => onFilterChange('active')}
+                tone="accent"
+              />
+              <FilterButton
+                active={filter === 'done'}
+                label={`完成 ${stats.done}`}
+                onClick={() => onFilterChange('done')}
+                tone="warning"
+              />
+            </div>
+          </>
+        ) : null}
+      </div>
 
       {!canManageSessionEntries ? (
         <div style={READ_ONLY_NOTICE_STYLE}>
@@ -340,10 +499,8 @@ function SummaryCard({
         style={{
           ...SUMMARY_VALUE_STYLE,
           color,
-          fontSize: compact ? 12 : SUMMARY_VALUE_STYLE.fontSize,
-          overflow: 'hidden',
-          textOverflow: 'ellipsis',
-          whiteSpace: 'nowrap',
+          fontSize: compact ? 12 : 20,
+          maxWidth: compact ? 200 : undefined,
         }}
         title={compact ? value : undefined}
       >
@@ -370,8 +527,31 @@ export function TeamTasksNoSessionState() {
 
 export function TeamTasksEmptyBoardState({
   canManageSessionEntries,
+  compact = false,
   onAddTask,
 }: TeamTasksEmptyBoardStateProps) {
+  if (compact) {
+    return (
+      <div style={COMPACT_EMPTY_BOARD_STYLE}>
+        <span style={{ color: 'var(--fg-default)', fontWeight: 700, flexShrink: 0 }}>暂无任务</span>
+        <span style={COMPACT_EMPTY_BOARD_TEXT_STYLE}>
+          任务图还没建立；失败项在上方，处理后可回到对话区重新发送需求。
+        </span>
+        {canManageSessionEntries ? (
+          <button
+            type="button"
+            onClick={onAddTask}
+            className="team-v2-control team-v2-control--accent-soft team-dashed-add-accent"
+            style={COMPACT_ADD_TASK_BUTTON_STYLE}
+          >
+            <PlusIcon size={11} color="currentColor" />
+            添加任务
+          </button>
+        ) : null}
+      </div>
+    );
+  }
+
   return (
     <div style={EMPTY_STATE_STYLE}>
       <span style={ICON_FRAME_STYLE} aria-hidden>
@@ -387,21 +567,8 @@ export function TeamTasksEmptyBoardState({
         <button
           type="button"
           onClick={onAddTask}
-          className="team-dashed-add-accent"
-          style={{
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: 6,
-            minHeight: 30,
-            padding: '6px 14px',
-            borderRadius: 8,
-            border: '1px solid var(--accent-border)',
-            background: 'var(--accent-subtle)',
-            color: 'var(--accent)',
-            fontSize: 12,
-            fontWeight: 700,
-            cursor: 'pointer',
-          }}
+          className="team-v2-control team-v2-control--accent-soft team-dashed-add-accent"
+          style={EMPTY_ADD_TASK_BUTTON_STYLE}
         >
           <PlusIcon size={12} color="currentColor" />
           添加任务

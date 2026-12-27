@@ -180,7 +180,7 @@ export function NewTeamWorkspaceModal({ onClose, onCreated }: NewTeamWorkspaceMo
 
   return (
     <>
-      <div style={OVERLAY_STYLE}>
+      <div style={OVERLAY_STYLE} data-team-workspace-modal-overlay="true">
         <button
           type="button"
           aria-label="关闭新建工作区弹窗"
@@ -193,7 +193,13 @@ export function NewTeamWorkspaceModal({ onClose, onCreated }: NewTeamWorkspaceMo
             cursor: 'pointer',
           }}
         />
-        <div style={MODAL_STYLE} role="dialog" aria-modal="true" aria-labelledby="new-ws-title">
+        <div
+          style={MODAL_STYLE}
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="new-ws-title"
+          data-team-workspace-modal="true"
+        >
           <NewTeamWorkspaceHero />
           <NewTeamWorkspaceForm
             canSubmit={canSubmit}

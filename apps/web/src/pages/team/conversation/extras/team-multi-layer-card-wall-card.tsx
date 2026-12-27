@@ -1,4 +1,11 @@
-import { useCallback, useMemo, useRef, type CSSProperties, type ReactElement } from 'react';
+import {
+  useCallback,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type ReactElement,
+} from 'react';
 import { InlinePermissionQuickBar } from '../../../../components/chat/session/ChatPageSections.js';
 import type { ResolveInlinePermissionActionsFn } from '../../../../components/chat/session/ChatPageSections.js';
 import type { ChatMessage } from '../../../../components/conversation-runtime/messages/support.js';
@@ -40,13 +47,21 @@ import {
   EMPTY_BODY_STYLE,
   ENDED_STRIP_STYLE,
   EXPANDED_BODY_STYLE,
+  FAILURE_REASON_CLAMPED_STYLE,
   FAILURE_REASON_STYLE,
+  FAILURE_REASON_TOGGLE_STYLE,
+  FAILURE_REASON_WRAP_STYLE,
   LATEST_MESSAGE_STYLE,
   LATEST_MESSAGE_TEXT_STYLE,
+  LIVE_STATUS_DETAIL_STYLE,
+  LIVE_STATUS_DOT_STYLE,
+  LIVE_STATUS_LABEL_STYLE,
+  LIVE_STATUS_STRIP_STYLE,
   OMITTED_STYLE,
   PERMISSION_STRIP_STYLE,
   STATUS_DOT_STYLE,
   STATUS_GLYPH_STYLE,
+  STATUS_PILL_STYLE,
   UPSTREAM_ARROW_STYLE,
   UPSTREAM_STYLE,
 } from './team-multi-layer-card-wall-styles.js';
@@ -133,6 +148,7 @@ export function LayerRoleCard({
   onOpenSession,
 }: LayerRoleCardProps): ReactElement {
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const [failureExpanded, setFailureExpanded] = useState(false);
 
   // 终态实例一律不再显示流式内容：它已经结束了，残留的 streamingMessage（推送丢失时会留下）
   // 只会让人误以为它还在说话。折叠态因此回落到最后一条正式消息，正好是它的「临终留言」。
@@ -142,9 +158,20 @@ export function LayerRoleCard({
   const status = resolveCardStatus(instance);
   const tone = STATUS_TONES[status];
   const key = instanceKey(instance);
+  const displayName = instance.displayName ?? identity.label;
+  // 实例名与层级同名时（接待层 / 规划层 / 管控层…）副行不再重复一遍层级名，
+  // 只留条数；自定义角色名（DevOps 工程师）才需要「执行层 · N 条消息」补身份。
+  const subtitle =
+    displayName === identity.label
+      ? `${String(instance.messages.length)} 条消息`
+      : `${identity.label} · ${String(instance.messages.length)} 条消息`;
   const endedLabel = terminalStatus ? formatEndedAt(instance.endedAt) : null;
   const failureReason =
     terminalStatus === 'failed' ? humanizeTeamFailureReason(instance.failureReason) : null;
+  // 失败原因默认最多两行：超过两行体量才给展开按钮，短原因不额外占一行。
+  const failureReasonIsLong = Boolean(
+    failureReason && (failureReason.length > 48 || failureReason.includes('\n')),
+  );
 
   // 折叠态不渲染历史消息（只留最新一条）；展开态渲染最近 EXPANDED_MESSAGE_LIMIT 条。
   const visibleMessages = useMemo(
@@ -170,6 +197,8 @@ export function LayerRoleCard({
 
   const sourceIdentity = instance.sourceLayer ? getRoleLayerIdentity(instance.sourceLayer) : null;
   const showTypingPlaceholder = streaming !== null && !streamHasContent;
+  const liveActive = streaming !== null || status === 'running';
+  const liveDetail = streaming ? (streamHasContent ? '正在实时输出' : '正在思考…') : '正在处理…';
 
   // 权限请求按实例的 session 归位（见 selectPendingPermissions 注释）。
   const cardPermissions = selectPendingPermissions(pendingPermissions, instance);
@@ -202,11 +231,24 @@ export function LayerRoleCard({
     // 基准宽度 + 等分剩余空间（上限 CARD_MAX_WIDTH）：面板越宽，卡片越舒展。
     flex: `1 1 ${String(CARD_WIDTH)}px`,
     maxWidth: CARD_MAX_WIDTH,
+    // 每张卡片带极轻的层级底色，加上头像的层级色块，让不同泳道的角色窗口一眼可辨。
     // 主会话卡片：底色按角色色轻微染色 + 一圈内描边做「当前窗口」的高亮。
     // 内描边走 boxShadow 而不是 border：它不参与布局，高亮切换时卡片不会跳 1px。
+    background: terminalStatus
+      ? `color-mix(in srgb, ${tone.color} 5%, var(--bg-overlay))`
+      : liveActive
+        ? `color-mix(in srgb, var(--accent) 6%, var(--bg-overlay))`
+        : instance.isActive
+          ? `color-mix(in srgb, ${identity.color} 6%, var(--bg-overlay))`
+          : `color-mix(in srgb, ${identity.color} 3%, var(--bg-overlay))`,
+    ...(liveActive
+      ? {
+          boxShadow:
+            'inset 0 0 0 1px color-mix(in srgb, var(--accent) 32%, transparent), var(--shadow-sm)',
+        }
+      : null),
     ...(instance.isActive
       ? {
-          background: `color-mix(in srgb, ${identity.color} 6%, var(--bg-overlay))`,
           boxShadow: `inset 0 0 0 1px color-mix(in srgb, ${identity.color} 26%, transparent), var(--shadow-sm)`,
         }
       : null),
@@ -215,17 +257,17 @@ export function LayerRoleCard({
     // 也不再用虚线边框 —— 没有 borderWidth 的 dashed 会渲染成浏览器默认的 3px 粗虚线。
     ...(terminalStatus
       ? {
-          background: `color-mix(in srgb, ${tone.color} 5%, var(--bg-overlay))`,
           boxShadow: `inset 0 0 0 1px color-mix(in srgb, ${tone.color} 20%, transparent), var(--shadow-sm)`,
         }
       : null),
   };
 
   return (
-    <section style={cardStyle} aria-label={`${instance.displayName ?? identity.label} 的对话窗口`}>
+    <section style={cardStyle} aria-label={`${displayName} 的对话窗口`}>
       <header style={CARD_HEADER_STYLE}>
         <button
           type="button"
+          className="team-v2-control team-v2-control--transparent"
           style={CARD_TITLE_BUTTON_STYLE}
           onClick={handleSelect}
           title={`聚焦${identity.label}`}
@@ -235,23 +277,24 @@ export function LayerRoleCard({
             style={{
               display: 'inline-grid',
               placeItems: 'center',
-              width: 20,
-              height: 20,
-              borderRadius: '50%',
+              width: 24,
+              height: 24,
+              borderRadius: 8,
               flexShrink: 0,
-              fontSize: 10.5,
+              fontSize: 12,
               fontWeight: 800,
+              lineHeight: 1,
               color: identity.color,
-              background: `color-mix(in srgb, ${identity.color} 18%, var(--bg-surface))`,
+              background: `linear-gradient(145deg, color-mix(in srgb, ${identity.color} 28%, var(--bg-surface)), color-mix(in srgb, ${identity.color} 10%, var(--bg-surface)))`,
+              border: `1px solid color-mix(in srgb, ${identity.color} 50%, transparent)`,
+              boxShadow: `inset 0 0 0 1px color-mix(in srgb, ${identity.color} 16%, transparent)`,
             }}
           >
             {identity.initials}
           </span>
           <span style={CARD_TITLE_TEXT_STYLE}>
-            <span style={CARD_NAME_STYLE}>{instance.displayName ?? identity.label}</span>
-            <span style={CARD_SUB_STYLE}>
-              {identity.label} · {instance.messages.length} 条
-            </span>
+            <span style={CARD_NAME_STYLE}>{displayName}</span>
+            <span style={CARD_SUB_STYLE}>{subtitle}</span>
           </span>
         </button>
         <button
@@ -260,7 +303,7 @@ export function LayerRoleCard({
           style={CARD_EXPAND_BUTTON_STYLE}
           onClick={handleToggle}
           aria-expanded={expanded}
-          aria-label={`${expanded ? '收起' : '展开'}${instance.displayName ?? identity.label}的对话`}
+          aria-label={`${expanded ? '收起' : '展开'}${displayName}的对话`}
           title={expanded ? '收起为最新一条' : '展开为对话详情'}
         >
           {expanded ? '▴' : '▾'}
@@ -280,29 +323,59 @@ export function LayerRoleCard({
             {tone.glyph}
           </span>
         ) : (
+          // 非终态把状态从「只有一个色点」升级为「色点 + 文案」胶囊，扫一眼就能
+          // 分出正在生成 / 当前角色 / 已就绪；终态由底部标识条承担文案，不重复。
           <span
-            role="img"
-            aria-label={tone.label}
-            title={tone.label}
             style={{
-              ...STATUS_DOT_STYLE,
-              background: tone.color,
-              ...(tone.pulse
-                ? ({
-                    animation: 'team-flow-node-pulse 1.8s ease-in-out infinite',
-                    // team-flow-node-pulse 读取这两个变量（见 team-runtime-flow-animations.css）。
-                    //
-                    // CSS 变量不在 CSSProperties 已知属性里，断言必须放在整个对象上：
-                    // key 位置写 `as string` 会让 React Compiler 报
-                    // "TSAsExpression key in ObjectExpression" 并放弃优化本组件。
-                    '--team-flow-glow': `color-mix(in srgb, ${identity.color} 45%, transparent)`,
-                    '--team-flow-glow-mid': identity.color,
-                  } as CSSProperties)
-                : null),
+              ...STATUS_PILL_STYLE,
+              color: tone.color,
+              background: `color-mix(in srgb, ${tone.color} 10%, transparent)`,
             }}
-          />
+          >
+            <span
+              role="img"
+              aria-label={tone.label}
+              title={tone.label}
+              style={{
+                ...STATUS_DOT_STYLE,
+                background: tone.color,
+                ...(tone.pulse
+                  ? ({
+                      animation: 'team-flow-node-pulse 1.8s ease-in-out infinite',
+                      // team-flow-node-pulse 读取这两个变量（见 team-runtime-flow-animations.css）。
+                      //
+                      // CSS 变量不在 CSSProperties 已知属性里，断言必须放在整个对象上：
+                      // key 位置写 `as string` 会让 React Compiler 报
+                      // "TSAsExpression key in ObjectExpression" 并放弃优化本组件。
+                      '--team-flow-glow': `color-mix(in srgb, ${identity.color} 45%, transparent)`,
+                      '--team-flow-glow-mid': identity.color,
+                    } as CSSProperties)
+                  : null),
+              }}
+            />
+            {tone.label}
+          </span>
         )}
       </header>
+
+      {liveActive ? (
+        <div style={LIVE_STATUS_STRIP_STYLE} role="status" aria-label={`执行中：${liveDetail}`}>
+          <span
+            aria-hidden="true"
+            style={
+              {
+                ...LIVE_STATUS_DOT_STYLE,
+                background: tone.color,
+                animation: 'team-flow-node-pulse 1.8s ease-in-out infinite',
+                '--team-flow-glow': `color-mix(in srgb, ${tone.color} 45%, transparent)`,
+                '--team-flow-glow-mid': tone.color,
+              } as CSSProperties
+            }
+          />
+          <span style={LIVE_STATUS_LABEL_STYLE}>执行中</span>
+          <span style={LIVE_STATUS_DETAIL_STYLE}>{liveDetail}</span>
+        </div>
+      ) : null}
 
       {/* 上游来源 —— 层级对话的上下关系在这里落地（细字一行，不做徽章条） */}
       <div style={UPSTREAM_STYLE}>
@@ -393,7 +466,16 @@ export function LayerRoleCard({
               />
             ) : null}
             {showTypingPlaceholder ? (
-              <TeamRoleTypingIndicator roleLayer={instance.layer} visible />
+              // 折叠态消息区只有一行高：不再塞整颗 TeamRoleTypingIndicator，
+              // 否则会被裁切 / 撑高；压成与最新消息同款的一行占位。
+              <div
+                style={{
+                  ...LATEST_MESSAGE_STYLE,
+                  borderLeftColor: `color-mix(in srgb, ${identity.color} 55%, transparent)`,
+                }}
+              >
+                <span style={LATEST_MESSAGE_TEXT_STYLE}>{identity.short} 正在思考</span>
+              </div>
             ) : null}
             {latestMessage === null ? <div style={EMPTY_BODY_STYLE}>该角色暂无消息。</div> : null}
           </>
@@ -418,8 +500,27 @@ export function LayerRoleCard({
       ) : null}
 
       {failureReason ? (
-        <div style={FAILURE_REASON_STYLE} title={failureReason}>
-          {failureReason}
+        <div style={FAILURE_REASON_WRAP_STYLE}>
+          <div
+            style={
+              failureReasonIsLong && !failureExpanded
+                ? FAILURE_REASON_CLAMPED_STYLE
+                : FAILURE_REASON_STYLE
+            }
+          >
+            {failureReason}
+          </div>
+          {failureReasonIsLong ? (
+            <button
+              type="button"
+              className="team-v2-control team-v2-control--transparent"
+              style={FAILURE_REASON_TOGGLE_STYLE}
+              aria-expanded={failureExpanded}
+              onClick={() => setFailureExpanded((previous) => !previous)}
+            >
+              {failureExpanded ? '收起完整原因' : '展开完整原因'}
+            </button>
+          ) : null}
         </div>
       ) : null}
 
@@ -446,7 +547,7 @@ export function LayerRoleCard({
               style={CARD_ACTION_STYLE}
               onClick={handleOpenSession}
               title="在底部面板打开该角色的完整会话"
-              aria-label={`打开${instance.displayName ?? identity.label}的完整会话`}
+              aria-label={`打开${displayName}的完整会话`}
             >
               完整会话
             </button>

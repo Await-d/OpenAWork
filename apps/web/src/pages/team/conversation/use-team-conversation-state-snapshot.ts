@@ -21,6 +21,7 @@ import type {
   SessionStateStatus,
   SessionTodoItem,
 } from '../../../components/conversation-runtime/session/session-runtime.js';
+import { preserveEqualList } from '../../../components/conversation-runtime/session/session-runtime.js';
 import type { ChatBackendUsageSnapshot } from '../../../components/conversation-runtime/stream/stream-usage.js';
 import type { StreamingThinkingBlock } from '../../../components/conversation-runtime/stream/streaming-thinking.js';
 import {
@@ -28,13 +29,18 @@ import {
   publishSessionPendingQuestion,
   publishSessionRunState,
 } from '../../../utils/session/session-list-events.js';
-import { toSessionPendingPermissionStates } from '../../../utils/permission/pending-permission-state.js';
+import {
+  reconcilePendingPermissionsSnapshot,
+  toSessionPendingPermissionStates,
+} from '../../../utils/permission/pending-permission-state.js';
+import { filterLocallyResolvedPermissionRequests } from '../../../utils/permission/permission-resolved-registry.js';
 import {
   useLayerStore,
   useTeamEventsConnectionStore,
   useTeamNotificationStore,
 } from '../../../stores/team/team-events.js';
 import { nextTeamEventWatermark, shouldReloadForTeamEvents } from './team-event-reload-policy.js';
+import { preserveChildStreamingPlaceholder } from './extras/team-layer-messages.js';
 import { clearRollbackScope } from '../../../stores/team/rollback-tombstones.js';
 import { writeRefCurrent } from '../../../utils/ref/ref-current.js';
 import {
@@ -51,6 +57,7 @@ import {
   toTeamRoleLayer,
 } from './team-conversation-load-policy.js';
 import { useRecoverableRetryController } from '../hooks/use-recoverable-retry.js';
+import { resolveDisplayRoleLayer } from '../../../stores/team/team-layer-display.js';
 
 export interface UseTeamConversationSnapshotOptions {
   sessionId: string | null;
@@ -210,6 +217,7 @@ export function useTeamConversationSnapshot(
   const [snapshotError, setSnapshotError] = useState<string | null>(null);
   const [sessionTodos, _setSessionTodos] = useState<SessionTodoItem[]>([]);
   const [pendingPermissions, setPendingPermissions] = useState<PendingPermissionRequest[]>([]);
+  const pendingPermissionsRef = useRef<PendingPermissionRequest[]>([]);
   const [pendingQuestions, setPendingQuestions] = useState<PendingQuestionRequest[]>([]);
   const [recoveryActiveStream, setRecoveryActiveStream] = useState<SessionActiveStream | null>(
     null,
@@ -234,6 +242,10 @@ export function useTeamConversationSnapshot(
   }, [sessionId]);
   const teamEventsRecoveredAt = useTeamEventsConnectionStore((state) => state.lastRecoveredAt);
   const { clearRetry, resetRetry, scheduleRetry } = useRecoverableRetryController();
+
+  useEffect(() => {
+    pendingPermissionsRef.current = pendingPermissions;
+  }, [pendingPermissions]);
 
   useEffect(() => {
     if (!sessionId) {
@@ -337,6 +349,7 @@ export function useTeamConversationSnapshot(
 
       setIsSessionLoading(!hasCachedSnapshot);
       setSnapshotError(null);
+      const pendingStartIds = new Set(pendingPermissionsRef.current.map((item) => item.requestId));
       const sessionsClient = createSessionsClient(gatewayUrl);
       const result = await sessionsClient.getRecoveryResult(token, reloadSessionId, {
         messageLimit: requestedTurnLimitRef.current,
@@ -391,20 +404,36 @@ export function useTeamConversationSnapshot(
       setSubagentNotices(collectSubagentNotices(recovery.session?.messages ?? []));
       setDispatchAnchors(collectDispatchAnchorGroups(recovery.session?.messages ?? []));
 
-      setChildSessions(
-        recovery.children.map((child) => {
+      setChildSessions((previous) => {
+        const previousById = new Map(previous.map((child) => [child.id, child]));
+        return recovery.children.map((child) => {
           // 从 child.metadata_json 中解析 teamRoleInstance 信息
           // 解析（含 try/catch 与值块）下沉到模块级 `parseChildRoleInstance`。
           const { displayName, personaKey } = parseChildRoleInstance(child.metadata_json);
+          const normalizedMessages = normalizeChatMessages(child.messages ?? []);
+          // 快照不含前端 multi-attach 累积的 streaming:<id> 占位：子会话仍在跑时
+          // 把它接回末尾，否则每次轮询 / 事件 reload 都会把实时流式输出冲掉。
+          const layerNodeState = useLayerStore.getState().nodes.get(child.id)?.state;
+          const childRunning =
+            child.state_status === 'running' ||
+            child.state_status === 'paused' ||
+            layerNodeState === 'running' ||
+            layerNodeState === 'claimed' ||
+            layerNodeState === 'pending';
           return {
             id: child.id,
             role_layer: typeof child.role_layer === 'string' ? child.role_layer : null,
-            messages: normalizeChatMessages(child.messages ?? []),
+            messages: preserveChildStreamingPlaceholder({
+              childRunning,
+              nextMessages: normalizedMessages,
+              previousMessages: previousById.get(child.id)?.messages,
+              sessionId: child.id,
+            }),
             displayName,
             personaKey,
           };
-        }),
-      );
+        });
+      });
       setServerTotalTurnCount(
         typeof recovery.totalTurnCount === 'number' ? recovery.totalTurnCount : null,
       );
@@ -459,7 +488,16 @@ export function useTeamConversationSnapshot(
       }
 
       // pending permissions / questions（来自 recovery，避免再发请求）
-      setPendingPermissions(recovery.pendingPermissions ?? []);
+      setPendingPermissions((previous) =>
+        preserveEqualList(
+          previous,
+          reconcilePendingPermissionsSnapshot({
+            previous,
+            incoming: filterLocallyResolvedPermissionRequests(recovery.pendingPermissions ?? []),
+            startIds: pendingStartIds,
+          }),
+        ),
+      );
       setPendingQuestions(recovery.pendingQuestions ?? []);
       setRunEvents(Array.isArray(recovery.session?.runEvents) ? recovery.session.runEvents : []);
       hasRecoverySnapshotRef.current = true;
@@ -736,8 +774,6 @@ export function useTeamConversationSnapshot(
   // 视图至少能看到当前这层的节点，handoff 链路一旦展开再由 WS/快照补全。
   useEffect(() => {
     if (!sessionId || !enabled || !roleLayer) return;
-    const normalizedRoleLayer = toTeamRoleLayer(roleLayer);
-    if (!normalizedRoleLayer) return;
     const existingNode = useLayerStore.getState().nodes.get(sessionId);
     const metadataParentSessionId =
       typeof sessionMetadata?.['parentSessionId'] === 'string'
@@ -767,11 +803,13 @@ export function useTeamConversationSnapshot(
       roleInstance['displayName'].trim().length > 0
         ? roleInstance['displayName'].trim()
         : null;
+    const normalizedRoleLayer = toTeamRoleLayer(resolveDisplayRoleLayer({ roleLayer, personaKey }));
+    if (!normalizedRoleLayer) return;
     const existing = existingNode;
     // 已存在且核心字段一致就不重复写（避免无谓 set 触发渲染）。
     if (
       existing &&
-      existing.roleLayer === roleLayer &&
+      existing.roleLayer === normalizedRoleLayer &&
       existing.parentSessionId === parentSessionId &&
       (existing.rootSessionId ?? null) === rootSessionId &&
       existing.displayName === displayName &&

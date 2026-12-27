@@ -1,86 +1,89 @@
 /**
- * TeamInitModal · 团队会话「初始化阶段」弹窗
+ * TeamInitModal · 团队会话「初始化阶段」内联卡片
  *
  * 进入接待（reception）会话时，如果该会话还有未完成的初始化清单（teamInit.phase
- * 为 proposed / in_progress），自动弹出一个**明显的居中弹窗**提示用户先做前置准备。
- * 用户可以逐项确认 / 跳过 / 全部执行，或关闭弹窗稍后再说。
+ * 为 proposed / in_progress），直接在对话区内联展示清单卡片——**不再自动弹出
+ * 全屏遮罩弹窗**，不打断用户的输入与浏览。
  *
- * 与内联清单的区别：弹窗保证「一进会话就看得到」，不依赖空态卡片是否渲染。
- * 共用 useTeamInitChecklist 的同一份状态与 TeamInitChecklistBody 的渲染。
- *
- * 自动弹出策略：
- *   - 每条会话只在「首次检测到有未完成清单」时自动弹一次（按 sessionId 记忆，
- *     用 sessionStorage，刷新后不重复打扰）。
- *   - 用户手动点「初始化准备」入口可随时重开。
- *   - phase 变为 completed / skipped 后不再弹。
+ * 交互：
+ *   - 默认展开内联卡片，复用 TeamInitChecklistBody 的同一份状态与渲染
+ *   - 「一键执行全部」一次批量执行全部待确认步骤（失败项汇总原因）
+ *   - 仍可逐项确认 / 跳过 / 跳过初始化 / 查看预览
+ *   - 点「收起」后收成一条轻量横幅，随时可点「查看 / 继续」手动重新展开
+ *   - phase 变为 completed / skipped 后不再渲染
  */
 
-import { useEffect, useState, type CSSProperties } from 'react';
-import { createPortal } from 'react-dom';
-import { isTeamInitFinished } from '@openAwork/shared';
+import { useState, type CSSProperties } from 'react';
 import { useTeamInitChecklist } from './use-team-init-checklist.js';
 import { TeamInitChecklistBody } from './TeamInitChecklist.js';
+import { TEAM_CONVERSATION_COLUMN_MAX_WIDTH } from '../team-conversation-column.js';
 
 export interface TeamInitModalProps {
   sessionId: string;
   sessionMetadata?: Record<string, unknown> | null;
 }
 
-const OVERLAY_STYLE: CSSProperties = {
-  position: 'fixed',
-  inset: 0,
-  zIndex: 1000,
-  display: 'grid',
-  placeItems: 'center',
-  background: 'color-mix(in srgb, var(--bg-base) 55%, transparent)',
-  backdropFilter: 'blur(2px)',
-  padding: 24,
-};
-
-const MODAL_STYLE: CSSProperties = {
-  width: 'min(620px, 94vw)',
-  maxHeight: '86vh',
+const INLINE_CARD_STYLE: CSSProperties = {
+  width: 'calc(100% - 24px)',
+  maxWidth: TEAM_CONVERSATION_COLUMN_MAX_WIDTH,
+  margin: '8px auto 0',
+  flexShrink: 0,
+  maxHeight: '48vh',
   overflow: 'auto',
-  borderRadius: 16,
+  borderRadius: 14,
   border: '1px solid color-mix(in srgb, var(--accent) 30%, transparent)',
   background: 'var(--bg-base)',
-  boxShadow: 'var(--shadow-lg)',
-  padding: 18,
+  boxShadow: 'var(--shadow-sm)',
+  padding: '12px 14px',
   display: 'grid',
-  gap: 12,
+  gap: 10,
 };
 
-const MODAL_HEADER_STYLE: CSSProperties = {
+const INLINE_HEADER_STYLE: CSSProperties = {
   display: 'flex',
   alignItems: 'flex-start',
   justifyContent: 'space-between',
   gap: 12,
 };
 
-const CLOSE_BTN_STYLE: CSSProperties = {
+const INLINE_TITLE_STYLE: CSSProperties = {
+  fontSize: 14,
+  fontWeight: 800,
+  color: 'var(--fg-strong)',
+};
+
+const INLINE_DESC_STYLE: CSSProperties = {
+  fontSize: 11,
+  color: 'var(--fg-muted)',
+  lineHeight: 1.5,
+  marginTop: 4,
+};
+
+const COLLAPSE_BTN_STYLE: CSSProperties = {
   flexShrink: 0,
-  width: 28,
-  height: 28,
+  padding: '4px 10px',
   borderRadius: 8,
   border: '1px solid color-mix(in srgb, var(--border-default) 50%, transparent)',
   background: 'var(--bg-overlay)',
   color: 'var(--fg-muted)',
-  fontSize: 14,
+  fontSize: 11,
+  fontWeight: 700,
   cursor: 'pointer',
-  lineHeight: 1,
 };
 
 const REOPEN_BANNER_STYLE: CSSProperties = {
+  width: 'calc(100% - 24px)',
+  maxWidth: TEAM_CONVERSATION_COLUMN_MAX_WIDTH,
+  margin: '8px auto 0',
+  flexShrink: 0,
   display: 'flex',
   alignItems: 'center',
   gap: 10,
-  flexShrink: 0,
-  padding: '10px 14px',
+  padding: '8px 12px',
   borderRadius: 12,
   border: '1px solid var(--border-default)',
   background: 'var(--bg-raised)',
-  boxShadow: 'var(--shadow-md)',
-  margin: '10px 12px 2px',
+  boxShadow: 'var(--shadow-sm)',
 };
 
 const REOPEN_BANNER_TITLE_STYLE: CSSProperties = {
@@ -90,6 +93,7 @@ const REOPEN_BANNER_TITLE_STYLE: CSSProperties = {
   display: 'flex',
   alignItems: 'center',
   gap: 6,
+  flexWrap: 'wrap',
 };
 
 const REOPEN_BANNER_SUB_STYLE: CSSProperties = {
@@ -120,68 +124,29 @@ const REOPEN_PROGRESS_PILL_STYLE: CSSProperties = {
   color: 'var(--accent)',
 };
 
-function autoOpenKey(sessionId: string): string {
-  return `teamInit.autoOpened.${sessionId}`;
-}
-
 export function TeamInitModal({ sessionId, sessionMetadata }: TeamInitModalProps) {
   const checklist = useTeamInitChecklist({ sessionId, sessionMetadata });
   const { teamInit, finished } = checklist;
   const hasPlan = Boolean(teamInit) && !finished;
 
-  const [open, setOpen] = useState(false);
-  /** 本条会话是否已经自动弹过一次（按 session 记忆，见下方自动弹出 effect）。 */
-  const [autoOpened, setAutoOpened] = useState(false);
+  /** 内联卡片是否被用户收起（默认展开，不依赖空态卡片是否渲染）。 */
+  const [collapsed, setCollapsed] = useState(false);
 
   /**
    * 「记住上一次 props」用 React 官方 render-phase 调整 state 的写法：
    * 渲染期直接 setState，React 会用新值把本次渲染立刻重跑一遍（中间态不提交），
-   * 所以既不需要在渲染期读写 ref（React Compiler 会因此让整个组件脱靶），也不会
-   * 与自动弹出 effect 竞争顺序——effect 跑的时候看到的一定是已重置的值。
-   * setState 必须放在条件分支里（相等时完全不调用），首挂载路径与原来逐字等价。
+   * 所以既不需要在渲染期读写 ref（React Compiler 会因此让整个组件脱靶）。
+   * setState 必须放在条件分支里（相等时完全不调用）。
    */
   const [lastSessionId, setLastSessionId] = useState(sessionId);
   if (lastSessionId !== sessionId) {
     setLastSessionId(sessionId);
-    setAutoOpened(false);
-    // 切换会话时关闭上一条会话残留的弹窗。
-    setOpen(false);
+    // 切换会话时恢复展开态，避免上一条会话的「收起」带到新会话。
+    setCollapsed(false);
   }
 
-  // 首次检测到「有未完成清单」时自动弹一次（按 session 记忆，避免反复打扰）。
-  useEffect(() => {
-    if (!hasPlan || autoOpened) return;
-    let alreadyAutoOpened = false;
-    try {
-      alreadyAutoOpened = sessionStorage.getItem(autoOpenKey(sessionId)) === '1';
-    } catch {
-      alreadyAutoOpened = false;
-    }
-    if (!alreadyAutoOpened) {
-      setOpen(true);
-      setAutoOpened(true);
-      try {
-        sessionStorage.setItem(autoOpenKey(sessionId), '1');
-      } catch {
-        // sessionStorage 不可用时忽略——大不了下次进会话再弹。
-      }
-    }
-  }, [autoOpened, hasPlan, sessionId]);
-
-  // 切换会话时关闭残留弹窗已由上方 render-phase 重置完成，不再需要额外 effect。
-
-  // ESC 关闭。
-  useEffect(() => {
-    if (!open) return undefined;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false);
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open]);
-
   if (!hasPlan || !teamInit) {
-    // 没有未完成清单 → 既不显示重开入口，也不弹窗。
+    // 没有未完成清单 → 既不显示内联卡片，也不显示重开入口。
     return null;
   }
 
@@ -192,84 +157,61 @@ export function TeamInitModal({ sessionId, sessionMetadata }: TeamInitModalProps
   const total = actionableSteps.length;
   const failedCount = actionableSteps.filter((step) => step.status === 'failed').length;
 
-  return (
-    <>
-      {/* 关闭弹窗后常驻的明显提示横幅——保证用户随时能回到初始化准备。 */}
-      {!open ? (
-        <div style={REOPEN_BANNER_STYLE} role="status">
-          <span aria-hidden style={{ fontSize: 16 }}>
-            🧭
-          </span>
-          <div style={{ minWidth: 0, flex: 1 }}>
-            <div style={REOPEN_BANNER_TITLE_STYLE}>
-              团队初始化准备未完成
-              <span style={REOPEN_PROGRESS_PILL_STYLE}>
-                {doneCount}/{total}
+  if (collapsed) {
+    return (
+      <div style={REOPEN_BANNER_STYLE} role="status">
+        <span aria-hidden style={{ fontSize: 16 }}>
+          🧭
+        </span>
+        <div style={{ minWidth: 0, flex: 1 }}>
+          <div style={REOPEN_BANNER_TITLE_STYLE}>
+            团队初始化准备未完成
+            <span style={REOPEN_PROGRESS_PILL_STYLE}>
+              {doneCount}/{total}
+            </span>
+            {failedCount > 0 ? (
+              <span
+                style={{
+                  ...REOPEN_PROGRESS_PILL_STYLE,
+                  background: 'color-mix(in srgb, var(--danger) 16%, transparent)',
+                  color: 'var(--danger)',
+                }}
+              >
+                {failedCount} 项失败
               </span>
-              {failedCount > 0 ? (
-                <span
-                  style={{
-                    ...REOPEN_PROGRESS_PILL_STYLE,
-                    background: 'color-mix(in srgb, var(--danger) 16%, transparent)',
-                    color: 'var(--danger)',
-                  }}
-                >
-                  {failedCount} 项失败
-                </span>
-              ) : null}
-            </div>
-            <div style={REOPEN_BANNER_SUB_STYLE}>
-              建议先完成前置准备，让团队更懂你的项目。也可直接提需求跳过。
-            </div>
+            ) : null}
           </div>
-          <button type="button" style={REOPEN_BANNER_BTN_STYLE} onClick={() => setOpen(true)}>
-            查看 / 继续
-          </button>
+          <div style={REOPEN_BANNER_SUB_STYLE}>
+            可展开一次批量执行全部待确认步骤；失败项会汇总原因，也可直接提需求跳过。
+          </div>
         </div>
-      ) : null}
+        <button type="button" style={REOPEN_BANNER_BTN_STYLE} onClick={() => setCollapsed(false)}>
+          查看 / 继续
+        </button>
+      </div>
+    );
+  }
 
-      {open
-        ? createPortal(
-            <div
-              style={OVERLAY_STYLE}
-              role="presentation"
-              onClick={(e) => {
-                if (e.target === e.currentTarget) setOpen(false);
-              }}
-            >
-              <div style={MODAL_STYLE} role="dialog" aria-modal="true" aria-label="团队初始化准备">
-                <div style={MODAL_HEADER_STYLE}>
-                  <div>
-                    <div style={{ fontSize: 15, fontWeight: 800, color: 'var(--fg-strong)' }}>
-                      开始前的初始化准备
-                    </div>
-                    <div
-                      style={{
-                        fontSize: 11,
-                        color: 'var(--fg-muted)',
-                        lineHeight: 1.5,
-                        marginTop: 4,
-                      }}
-                    >
-                      为了让团队更懂你的项目，建议先完成下列前置准备。每一步都由你确认后执行。
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    aria-label="关闭"
-                    style={CLOSE_BTN_STYLE}
-                    onClick={() => setOpen(false)}
-                  >
-                    ✕
-                  </button>
-                </div>
+  return (
+    <section style={INLINE_CARD_STYLE} aria-label="团队初始化准备">
+      <div style={INLINE_HEADER_STYLE}>
+        <div>
+          <div style={INLINE_TITLE_STYLE}>开始前的初始化准备</div>
+          <div style={INLINE_DESC_STYLE}>
+            只读分析会自动后台执行；工具绑定等写操作步骤可由你一次批量执行、逐项确认或稍后处理。
+          </div>
+        </div>
+        <button
+          type="button"
+          aria-label="收起初始化清单"
+          style={COLLAPSE_BTN_STYLE}
+          onClick={() => setCollapsed(true)}
+        >
+          收起
+        </button>
+      </div>
 
-                <TeamInitChecklistBody checklist={checklist} />
-              </div>
-            </div>,
-            document.body,
-          )
-        : null}
-    </>
+      <TeamInitChecklistBody checklist={checklist} />
+    </section>
   );
 }

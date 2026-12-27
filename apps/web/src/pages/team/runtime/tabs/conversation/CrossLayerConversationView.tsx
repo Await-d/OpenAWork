@@ -272,7 +272,7 @@ export function CrossLayerConversationView({
                     sessionId={expandedFocusRow.sessionId}
                     compact
                     soloMode
-                    beforeMessages={
+                    beforeMessagesInline={
                       <LayerProcessPanel
                         focusHandoffId={focusHandoffId}
                         records={expandedSessionHandoffs.handoffs}

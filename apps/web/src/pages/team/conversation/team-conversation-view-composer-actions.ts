@@ -39,9 +39,9 @@ export const TEAM_CONVERSATION_COMPOSER_EXTRAS: ConversationComposerExtras = {
   promptTemplate: true,
   commandPalette: true,
   agentSwitch: true,
-  // 语音输入暂不在 team 暴露：转写文本走团队分层派发管线，与 chat 的
-  // 单发文本路径不同，先保持关闭。
-  voice: false,
+  // 语音输入与 chat 共用 UnifiedComposer 内部实现：转写文本填入输入框、录音作为
+  // 附件随消息发送，最终仍走 team 自己的分层派发路由，无需额外接线。
+  voice: true,
 };
 
 export function useTeamConversationViewComposerDispatch(input: { state: TeamConversationState }): {

@@ -3,7 +3,7 @@
  *
  * 把失败 handoff / 进行中 handoff 映射为 InlineOpsCard，挂在对话流 afterMessages。
  * 澄清不再逐条渲染（避免同一个确认在对话里和任务台重复出现）：只保留 1 张聚合卡，
- * 指向唯一可交互面「任务 → 待澄清」面板。仅 classic 路径使用。
+ * 指向输入框上方的内联「需要你回答」面板（任务与产物 → 待澄清 保留同一份）。仅 classic 路径使用。
  */
 
 import { useMemo, type CSSProperties } from 'react';
@@ -73,7 +73,7 @@ export function ClassicTeamConversationInlineCards({
         id: 'clarify-aggregate',
         tone: 'block',
         title: `还有 ${pendingClarifications.length} 项澄清需要你确认`,
-        body: '为避免同一个确认在对话与任务台重复出现，请到「任务 → 待澄清」面板统一回答。',
+        body: '已在输入框上方展开，可直接选择或填写回答；也可到「任务与产物 → 待澄清」查看全部。',
         actions: [
           {
             id: 'open-workbench',

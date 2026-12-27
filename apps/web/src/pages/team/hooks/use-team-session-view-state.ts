@@ -17,6 +17,7 @@
 
 import {
   useCallback,
+  useEffect,
   useLayoutEffect,
   useRef,
   useState,
@@ -24,6 +25,7 @@ import {
   type SetStateAction,
 } from 'react';
 import type { EditorPaneTab } from '../../../components/file-editor/EditorBrowserWorkspace.js';
+import { TEAM_STATE_APPLIED_EVENT } from '../../../utils/team/team-state-events.js';
 import { LEAF_TO_PRIMARY, MIDDLE_TAB_KEYS } from '../runtime/tabs/team-page-v2-tabs.js';
 import type { PrimaryTabKey } from '../runtime/tabs/team-page-v2-tabs.js';
 import type { MiddleTabKey } from '../runtime/tabs/MiddleTabRouter.js';
@@ -154,6 +156,34 @@ export function useTeamSessionViewState(input: {
     setDrawerTargetState(drawerTargetRef.current);
     setSelectedAgentIdState(nextEntry.selectedAgentId ?? '');
   }, [scopeKey]);
+
+  // 工作台现场从后台回灌后重新装载当前会话的记忆（跨端恢复 / 刷新后立即生效）。
+  useEffect(() => {
+    if (typeof window === 'undefined') {
+      return undefined;
+    }
+    const handler = () => {
+      const map = readTeamSessionViewStateMap();
+      mapRef.current = map;
+      const nextEntry = resolveTeamSessionViewEntry(map, scopeRef.current);
+      entryRef.current = nextEntry;
+      drawerTargetRef.current = nextEntry.drawerTargetSessionId
+        ? { sessionId: nextEntry.drawerTargetSessionId, nonce: 0 }
+        : null;
+      setMiddleTabState(nextEntry.middleTab);
+      setLeafByPrimaryState(nextEntry.leafByPrimary);
+      setFocusModeState(nextEntry.focusMode);
+      setShowOfficeFullscreenState(nextEntry.officeFullscreen);
+      setEditorOverlayOpenState(nextEntry.editorOverlayOpen);
+      setEditorPaneTabState(nextEntry.editorPaneTab);
+      setBrowserPreviewUrlState(nextEntry.browserPreviewUrl);
+      setDrawerVisibleState(nextEntry.drawerVisible);
+      setDrawerTargetState(drawerTargetRef.current);
+      setSelectedAgentIdState(nextEntry.selectedAgentId ?? '');
+    };
+    window.addEventListener(TEAM_STATE_APPLIED_EVENT, handler);
+    return () => window.removeEventListener(TEAM_STATE_APPLIED_EVENT, handler);
+  }, []);
 
   // 唯一写盘出口：从 scopeRef 取当前作用域，无会话作用域直接返回、永不写盘。
   const commit = useCallback((patch: Partial<TeamSessionViewEntry>) => {

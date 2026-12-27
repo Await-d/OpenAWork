@@ -14,6 +14,8 @@
  * 所以任何异常一律降级成「没有持久化」，让卡片墙照常可用。
  */
 
+import { notifyTeamStateChanged } from '../../../../utils/team/team-state-events.js';
+
 const STORAGE_KEY_PREFIX = 'teamV2.cardWall.expanded.';
 
 /** 该 scopeKey 对应的 localStorage 键。导出仅为便于测试断言，业务侧不要直接用。 */
@@ -66,6 +68,7 @@ export function writeCardWallExpandedKeys(
   }
   try {
     window.localStorage.setItem(cardWallExpandedStorageKey(scopeKey), JSON.stringify([...keys]));
+    notifyTeamStateChanged();
   } catch {
     // 隐私模式 / 配额耗尽：放弃持久化，保留本次内存中的展开态。
   }

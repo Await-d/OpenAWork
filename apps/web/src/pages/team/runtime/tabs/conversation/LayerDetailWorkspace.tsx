@@ -3,6 +3,8 @@ import { LayerConversationContextHeader } from './LayerConversationContextHeader
 import { useNarrowConversationLayout } from './use-narrow-conversation-layout.js';
 
 const ROOT_STYLE: CSSProperties = {
+  flex: 1,
+  height: '100%',
   minHeight: 0,
   minWidth: 0,
   display: 'flex',

@@ -14,18 +14,28 @@
 
 import type { HandoffEntry, LayerNode } from '../../../../stores/team/team-events.js';
 import { getRoleLayerIdentity } from '../../runtime/data/role-layer-identity.js';
+import { humanizeTeamFailureReason } from '../../runtime/data/team-failure-reason.js';
 import {
   collectSessionScope,
   isHandoffInSessionScope,
 } from '../../runtime/data/team-runtime-session-scope.js';
+
+export { humanizeTeamFailureReason };
 
 export type TeamCurrentStateTone =
   'failed' | 'waiting' | 'stalled' | 'running' | 'completed' | 'idle';
 
 export type TeamStateStageStatus = 'done' | 'active' | 'waiting' | 'failed' | 'pending';
 
-/** 五层阶段进度（与团队架构的权威 5 层一致）。 */
-export const TEAM_STATE_STAGE_LAYERS = ['reception', 'pm1', 'pm2', 'executor', 'reviewer'] as const;
+/** 阶段进度：权威 5 层 + 独立测试阶段（executor:qa / verify 任务投影为 tester）。 */
+export const TEAM_STATE_STAGE_LAYERS = [
+  'reception',
+  'pm1',
+  'pm2',
+  'executor',
+  'tester',
+  'reviewer',
+] as const;
 
 export type TeamStateStageLayer = (typeof TEAM_STATE_STAGE_LAYERS)[number];
 
@@ -78,26 +88,6 @@ export interface BuildTeamCurrentStateInput {
 }
 
 export const TEAM_CURRENT_STATE_STALL_THRESHOLD_MS = 5 * 60 * 1000;
-
-const INTERNAL_CODE_PREFIX = /^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)+(?::|：)\s*/u;
-const INTERNAL_ACTION_SUFFIX = /[；;]\s*需要用户介入\s*$/u;
-
-/**
- * 把内部错误串还原成面向用户的失败原因。
- *
- * 例如 `planning-generation-failed: 生成超时；需要用户介入` → `生成超时`：
- * 去掉内部错误码前缀与「需要用户介入」标记，保留可读正文；纯空白返回 null。
- */
-export function humanizeTeamFailureReason(reason: string | null | undefined): string | null {
-  if (typeof reason !== 'string') return null;
-  const trimmed = reason.trim();
-  if (trimmed.length === 0) return null;
-  const stripped = trimmed
-    .replace(INTERNAL_CODE_PREFIX, '')
-    .replace(INTERNAL_ACTION_SUFFIX, '')
-    .trim();
-  return stripped.length > 0 ? stripped : trimmed;
-}
 
 /** 当前状态卡是否属于「卡点」：只有失败 / 等待用户 / 停滞才替换顶部横幅。 */
 export function isTeamCurrentStateBlocked(state: TeamCurrentState | null | undefined): boolean {
@@ -217,8 +207,10 @@ export function buildTeamCurrentState(input: BuildTeamCurrentStateInput): TeamCu
   const waitingForPermission = input.pendingPermissionCount > 0;
   const waitingForUser = waitingForClarification || waitingForPermission;
   const activeLayer = input.activeLayer?.trim() || input.currentLayer?.trim() || 'reception';
+  // 无任何 handoff 时保留调用方以 phase=failed 表达的会话级失败兜底；已有 handoff
+  // 记录但无未处置失败（例如仅剩已确认处置的失败）时不得回退成卡点。
   const failed =
-    Boolean(failedHandoff) || (activeHandoffs.length === 0 && input.phase === 'failed');
+    Boolean(failedHandoff) || (input.handoffs.length === 0 && input.phase === 'failed');
   const stalled =
     !failed &&
     !waitingForUser &&

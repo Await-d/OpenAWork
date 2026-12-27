@@ -39,7 +39,7 @@ import {
 } from '../../runtime/data/role-layer-identity.js';
 import type { LayerMessages } from './team-layer-messages.js';
 import { TeamRuntimeNoticeCard } from './TeamRuntimeNoticeCard.js';
-import { parseTeamRuntimeNotice } from './team-runtime-notice.js';
+import { parseTeamRuntimeNoticeFromMessage } from './team-runtime-notice.js';
 
 export interface TeamMultiLayerFeedProps {
   /** 当前活跃层级（高亮标识）。 */
@@ -372,15 +372,16 @@ function buildLayerMessageIdentity(
  *   1. 层内顺序绝对权威：同一层级内一律按数组下标排，时间戳不得重排层内消息。
  *   2. 跨层按可比时间戳交错：双方都有可比时间戳且不同时小者在前 —— 保留跨层时间穿插，
  *      而不是把各层首尾拼接。
- *   3. 缺失 / 无法解析 / 相等：回落到 (layerIndex, inLayerIndex)。不用 0 哨兵，
- *      因此缺失时间戳的消息不会被顶到最前；它继承所在层级的相对位置参与平局。
- *   4. 最终平局键 (layerIndex, inLayerIndex) 保证结果是全序且稳定（同一输入恒同一输出）。
+ *   3. 无法回填时间戳的消息排在可比时间戳消息之后；彼此按 (layerIndex, inLayerIndex)。
+ *   4. 时间戳相同也按 (layerIndex, inLayerIndex)，形成稳定全序；不混用 pair 相关的
+ *      时间戳/层级优先级，避免比较器不传递。
  *
  * 时间戳规范化：数字毫秒直接用；字符串用 Date.parse（ISO-8601 才能得到真实时刻，
  * 绝不再对字符串做 parseInt —— 那会把 ISO 串解析成「年份」）；其余一律视为不可比。
  * 层内缺失的时间戳向前继承前一条的有效时间戳（层首缺失则回填本层首个可比时间戳），
- * 并对层内有效时间戳做单调钳制（取前缀最大值），使层内序列不减 —— 这样即使以时间戳
- * 为主排序键，也不会破坏第 1 条的层内数组顺序。
+ * 并对层内有效时间戳做单调钳制（取前缀最大值），使层内序列不减 —— 这样以时间戳
+ * 为主排序键时不会破坏第 1 条的层内数组顺序。整层都没有可比时间戳时，将其置于
+ * 已知时间之后，再按层级/层内下标排序，避免缺失值与时间值混合比较产生排序环。
  *
  * 流式占位消息：不使用其自身 createdAt（View 层每次重渲染都写入新的 Date.now()，
  * 会让数组恒变且永远排到全局末尾），改用所属层级最后一条消息的有效时间戳，并置于该层
@@ -440,13 +441,13 @@ export function resolveRawListOrdering(layers: LayerMessages[]): RawMessageItem[
 }
 
 /**
- * 与 resolveRawListOrdering 的注释一一对应的比较器：
- * 同层 → 层内下标；跨层 → 可比时间戳；缺失 / 平局 → (层级下标, 层内下标)。
+ * 与 resolveRawListOrdering 的注释一一对应的全序比较器：
+ * 可比时间戳优先（升序），缺失时间戳排后；时间相同/均缺失时按层级与层内下标。
+ * 不能为同层单独切换回层内优先，否则会与跨层时间比较形成非传递关系。
  */
 function compareRawMessageItems(a: RawMessageItem, b: RawMessageItem): number {
-  if (a.layerIndex === b.layerIndex) {
-    return a.inLayerIndex - b.inLayerIndex;
-  }
+  if (a.timestamp !== undefined && b.timestamp === undefined) return -1;
+  if (a.timestamp === undefined && b.timestamp !== undefined) return 1;
   if (a.timestamp !== undefined && b.timestamp !== undefined && a.timestamp !== b.timestamp) {
     return a.timestamp - b.timestamp;
   }
@@ -504,7 +505,7 @@ export function rawListToEntries(
             // 运行时提示消息（⚠️ PM1 规划未能完成 / ❌ 层任务执行失败 …）与主对话 / 卡片墙
             // 同口径：渲染成结构化卡片，不铺 markdown。
             if (m.role === 'assistant') {
-              const notice = parseTeamRuntimeNotice(m.content);
+              const notice = parseTeamRuntimeNoticeFromMessage(m);
               if (notice) {
                 return <TeamRuntimeNoticeCard notice={notice} />;
               }

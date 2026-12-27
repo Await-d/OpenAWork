@@ -256,7 +256,7 @@ export function LayerFlowView({ selectedTeam = null }: LayerFlowViewProps) {
               flex: '1 1 240px',
             }}
           >
-            每个节点 = 一次层间交接，连线从来源节点指向目标节点（打回 /
+            每个节点 = 一次层间交接，箭头由上级节点指向下级节点（打回 /
             重试会回折）。滚轮横向浏览，点击节点或泳道查看详情。
           </span>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
@@ -293,14 +293,14 @@ export function LayerFlowView({ selectedTeam = null }: LayerFlowViewProps) {
                   display: 'flex',
                   flexDirection: 'column',
                   gap: 12,
-                  overflow: 'hidden',
+                  overflowY: 'auto',
                 }
               : {
                   flex: 1,
                   minHeight: 0,
                   display: 'grid',
                   gridTemplateColumns: showDetailPane
-                    ? 'minmax(0, 1fr) minmax(340px, 420px)'
+                    ? 'minmax(0, 1fr) minmax(360px, 460px)'
                     : 'minmax(0, 1fr)',
                   gap: 12,
                   overflow: 'hidden',
@@ -351,7 +351,8 @@ export function LayerFlowView({ selectedTeam = null }: LayerFlowViewProps) {
           {showDetailPane ? (
             <div
               style={{
-                flex: 1,
+                flex: isNarrowLayout ? '0 0 auto' : 1,
+                height: isNarrowLayout ? 420 : undefined,
                 minWidth: 0,
                 minHeight: 0,
                 display: 'flex',

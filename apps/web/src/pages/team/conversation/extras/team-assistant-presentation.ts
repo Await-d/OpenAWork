@@ -11,6 +11,7 @@ import {
 import { extractFilePath } from '../../../../components/chat/tool-call/shared/input-paths.js';
 import { buildGenericInputSummary } from '../../../../components/chat/tool-call/shared/input-summary.js';
 import { tryFormatJson } from '../../../../utils/format-json.js';
+import { buildTeamInstructionView } from '../../../../components/chat/tool-call/cards/team-instruction/view-model.js';
 
 const INLINE_REASONING_TAG_NAMES = [
   'analysis',
@@ -286,6 +287,18 @@ function buildProcessSummary(stats: TeamProcessStats): string | null {
 
 function summarizeToolCall(toolCall: AssistantTraceToolCall): string {
   const normalizedName = toolCall.toolName.trim().toLowerCase();
+  const teamInstruction = buildTeamInstructionView({
+    toolName: toolCall.toolName,
+    input: toolCall.input ?? {},
+    ...(toolCall.output !== undefined ? { output: toolCall.output } : {}),
+  });
+  if (teamInstruction) {
+    const headline = teamInstruction.headline.trim();
+    const compactHeadline = headline.length > 60 ? `${headline.slice(0, 59)}…` : headline;
+    return compactHeadline && compactHeadline !== teamInstruction.meta.actionTitle
+      ? `${teamInstruction.meta.actionTitle} · ${compactHeadline}`
+      : teamInstruction.meta.actionTitle;
+  }
   const path = extractFilePath(toolCall.input);
 
   if (READ_LIKE_TOOLS.has(normalizedName)) {

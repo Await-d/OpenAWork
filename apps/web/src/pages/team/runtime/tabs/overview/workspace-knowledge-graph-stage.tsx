@@ -12,7 +12,7 @@ import {
   type KnowledgeGraphColorMode,
   type KnowledgeGraphLabelDensity,
 } from './graph/knowledge-graph-canvas.js';
-import type { GraphViewportSize } from './graph/knowledge-graph-layout.js';
+import type { GraphViewportSize } from './graph/knowledge-graph-layered-layout.js';
 import { GraphBtn } from './workspace-knowledge-graph-controls.js';
 
 export interface WorkspaceKnowledgeGraphStageProps {

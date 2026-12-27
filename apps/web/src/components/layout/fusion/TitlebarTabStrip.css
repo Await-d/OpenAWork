@@ -15,8 +15,8 @@
 .titlebar-tab-strip--stacked {
   flex-direction: column;
   gap: var(--spacing-1);
-  height: calc(var(--spacing-8) * 2);
-  min-height: calc(var(--spacing-8) * 2);
+  height: calc(var(--spacing-8) * 2 + var(--spacing-1));
+  min-height: calc(var(--spacing-8) * 2 + var(--spacing-1));
   padding: var(--spacing-1) var(--spacing-2);
 }
 
@@ -37,7 +37,8 @@
 
 .titlebar-tab-strip__team-row {
   gap: var(--spacing-2);
-  height: calc(var(--spacing-3) * 2);
+  /* 与标签 28px 高度对齐：Team 行现在也承载会话标签。 */
+  height: calc(var(--spacing-3) * 2 + var(--spacing-1));
 }
 
 .titlebar-tab-strip__global-actions {
@@ -254,11 +255,27 @@
 }
 
 /* 单个会话标签：hover / active / 右键菜单展开 的视觉状态统一下沉到 CSS，
-   避免内联 background 覆盖伪类样式。 */
+   避免内联 background 覆盖伪类样式。
+   尺寸（高度 / 内边距 / 最大宽度）也放在这里：大屏 inline 与小屏 stacked 两套
+   布局都由 `data-workspace-layout` 切换，内联样式会盖掉属性选择器。 */
 .titlebar-tab-strip__tab {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
+  min-height: 28px;
+  max-width: 280px;
+  padding: 0 4px 0 10px;
+  flex-shrink: 0;
   border: 1px solid transparent;
+  border-radius: 6px;
   background: transparent;
   color: var(--fg-muted);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  user-select: none;
+  cursor: pointer;
   transition:
     background var(--dur-micro) var(--ease-micro),
     border-color var(--dur-micro) var(--ease-micro),
@@ -269,6 +286,7 @@
   border-color: color-mix(in oklch, var(--accent) 30%, transparent);
   background: color-mix(in oklch, var(--accent) 12%, var(--bg-overlay));
   color: var(--fg-strong);
+  font-weight: 600;
 }
 
 .titlebar-tab-strip__tab[data-active='false']:hover {
@@ -304,6 +322,191 @@
 
 .titlebar-tab-strip__tab-icon[data-pinned='true'] {
   color: var(--accent);
+}
+
+/* ── 标签工作区标识 ─────────────────────────────────────────────
+   大屏（inline，≥1180）：标题后追加「色点 + 工作区短名」，顶栏 36px；
+   小屏（stacked，≤1179）：标题下方第二行展示工作区名，顶栏 44px。
+   色调由 `data-workspace-tone` 映射到 --chart-1..8，深浅主题自动跟随。 */
+
+.titlebar-tab-strip__tab-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 220px;
+}
+
+/* 只有带工作区信息的标签才放宽 / 让位：Team 等不传工作区的标签保持原宽度预算。 */
+.titlebar-tab-strip__tab[data-workspace-layout='inline'][data-has-workspace='true'] {
+  max-width: 330px;
+}
+
+.titlebar-tab-strip__tab[data-workspace-layout='inline'][data-has-workspace='true']
+  .titlebar-tab-strip__tab-title {
+  max-width: 170px;
+}
+
+.titlebar-tab-strip__tab[data-workspace-layout='stacked'] {
+  height: 34px;
+  min-height: 34px;
+  padding: 2px 4px 2px 9px;
+}
+
+.titlebar-tab-strip[data-workspace-layout='stacked']:not(.titlebar-tab-strip--stacked) {
+  height: calc(var(--spacing-4) + var(--spacing-5) + var(--spacing-2));
+  min-height: calc(var(--spacing-4) + var(--spacing-5) + var(--spacing-2));
+}
+
+/* Team 路由 ≤640 的双层标题栏：第二行要容纳 34px 双行标签（原 24px 只够单行），
+   整体随之上移 10px（28 + 4 + 34 + 上下 8 = 74px）。 */
+.titlebar-tab-strip--stacked[data-workspace-layout='stacked'] {
+  height: calc(var(--spacing-8) * 2 + var(--spacing-2) + 2px);
+  min-height: calc(var(--spacing-8) * 2 + var(--spacing-2) + 2px);
+}
+
+.titlebar-tab-strip--stacked[data-workspace-layout='stacked'] .titlebar-tab-strip__team-row {
+  height: calc(var(--spacing-3) * 2 + var(--spacing-2) + 2px);
+}
+
+.titlebar-tab-strip__tab-body {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  max-width: 200px;
+  flex-shrink: 1;
+}
+
+.titlebar-tab-strip__tab-body .titlebar-tab-strip__tab-title {
+  max-width: 100%;
+  line-height: 16px;
+}
+
+/* 色点：按工作区稳定着色（同工作区同色） */
+.titlebar-tab-strip__tab[data-workspace-tone='1'] {
+  --ws-color: var(--chart-1);
+}
+
+.titlebar-tab-strip__tab[data-workspace-tone='2'] {
+  --ws-color: var(--chart-2);
+}
+
+.titlebar-tab-strip__tab[data-workspace-tone='3'] {
+  --ws-color: var(--chart-3);
+}
+
+.titlebar-tab-strip__tab[data-workspace-tone='4'] {
+  --ws-color: var(--chart-4);
+}
+
+.titlebar-tab-strip__tab[data-workspace-tone='5'] {
+  --ws-color: var(--chart-5);
+}
+
+.titlebar-tab-strip__tab[data-workspace-tone='6'] {
+  --ws-color: var(--chart-6);
+}
+
+.titlebar-tab-strip__tab[data-workspace-tone='7'] {
+  --ws-color: var(--chart-7);
+}
+
+.titlebar-tab-strip__tab[data-workspace-tone='8'] {
+  --ws-color: var(--chart-8);
+}
+
+.titlebar-tab-strip__tab-ws {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  min-width: 0;
+  max-width: 96px;
+  margin-left: 2px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  color: var(--fg-muted);
+}
+
+.titlebar-tab-strip__tab[data-active='true'] .titlebar-tab-strip__tab-ws {
+  color: var(--fg-default);
+}
+
+.titlebar-tab-strip__tab-ws-dot {
+  width: 7px;
+  height: 7px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: var(--ws-color);
+  box-shadow: 0 0 0 2px color-mix(in oklch, var(--ws-color) 16%, transparent);
+}
+
+.titlebar-tab-strip__tab-ws-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.titlebar-tab-strip__tab-ws--unbound {
+  color: var(--fg-subtle);
+  font-weight: 500;
+}
+
+.titlebar-tab-strip__tab-ws-dot--unbound {
+  background: transparent;
+  border: 1px dashed var(--fg-muted);
+  box-shadow: none;
+}
+
+.titlebar-tab-strip__tab-ws-host {
+  flex-shrink: 0;
+  padding: 0 3px;
+  border-radius: 3px;
+  background: var(--aux-muted);
+  color: var(--aux);
+  font-size: 8px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  line-height: 12px;
+}
+
+/* 小屏（stacked）工作区副行 */
+.titlebar-tab-strip__tab-ws-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+  max-width: 100%;
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 12px;
+  color: var(--fg-muted);
+}
+
+.titlebar-tab-strip__tab[data-active='true'] .titlebar-tab-strip__tab-ws-line {
+  color: var(--fg-default);
+}
+
+.titlebar-tab-strip__tab-ws-line svg {
+  width: 9px;
+  height: 9px;
+  flex-shrink: 0;
+}
+
+.titlebar-tab-strip__tab-ws-line-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.titlebar-tab-strip__tab-ws-line--ssh {
+  color: var(--aux);
+  font-weight: 600;
+}
+
+.titlebar-tab-strip__tab-ws-line--unbound {
+  color: var(--fg-subtle);
 }
 
 /* 快捷关闭按钮：标签 hover / 激活 / 键盘聚焦时可见。 */

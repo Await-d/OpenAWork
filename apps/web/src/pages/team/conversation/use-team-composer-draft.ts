@@ -9,7 +9,11 @@
  * 无需改动任何消费方。
  */
 import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
-import { readTeamComposerDraft, writeTeamComposerDraft } from './team-composer-drafts.js';
+import {
+  readTeamComposerDraft,
+  subscribeTeamComposerDraft,
+  writeTeamComposerDraft,
+} from './team-composer-drafts.js';
 
 export interface TeamComposerDraftState {
   input: string;
@@ -37,6 +41,13 @@ export function useTeamComposerDraft(sessionId: string | null | undefined): Team
     }
     writeTeamComposerDraft(sessionId, input);
   }, [input, sessionId]);
+
+  // 同一会话若同时存在两个编辑实例（如抽屉与主对话区），另一端落盘后实时同步输入。
+  useEffect(() => {
+    return subscribeTeamComposerDraft(sessionId, () => {
+      setInput(readTeamComposerDraft(sessionId));
+    });
+  }, [sessionId]);
 
   return { input, setInput };
 }

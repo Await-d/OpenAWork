@@ -5,6 +5,7 @@ export type TeamTabIconName =
   | 'graph'
   | 'health'
   | 'conversation'
+  | 'canvas'
   | 'flow'
   | 'layered'
   | 'messages'
@@ -21,7 +22,8 @@ export type TeamTabIconName =
   | 'audit'
   | 'settings'
   | 'office'
-  | 'files';
+  | 'files'
+  | 'source-control';
 
 interface TeamTabIconProps {
   readonly name: TeamTabIconName;
@@ -67,6 +69,17 @@ function renderIconPath(name: TeamTabIconName): ReactNode {
           <path d="M4 5h12v8H8l-4 4V5Z" />
           <path d="M7 8h6" />
           <path d="M7 11h4" />
+        </>
+      );
+    case 'canvas':
+      return (
+        <>
+          <rect x="3" y="3" width="6" height="6" rx="1.2" />
+          <rect x="11" y="3" width="6" height="6" rx="1.2" />
+          <rect x="3" y="11" width="6" height="6" rx="1.2" />
+          <rect x="11" y="11" width="6" height="6" rx="1.2" />
+          <path d="M9 6h2" />
+          <path d="M6 9v2" />
         </>
       );
     case 'flow':
@@ -217,6 +230,16 @@ function renderIconPath(name: TeamTabIconName): ReactNode {
         <>
           <path d="M3 5a1 1 0 0 1 1-1h4l2 2h6a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V5Z" />
           <path d="M3 17a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-2H3v2Z" />
+        </>
+      );
+    case 'source-control':
+      return (
+        <>
+          <circle cx="6" cy="5" r="1.5" />
+          <circle cx="6" cy="15" r="1.5" />
+          <circle cx="14" cy="8" r="1.5" />
+          <path d="M6 6.5v7" />
+          <path d="M14 9.5c0 2-2 2.5-4 2.5H7.5" />
         </>
       );
     default:

@@ -369,7 +369,6 @@ function OverviewTabContent({
                   background: 'var(--bg-overlay)',
                   color: 'var(--fg-strong)',
                   fontSize: 11,
-                  outline: 'none',
                 }}
               />
             </div>

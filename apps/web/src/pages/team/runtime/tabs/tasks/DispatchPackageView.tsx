@@ -5,6 +5,7 @@
  */
 
 import { type CSSProperties } from 'react';
+import { cleanUserFacingTaskTitle } from '@openAwork/shared';
 
 const CARD_STYLE: CSSProperties = {
   display: 'grid',
@@ -28,6 +29,12 @@ const ROLE_COLORS: Record<string, string> = {
   executor: 'var(--success)',
   tester: 'var(--aux)',
   reviewer: 'var(--warning)',
+};
+
+const ROLE_LABELS: Record<string, string> = {
+  executor: '执行',
+  tester: '测试',
+  reviewer: '评审',
 };
 
 export interface DispatchPackageViewProps {
@@ -59,7 +66,7 @@ export function DispatchPackageView({ packages }: DispatchPackageViewProps) {
           letterSpacing: '0.04em',
         }}
       >
-        Dispatch Packages（{packages.length}）
+        派发任务清单（{packages.length}）
       </span>
       {packages.map((pkg) => {
         const color = ROLE_COLORS[pkg.role] ?? 'var(--fg-muted)';
@@ -74,7 +81,7 @@ export function DispatchPackageView({ packages }: DispatchPackageViewProps) {
                   background: `${color}10`,
                 }}
               >
-                {pkg.role}
+                {ROLE_LABELS[pkg.role] ?? pkg.role}
               </span>
               <span
                 style={{
@@ -110,7 +117,9 @@ export function DispatchPackageView({ packages }: DispatchPackageViewProps) {
                 </span>
               ) : null}
             </div>
-            <span style={{ fontSize: 12, fontWeight: 600 }}>{pkg.goal}</span>
+            <span style={{ fontSize: 12, fontWeight: 600 }}>
+              {cleanUserFacingTaskTitle(pkg.goal) || pkg.goal}
+            </span>
             <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
               {pkg.toolsets.map((t) => (
                 <span

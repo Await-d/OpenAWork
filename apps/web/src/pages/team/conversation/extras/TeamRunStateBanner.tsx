@@ -95,6 +95,7 @@ export function TeamRunStateBanner({
     pendingPermissionCount: diagnostics?.pendingInteractions.pendingPermissionCount ?? 0,
     pendingQuestionCount: diagnostics?.pendingInteractions.pendingQuestionCount ?? 0,
     pendingSessionId: sessionId,
+    rootSessionId: sessionId,
   });
 
   // reception 会话自身在跑（早期编排窗口），但还没有子 handoff → 也显示 working，

@@ -119,8 +119,6 @@ export interface LayoutSharedState {
   readonly preloadRoute: (path: string) => void;
   readonly isChatRoute: boolean;
   readonly isTeamRoute: boolean;
-  readonly teamRailOnly: boolean;
-  readonly hideGlobalSidebar: boolean;
   readonly currentChatSessionId: string | null;
 
   // command palette
@@ -227,8 +225,10 @@ export function useLayoutShared(
   }, []);
   const isChatRoute = location.pathname.startsWith('/chat');
   const isTeamRoute = location.pathname.startsWith('/team');
-  const teamRailOnly = isTeamRoute;
-  const hideGlobalSidebar = teamRailOnly && isNarrowViewport;
+  // 注意：team 路由 + 窄视口（≤1179）下**不再隐藏全局侧栏**。team 页自己的侧栏已
+  // 移除（会话列表由全局侧栏承载），隐藏它会让小平板看不见会话列表。
+  // - fusion：与 chat 同口径 —— 641–1179 为 Rail + Panel 常驻，≤640 走 compact 抽屉；
+  // - classic：AppSidebar 在这一档本来就是 overlay 浮层抽屉（≤1179）。
   const currentChatSessionId = location.pathname.split('/chat/')[1]?.split('/')[0] ?? null;
   const [isPaletteOpen, setIsPaletteOpen] = useState(false);
   const [paletteQuery, setPaletteQuery] = useState('');
@@ -336,7 +336,15 @@ export function useLayoutShared(
       setPendingPermissionIndicator(false);
       return;
     }
-    return subscribeSessionPendingPermission((_sessionId, permission) => {
+    return subscribeSessionPendingPermission((sessionId, permission) => {
+      // 其它会话的切换 / 重置空广播不能把当前会话的指示点熄灭；同会话空广播才清。
+      if (
+        permission === null &&
+        pendingPermissionRef.current !== null &&
+        pendingPermissionRef.current.targetSessionId !== sessionId
+      ) {
+        return;
+      }
       pendingPermissionRef.current = permission;
       setPendingPermissionIndicator(permission !== null);
     });
@@ -630,8 +638,6 @@ export function useLayoutShared(
     preloadRoute,
     isChatRoute,
     isTeamRoute,
-    teamRailOnly,
-    hideGlobalSidebar,
     currentChatSessionId,
     isPaletteOpen,
     setIsPaletteOpen,

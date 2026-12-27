@@ -1,0 +1,201 @@
+/* ──────────────────────────────────────────────────────────────────────
+ * team-studio · 3D 视图内对话面板主题与全屏壳样式
+ * 仅在 .team-studio 作用域内生效；画布视图的对话面板仍跟随应用主题。
+ * ────────────────────────────────────────────────────────────────────── */
+
+/* ── 3D 视图内对话面板（浅色模式）：沿用 3D 场景的浅色玻璃主题 ───────────
+   画布视图的对话面板跟随应用主题；浅色模式下 3D 场景是明亮的「日光协作空间」，
+   若对话面板继续用深色主题会在场景旁形成一块突兀的黑色面板。
+   这里只在 .team-studio 作用域内把应用主题 token 重映射为浅色工作室配色；
+   深色模式（data-mode='dark'）不重映射，直接跟随应用主题 token（见文末）。 */
+:root:not([data-mode='dark']) .team-studio .team-chat-dock,
+:root:not([data-mode='dark']) .team-studio .ts-member-panel {
+  --bg-base: #f3f8ff;
+  --bg-raised: #ffffff;
+  --bg-overlay: #eaf2fc;
+  --bg-surface: #e4eefb;
+  --bg-elevated: #dce9f8;
+  --bg-hover: #e2eefb;
+  --bg-active: rgba(47, 159, 232, 0.12);
+  --fg-strong: #1d2c42;
+  --fg-default: #3d4f69;
+  --fg-muted: #6b7f99;
+  --fg-subtle: #8a9bb2;
+  --fg-on-accent: #ffffff;
+  --fg-on-contrast: #ffffff;
+  --fg-on-complement: #ffffff;
+  --accent: #2f9fe8;
+  --accent-hover: #1c85cb;
+  --accent-active: #1775b5;
+  --accent-muted: rgba(47, 159, 232, 0.12);
+  --accent-subtle: rgba(47, 159, 232, 0.06);
+  --accent-border: rgba(47, 159, 232, 0.32);
+  --contrast: #e9a53d;
+  --contrast-hover: #d8922b;
+  --contrast-muted: rgba(233, 165, 61, 0.14);
+  --contrast-subtle: rgba(233, 165, 61, 0.07);
+  --contrast-border: rgba(233, 165, 61, 0.36);
+  --complement: #ff8b7b;
+  --complement-hover: #f27664;
+  --complement-muted: rgba(255, 139, 123, 0.14);
+  --complement-subtle: rgba(255, 139, 123, 0.07);
+  --complement-border: rgba(255, 139, 123, 0.36);
+  --aux: #63bdf5;
+  --aux-hover: #45aee9;
+  --aux-muted: rgba(99, 189, 245, 0.14);
+  --aux-subtle: rgba(99, 189, 245, 0.07);
+  --aux-border: rgba(99, 189, 245, 0.36);
+  --success: #2fbf8f;
+  --success-muted: rgba(47, 191, 143, 0.12);
+  --success-border: rgba(47, 191, 143, 0.3);
+  --warning: var(--contrast);
+  --warning-muted: var(--contrast-muted);
+  --warning-border: var(--contrast-border);
+  --danger: var(--complement);
+  --danger-muted: var(--complement-muted);
+  --danger-border: var(--complement-border);
+  --info: var(--aux);
+  --info-muted: var(--aux-muted);
+  --info-border: var(--aux-border);
+  --border-invisible: rgba(40, 74, 116, 0);
+  --border-subtle: rgba(40, 74, 116, 0.1);
+  --border-default: rgba(40, 74, 116, 0.16);
+  --border-emphasis: rgba(40, 74, 116, 0.24);
+  --border-strong: rgba(40, 74, 116, 0.32);
+  --shadow-sm: 0 1px 0 rgba(255, 255, 255, 0.7) inset;
+  --shadow-md: 0 6px 18px -6px rgba(44, 78, 122, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.7);
+  --shadow-lg: 0 24px 60px -16px rgba(44, 78, 122, 0.28);
+  --shadow-glow: 0 0 20px -4px rgba(47, 159, 232, 0.3);
+  --provider-logo-filter: none;
+  --chart-1: #2f9fe8;
+  --chart-2: #a595ff;
+  --chart-3: #63bdf5;
+  --chart-4: #ff8b7b;
+  --chart-5: #f5b95c;
+  --chart-6: #2fbf8f;
+  --chart-7: #4fc3b0;
+  --chart-8: #ffc4b8;
+  --hl-keyword: #2f9fe8;
+  --hl-function: #9b8cff;
+  --hl-type: #63bdf5;
+  --hl-string: #2fbf8f;
+  --hl-number: #ff8b7b;
+  --hl-comment: #8a9bb2;
+  color-scheme: light;
+  color: var(--fg-default);
+  font-family: var(--ts-font);
+  background: linear-gradient(180deg, #fbfdff 0%, #f2f7ff 100%);
+  border-left: 1px solid rgba(40, 74, 116, 0.12);
+  box-shadow: -18px 0 44px rgba(44, 78, 122, 0.12);
+}
+
+:root:not([data-mode='dark']) .team-studio .team-chat-dock__head {
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.96), rgba(246, 250, 255, 0.9));
+  border-bottom-color: rgba(40, 74, 116, 0.1);
+}
+
+:root:not([data-mode='dark']) .team-studio .team-chat-dock__eyebrow {
+  color: #e07c69;
+}
+
+.team-studio .team-chat-dock__title {
+  color: var(--ts-ink);
+}
+
+.team-studio .team-chat-dock__title span {
+  color: var(--ts-ink-3);
+}
+
+.team-studio .team-chat-dock__collapse {
+  color: var(--ts-ink-2);
+}
+
+/* ── 全屏 3D 视图：贴边铺满 + 浮层化 ESC 按钮（替代深色顶栏） ─────────── */
+.team-v2-fullscreen-shell .team-studio {
+  border-radius: 0;
+  border: 0;
+}
+
+.team-v2-fullscreen-shell .ts-top {
+  padding-right: 104px;
+}
+
+.team-v2-fullscreen-shell:has(.team-chat-dock:not([hidden])) .ts-top {
+  padding-right: 14px;
+}
+
+.team-v2-fullscreen-shell .team-chat-dock__head {
+  padding-right: 104px;
+}
+
+.team-v2-fullscreen-shell .team-v2-control--surface {
+  background: rgba(255, 255, 255, 0.88);
+  border-color: rgba(255, 255, 255, 0.92) !important;
+  color: #1d2c42 !important;
+  box-shadow: 0 8px 20px rgba(44, 78, 122, 0.16);
+  backdrop-filter: blur(10px) saturate(140%);
+  -webkit-backdrop-filter: blur(10px) saturate(140%);
+}
+
+.team-v2-fullscreen-shell .team-v2-control--surface:hover {
+  background: #ffffff;
+}
+
+@container (max-width: 640px) {
+  .team-v2-fullscreen-shell .ts-top {
+    padding-right: 92px;
+  }
+
+  .team-v2-fullscreen-shell:has(.team-chat-dock:not([hidden])) .ts-top {
+    padding-right: 9px;
+  }
+}
+
+/* office tab 外层的全屏按钮与 3D 工作室浅色玻璃顶栏保持一致 */
+.team-office-tab .team-v2-control--surface {
+  background: rgba(255, 255, 255, 0.86);
+  border-color: rgba(255, 255, 255, 0.9) !important;
+  color: #1d2c42 !important;
+  box-shadow: 0 6px 16px rgba(44, 78, 122, 0.12);
+  backdrop-filter: blur(10px) saturate(140%);
+  -webkit-backdrop-filter: blur(10px) saturate(140%);
+}
+
+.team-office-tab .team-v2-control--surface:hover:not(:disabled),
+.team-office-tab .team-v2-control--surface:active:not(:disabled) {
+  background: #ffffff;
+}
+
+/* ── 深色主题：对话面板跟随应用主题 token，不再重映射为浅色玻璃 ───────── */
+:root[data-mode='dark'] .team-studio .team-chat-dock {
+  background: linear-gradient(180deg, var(--bg-overlay) 0%, var(--bg-base) 100%);
+  border-left-color: var(--border-emphasis);
+  box-shadow: -18px 0 44px rgba(0, 0, 0, 0.35);
+}
+
+:root[data-mode='dark'] .team-studio .team-chat-dock__head {
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--bg-elevated) 94%, transparent),
+    color-mix(in srgb, var(--bg-surface) 88%, transparent)
+  );
+  border-bottom-color: var(--border-emphasis);
+}
+
+:root[data-mode='dark'] .team-studio .team-chat-dock__eyebrow {
+  color: var(--accent);
+}
+
+:root[data-mode='dark'] .team-v2-fullscreen-shell .team-v2-control--surface,
+:root[data-mode='dark'] .team-office-tab .team-v2-control--surface {
+  background: color-mix(in srgb, var(--bg-elevated) 86%, transparent);
+  border-color: var(--border-strong) !important;
+  color: var(--fg-strong) !important;
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.32);
+}
+
+:root[data-mode='dark'] .team-v2-fullscreen-shell .team-v2-control--surface:hover,
+:root[data-mode='dark'] .team-office-tab .team-v2-control--surface:hover:not(:disabled),
+:root[data-mode='dark'] .team-office-tab .team-v2-control--surface:active:not(:disabled) {
+  background: var(--bg-hover);
+}

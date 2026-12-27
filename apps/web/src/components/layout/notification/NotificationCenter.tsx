@@ -28,6 +28,7 @@ import { preloadRouteModuleByPath } from '../../../routes/preloadable-route-modu
 import { requestSessionStreamResumeAttach } from '../../../utils/session/session-stream-resume-events.js';
 import { subscribeSessionListRefresh } from '../../../utils/session/session-list-events.js';
 import { isPermissionReplyAlreadyHandled } from '../../../utils/permission/permission-reply.js';
+import { markPermissionRequestResolved } from '../../../utils/permission/permission-resolved-registry.js';
 import { toast } from '../../common/feedback/ToastNotification.js';
 import { BellIcon } from './notification-icons.js';
 import { NotificationPanel } from './NotificationPanel.js';
@@ -104,6 +105,33 @@ async function runNotificationActionOnce(ctx: {
   } finally {
     ctx.onFinally?.();
   }
+}
+
+/**
+ * 通知中心快捷审批：成功后登记已处理，404 / 409 同样按「已处理」登记，
+ * 防止旧快照把该请求重新弹回列表。
+ */
+async function submitPermissionReplyOnce(input: {
+  alwaysOverride?: string[];
+  decision: PermissionDecision;
+  permClient: ReturnType<typeof createPermissionsClient>;
+  requestId: string;
+  sessionId: string;
+  token: string;
+}): Promise<void> {
+  try {
+    await input.permClient.reply(input.token, input.sessionId, {
+      requestId: input.requestId,
+      decision: input.decision,
+      ...(input.alwaysOverride ? { alwaysOverride: input.alwaysOverride } : {}),
+    });
+  } catch (error) {
+    if (isPermissionReplyAlreadyHandled(error)) {
+      markPermissionRequestResolved(input.requestId);
+    }
+    throw error;
+  }
+  markPermissionRequestResolved(input.requestId);
 }
 
 /**
@@ -541,7 +569,9 @@ export default function NotificationCenter({
       void permClient
         .listPending(accessToken, sessionId)
         .then((pending) => {
-          const pendingOnly = pending.filter((request) => request.status === 'pending');
+          const pendingOnly = pending.filter(
+            (request) => request.status === 'pending' || request.status === 'deciding',
+          );
           const updates: Record<string, PendingPermissionRequest> = {};
           const staleIds: string[] = [];
           notifs.forEach((notification) => {
@@ -658,8 +688,11 @@ export default function NotificationCenter({
               alwaysOverride = resolveScopeLevelPatterns(selectedLevel);
             }
           }
-          await permClient.reply(accessToken, replySessionId, {
+          await submitPermissionReplyOnce({
+            permClient,
             requestId,
+            sessionId: replySessionId,
+            token: accessToken,
             decision,
             ...(alwaysOverride ? { alwaysOverride } : {}),
           });

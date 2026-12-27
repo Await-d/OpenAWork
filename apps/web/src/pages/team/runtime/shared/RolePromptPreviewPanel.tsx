@@ -21,6 +21,8 @@
 
 import { useEffect, useMemo, useState, type CSSProperties, type ReactNode } from 'react';
 import { confirmAction, isImeComposingKeyboardEvent } from '@openAwork/shared-ui';
+import { MEDIA } from '../../../../styles/breakpoints.js';
+import { useMediaQuery } from '../../../../styles/use-media-query.js';
 import { createPortal } from 'react-dom';
 import MarkdownMessageContent from '../../../../components/chat/markdown/markdown-message-content.js';
 import { tryFormatJson } from '../../../../utils/format-json.js';
@@ -120,6 +122,7 @@ const HEADER_STYLE: CSSProperties = {
   padding: CK_PAD,
   borderBottom: `1px solid ${CK_BORDER_SUBTLE}`,
   flexShrink: 0,
+  flexWrap: 'wrap',
 };
 
 const TOOLBAR_STYLE: CSSProperties = {
@@ -234,6 +237,8 @@ export function RolePromptPreviewPanel({
   onClose,
 }: RolePromptPreviewPanelProps) {
   const [mode, setMode] = useState<PreviewMode>('profile');
+  /** 手机档（≤767）：右侧滑出面板改为整屏宽（原 68vw 在 375px 上只剩 255px）。 */
+  const isMobile = useMediaQuery(MEDIA.mobile);
   const accessToken = useAuthStore((s) => s.accessToken);
   const gatewayUrl = useAuthStore((s) => s.gatewayUrl);
   const { supported, loading, error, persona, instructionStack, capability, refresh } =
@@ -352,7 +357,7 @@ export function RolePromptPreviewPanel({
         aria-hidden
       />
       <div
-        style={OVERLAY_STYLE}
+        style={isMobile ? { ...OVERLAY_STYLE, width: '100vw', borderLeft: 'none' } : OVERLAY_STYLE}
         role="dialog"
         aria-modal="true"
         aria-label={`${LAYER_LABELS[layer]} 角色提示词预览`}
@@ -579,7 +584,6 @@ function EditView({
           flex: 1,
           minHeight: 320,
           resize: 'vertical',
-          outline: 'none',
           overflow: 'auto',
         }}
       />

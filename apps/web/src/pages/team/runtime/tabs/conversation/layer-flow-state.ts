@@ -10,6 +10,7 @@ export const FLOW_LAYERS: readonly TeamRoleLayer[] = [
   'pm1',
   'pm2',
   'executor',
+  'tester',
   'reviewer',
 ];
 
@@ -50,6 +51,7 @@ export function normalizeFlowRoleLayer(value: string | null | undefined): TeamRo
     case 'pm1':
     case 'pm2':
     case 'executor':
+    case 'tester':
     case 'reviewer':
       return value;
     default:

@@ -13,7 +13,8 @@
  *   9. 待处理权限按 sessionId 归到对应卡片，可在卡片上直接处置；
  *  10. 非主会话卡片提供「完整会话」入口，主会话卡片不给（用户就在里面）；
  *  11. 展开态按 scopeKey（会话）持久化，重新挂载后还原，跨会话不串味；
- *  12. 稀疏层级（接待层 / 规划层）实例少时并排在同一行，实例变多自动回到整行占位。
+ *  12. 单实例层级两两并排（4 个单实例层级 → 2×2），多实例层级独占整行，层级顺序不变；
+ *  13. 超长失败原因默认两行省略，可展开查看完整原因。
  */
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -121,7 +122,7 @@ describe('TeamMultiLayerCardWall', () => {
     expect(receptionCell?.parentElement).toBe(planningCell?.parentElement);
   });
 
-  it('稀疏层级实例变多时回到整行展示', () => {
+  it('多实例层级独占整行，单实例层级按顺序两两并排', () => {
     render(
       <TeamMultiLayerCardWall
         layers={[
@@ -139,12 +140,50 @@ describe('TeamMultiLayerCardWall', () => {
     for (const card of receptionCards) {
       expect(card.closest('[data-compact-lane]')).toBeNull();
     }
-    // 执行层不在稀疏层级名单里，始终整行
-    expect(screen.getByLabelText('执行层 的对话窗口').closest('[data-compact-lane]')).toBeNull();
-    // 规划层仍是唯一的稀疏层 → 保留在并排容器里
+    // 规划层与执行层都是单实例 → 并排在同一行（即使中间没有 pm2，也保持层级顺序）
+    const planningCell = screen.getByLabelText('规划层 的对话窗口').closest('[data-compact-lane]');
+    const executorCell = screen.getByLabelText('执行层 的对话窗口').closest('[data-compact-lane]');
+    expect(planningCell).not.toBeNull();
+    expect(executorCell).not.toBeNull();
+    expect(planningCell?.parentElement).toBe(executorCell?.parentElement);
+    // 文档流顺序仍是 接待层 → 规划层 → 执行层
+    expect(isBefore(receptionCards[0]!, screen.getByLabelText('规划层 的对话窗口'))).toBe(true);
     expect(
-      screen.getByLabelText('规划层 的对话窗口').closest('[data-compact-lane]'),
-    ).not.toBeNull();
+      isBefore(
+        screen.getByLabelText('规划层 的对话窗口'),
+        screen.getByLabelText('执行层 的对话窗口'),
+      ),
+    ).toBe(true);
+  });
+
+  it('四个单实例层级排成两行两列，层级顺序不变', () => {
+    render(
+      <TeamMultiLayerCardWall
+        layers={[
+          makeInstance({ layer: 'executor', sessionIds: ['s-exec'] }),
+          makeInstance({ layer: 'reception', sessionIds: ['s-reception'] }),
+          makeInstance({ layer: 'pm2', sessionIds: ['s-pm2'] }),
+          makeInstance({ layer: 'pm1', sessionIds: ['s-pm1'] }),
+        ]}
+      />,
+    );
+
+    const reception = screen.getByLabelText('接待层 的对话窗口');
+    const planning = screen.getByLabelText('规划层 的对话窗口');
+    const control = screen.getByLabelText('管控层 的对话窗口');
+    const executor = screen.getByLabelText('执行层 的对话窗口');
+    const receptionCell = reception.closest('[data-compact-lane]');
+    const planningCell = planning.closest('[data-compact-lane]');
+    const controlCell = control.closest('[data-compact-lane]');
+    const executorCell = executor.closest('[data-compact-lane]');
+
+    // 第一行：接待层 | 规划层；第二行：管控层 | 执行层
+    expect(receptionCell?.parentElement).toBe(planningCell?.parentElement);
+    expect(controlCell?.parentElement).toBe(executorCell?.parentElement);
+    expect(receptionCell?.parentElement).not.toBe(controlCell?.parentElement);
+    expect(isBefore(reception, planning)).toBe(true);
+    expect(isBefore(planning, control)).toBe(true);
+    expect(isBefore(control, executor)).toBe(true);
   });
 
   it('并排后层级顺序不变：接待层仍在规划层之前', () => {
@@ -227,6 +266,58 @@ describe('TeamMultiLayerCardWall', () => {
     expect(screen.queryByTestId('md')).toBeNull();
   });
 
+  it('卡片副行不重复与实例名相同的层级名', () => {
+    render(
+      <TeamMultiLayerCardWall
+        layers={[
+          makeInstance({
+            layer: 'pm1',
+            sessionIds: ['s-pm1'],
+            messages: [assistantMessage('m-1', '拆任务')],
+          }),
+          makeInstance({
+            layer: 'executor',
+            sessionIds: ['s-exec'],
+            displayName: 'DevOps 工程师',
+            messages: [assistantMessage('m-2', '部署')],
+          }),
+        ]}
+      />,
+    );
+
+    // 未自定义名称的实例：实例名就是层级名，副行只留条数
+    expect(screen.getByText('1 条消息')).toBeTruthy();
+    expect(screen.queryByText('规划层 · 1 条消息')).toBeNull();
+    // 自定义角色名：副行补层级身份
+    expect(screen.getByText('执行层 · 1 条消息')).toBeTruthy();
+  });
+
+  it('非终态卡片直接展示状态文案，不只靠一个色点', () => {
+    render(
+      <TeamMultiLayerCardWall
+        layers={[
+          makeInstance({
+            layer: 'reception',
+            sessionIds: ['s-reception'],
+            isActive: true,
+            messages: [assistantMessage('m-1', '我在听')],
+          }),
+          makeInstance({
+            layer: 'executor',
+            sessionIds: ['s-exec'],
+            messages: [assistantMessage('m-2', '待命中')],
+          }),
+        ]}
+      />,
+    );
+
+    expect(screen.getByText('当前角色')).toBeTruthy();
+    expect(screen.getByText('已就绪')).toBeTruthy();
+    // 可访问性标签仍在色点上，既有按 label 查询的语义不变
+    expect(screen.getByLabelText('当前角色')).toBeTruthy();
+    expect(screen.getByLabelText('已就绪')).toBeTruthy();
+  });
+
   it('流式但尚无正文时用角色身份 typing 占位', () => {
     render(
       <TeamMultiLayerCardWall
@@ -241,6 +332,90 @@ describe('TeamMultiLayerCardWall', () => {
     );
 
     expect(screen.getByText('执行 正在思考')).toBeTruthy();
+  });
+
+  it('正在流式输出的子会话卡片排在同层终态卡片前面，并直接展示流式内容', () => {
+    render(
+      <TeamMultiLayerCardWall
+        layers={[
+          makeInstance({
+            layer: 'executor',
+            sessionIds: ['s-ended'],
+            displayName: '已结束执行',
+            lifecycle: 'completed',
+            messages: [{ ...assistantMessage('m-old', '旧任务完成'), createdAt: 9000 }],
+          }),
+          makeInstance({
+            layer: 'executor',
+            sessionIds: ['s-live'],
+            displayName: '流式执行',
+            lifecycle: 'running',
+            messages: [{ ...assistantMessage('m-1', '上一轮'), createdAt: 1000 }],
+            streamingMessage: {
+              id: 'streaming:s-live',
+              role: 'assistant',
+              content: '实时输出中',
+              createdAt: 2000,
+              status: 'streaming',
+            },
+          }),
+        ]}
+      />,
+    );
+
+    const liveCard = screen.getByLabelText('流式执行 的对话窗口');
+    const endedCard = screen.getByLabelText('已结束执行 的对话窗口');
+    expect(isBefore(liveCard, endedCard)).toBe(true);
+    expect(within(liveCard).getByText('正在生成')).toBeTruthy();
+    expect(within(liveCard).getByText('执行中')).toBeTruthy();
+    expect(within(liveCard).getByText('正在实时输出')).toBeTruthy();
+    expect(within(liveCard).getByText('实时输出中')).toBeTruthy();
+    expect(screen.getByText('1 个执行中')).toBeTruthy();
+  });
+
+  it('运行中但尚无流式 token 时展示运行中，而不是已就绪', () => {
+    render(
+      <TeamMultiLayerCardWall
+        layers={[
+          makeInstance({
+            layer: 'executor',
+            sessionIds: ['s-running'],
+            displayName: '运行中的执行',
+            lifecycle: 'running',
+            messages: [assistantMessage('m-1', '正在处理')],
+          }),
+        ]}
+      />,
+    );
+
+    const card = screen.getByLabelText('运行中的执行 的对话窗口');
+    expect(within(card).getByText('运行中')).toBeTruthy();
+    expect(within(card).getByText('执行中')).toBeTruthy();
+    expect(within(card).getByText('正在处理…')).toBeTruthy();
+  });
+
+  it('折叠态直接显示流式占位内容并标记正在生成', () => {
+    render(
+      <TeamMultiLayerCardWall
+        layers={[
+          makeInstance({
+            layer: 'executor',
+            sessionIds: ['s-exec'],
+            messages: [assistantMessage('m-1', '第一步已完成')],
+            streamingMessage: {
+              id: 'stream',
+              role: 'assistant',
+              content: '正在输出第二步',
+              status: 'streaming',
+            },
+          }),
+        ]}
+      />,
+    );
+
+    expect(screen.getByText('正在生成')).toBeTruthy();
+    expect(screen.getByText('正在输出第二步')).toBeTruthy();
+    expect(screen.queryByText('执行 正在思考')).toBeNull();
   });
 
   it('折叠态只渲染最新一条消息', () => {
@@ -421,6 +596,41 @@ describe('TeamMultiLayerCardWall', () => {
 
     expect(screen.getByLabelText('已失败')).toBeTruthy();
     expect(screen.getByText('依赖安装超时')).toBeTruthy();
+    // 短原因不出现「展开完整原因」
+    expect(screen.queryByRole('button', { name: '展开完整原因' })).toBeNull();
+  });
+
+  it('超长失败原因默认两行省略，可展开查看完整原因', () => {
+    const longReason =
+      'executor 层执行未产出可评审结果：缺少 submit_execute_result，且消息不够明确，无法作为验收依据；请补充结果后再继续派发。';
+
+    render(
+      <TeamMultiLayerCardWall
+        layers={[
+          makeInstance({
+            layer: 'executor',
+            sessionIds: ['s-exec'],
+            displayName: 'DevOps 工程师',
+            messages: [assistantMessage('m-1', '执行失败')],
+            lifecycle: 'failed',
+            endedAt: todayAt(9, 0),
+            failureReason: longReason,
+          }),
+        ]}
+      />,
+    );
+
+    expect(screen.getByText(longReason)).toBeTruthy();
+    const toggle = screen.getByRole('button', { name: '展开完整原因' });
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+
+    fireEvent.click(toggle);
+    const collapse = screen.getByRole('button', { name: '收起完整原因' });
+    expect(collapse.getAttribute('aria-expanded')).toBe('true');
+    expect(screen.getByText(longReason)).toBeTruthy();
+
+    fireEvent.click(collapse);
+    expect(screen.getByRole('button', { name: '展开完整原因' })).toBeTruthy();
   });
 
   it('已结束的实例不会因为残留流式消息而显示成正在生成', () => {

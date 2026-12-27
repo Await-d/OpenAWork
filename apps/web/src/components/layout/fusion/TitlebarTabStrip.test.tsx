@@ -5,6 +5,7 @@ import { MemoryRouter, useLocation } from 'react-router';
 import { TitlebarTabStrip } from './TitlebarTabStrip.js';
 import { useUIStateStore } from '../../../stores/ui/uiState.js';
 import { writeWorkspaceAlias } from '../../../utils/workspace-alias.js';
+import { resolveWorkspaceTone } from '../../../utils/workspace-tone.js';
 import { ACTIVE_TAB_SCROLL_MARGIN_PX } from './use-scroll-active-titlebar-tab.js';
 import {
   installTabScrollLayout,
@@ -24,12 +25,50 @@ const sessionFixtures = vi.hoisted(() => ({
   secondTitle: 'Chat 会话二',
   firstTurnStatus: null as 'completed' | 'cancelled' | 'error' | null,
   firstStateStatus: 'idle' as 'idle' | 'running' | 'paused',
+  firstWorkingDirectory: null as string | null,
+  firstSshConnectionId: null as string | null,
+  secondWorkingDirectory: null as string | null,
+  isLoadingSessions: undefined as boolean | undefined,
 }));
 
 const newSessionMock = vi.hoisted(() => vi.fn(async () => undefined));
 
+const teamSessionFixtures = vi.hoisted(() => ({
+  runtime: {} as Record<string, unknown> | null,
+  sessions: [
+    {
+      id: 'team-session-1',
+      title: '团队会话一',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+      stateStatus: 'idle',
+      workspacePath: '/home/await/project/OpenAWork' as string | null,
+      teamWorkspaceId: 'workspace-alpha',
+    },
+    {
+      id: 'team-session-2',
+      title: '团队会话二',
+      updatedAt: '2026-01-02T00:00:00.000Z',
+      stateStatus: 'running',
+      workspacePath: '/home/await/project/AILinkMarket' as string | null,
+      teamWorkspaceId: 'workspace-alpha',
+    },
+  ],
+}));
+
 vi.mock('@tauri-apps/api/window', () => ({
   getCurrentWindow: () => tauriWindowControls,
+}));
+
+vi.mock('../../../hooks/workspace/useTeamSidebarSessions.js', () => ({
+  useTeamSidebarSessions: () => ({
+    sessions: teamSessionFixtures.sessions,
+    workspaceGroups: [],
+    workspaces: [],
+    runtime: teamSessionFixtures.runtime,
+    loading: false,
+    error: null,
+    refresh: vi.fn(),
+  }),
 }));
 
 vi.mock('../../../hooks/workspace/useSessions.js', () => ({
@@ -41,8 +80,25 @@ vi.mock('../../../hooks/workspace/useSessions.js', () => ({
         workspacePath: null,
         state_status: sessionFixtures.firstStateStatus,
         last_turn_status: sessionFixtures.firstTurnStatus,
+        metadata_json: JSON.stringify({
+          ...(sessionFixtures.firstWorkingDirectory
+            ? { workingDirectory: sessionFixtures.firstWorkingDirectory }
+            : {}),
+          ...(sessionFixtures.firstSshConnectionId
+            ? { sshConnectionId: sessionFixtures.firstSshConnectionId }
+            : {}),
+        }),
       },
-      { id: 'chat-session-2', title: sessionFixtures.secondTitle, workspacePath: null },
+      {
+        id: 'chat-session-2',
+        title: sessionFixtures.secondTitle,
+        workspacePath: null,
+        metadata_json: JSON.stringify(
+          sessionFixtures.secondWorkingDirectory
+            ? { workingDirectory: sessionFixtures.secondWorkingDirectory }
+            : {},
+        ),
+      },
     ],
     groupedSessions: [],
     groupedSessionTrees: [],
@@ -62,6 +118,7 @@ vi.mock('../../../hooks/workspace/useSessions.js', () => ({
     newSession: newSessionMock,
     quickDeleteSession: vi.fn(),
     quickExportSession: vi.fn(),
+    isLoadingSessions: sessionFixtures.isLoadingSessions,
   }),
 }));
 
@@ -73,6 +130,12 @@ function resetUiState(): void {
     lastChatPath: null,
     selectedWorkspacePath: OPENAWORK_PATH,
     tabs: [],
+    teamTabs: [],
+    activeTeamTabId: null,
+    closedTeamSessionTabIds: [],
+    lastEvictedTab: null,
+    teamSelectSessionSignal: null,
+    resetToWelcomeSignal: null,
     workbenchLayoutMode: 'fusion',
   });
 }
@@ -228,6 +291,13 @@ beforeEach(() => {
   sessionFixtures.secondTitle = 'Chat 会话二';
   sessionFixtures.firstTurnStatus = null;
   sessionFixtures.firstStateStatus = 'idle';
+  sessionFixtures.firstWorkingDirectory = null;
+  sessionFixtures.firstSshConnectionId = null;
+  sessionFixtures.secondWorkingDirectory = null;
+  sessionFixtures.isLoadingSessions = undefined;
+  teamSessionFixtures.runtime = {};
+  teamSessionFixtures.sessions[0]!.workspacePath = '/home/await/project/OpenAWork';
+  teamSessionFixtures.sessions[1]!.workspacePath = '/home/await/project/AILinkMarket';
   newSessionMock.mockClear();
   tauriWindowControls.close.mockClear();
   tauriWindowControls.minimize.mockClear();
@@ -496,6 +566,71 @@ describe('TitlebarTabStrip', () => {
   });
 });
 
+describe('TitlebarTabStrip — Team 会话标签', () => {
+  it('进入 Team 会话路由后自动打开对应标签并展示在顶栏', () => {
+    renderTitlebar('/team/workspace-alpha?sessionId=team-session-1');
+
+    expect(screen.getByRole('tablist', { name: 'Team 会话标签' })).not.toBeNull();
+    expect(screen.getByText('团队会话一')).not.toBeNull();
+    expect(screen.queryByRole('tablist', { name: 'Chat 会话标签' })).toBeNull();
+    expect(useUIStateStore.getState().activeTeamTabId).toBe(
+      useUIStateStore.getState().teamTabs[0]?.id,
+    );
+  });
+
+  it('点击 Team 会话标签切换到对应会话路由', () => {
+    useUIStateStore.getState().addTeamSessionTab('team-session-2', '团队会话二', 'workspace-alpha');
+
+    renderTitlebar('/team/workspace-alpha?sessionId=team-session-1');
+    expect(screen.getByText('团队会话二')).not.toBeNull();
+
+    fireEvent.click(screen.getByText('团队会话二'));
+
+    expect(screen.getByTestId('location-probe').textContent).toBe(
+      '/team/workspace-alpha?sessionId=team-session-2',
+    );
+    // TeamPageV2 在活跃态下不靠 URL 反向覆盖选中态，必须通过全局信号联动切会话。
+    expect(useUIStateStore.getState().teamSelectSessionSignal).toMatchObject({
+      teamWorkspaceId: 'workspace-alpha',
+      sessionId: 'team-session-2',
+    });
+  });
+
+  it('关闭激活的 Team 标签后跳到剩余标签，不会把已关闭标签重建回来', async () => {
+    useUIStateStore.getState().addTeamSessionTab('team-session-2', '团队会话二', 'workspace-alpha');
+
+    renderTitlebar('/team/workspace-alpha?sessionId=team-session-1');
+
+    const activeTab = screen.getByText('团队会话一').closest('[role="tab"]');
+    const closeButton = activeTab?.querySelector('button[aria-label="关闭标签"]');
+    expect(closeButton).not.toBeNull();
+    fireEvent.click(closeButton!);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('location-probe').textContent).toBe(
+        '/team/workspace-alpha?sessionId=team-session-2',
+      );
+    });
+    expect(useUIStateStore.getState().teamTabs.map((tab) => tab.sessionId)).toEqual([
+      'team-session-2',
+    ]);
+  });
+
+  it('关闭全部 Team 标签后回到 /team', async () => {
+    useUIStateStore.getState().addTeamSessionTab('team-session-1', '团队会话一', 'workspace-alpha');
+
+    renderTitlebar('/team/workspace-alpha?sessionId=team-session-1');
+
+    fireEvent.contextMenu(screen.getByText('团队会话一'));
+    fireEvent.click(screen.getByRole('menuitem', { name: '关闭全部标签' }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('location-probe').textContent).toBe('/team');
+    });
+    expect(useUIStateStore.getState().teamTabs).toHaveLength(0);
+  });
+});
+
 describe('TitlebarTabStrip — 标签标题跟随会话数据', () => {
   it('非激活标签的标题随会话列表刷新，而不是停在创建时', () => {
     useUIStateStore.getState().addSessionTab('chat-session-1', '会话 chat-ses');
@@ -545,5 +680,249 @@ describe('TitlebarTabStrip — 标签状态与会话列表同源', () => {
     renderTitlebar('/chat/chat-session-1');
 
     expect(screen.getByLabelText('已固定 · 运行中')).not.toBeNull();
+  });
+});
+
+describe('TitlebarTabStrip — 标签工作区标识', () => {
+  it('大屏（≥1180）在标题后渲染「色点 + 工作区短名」', () => {
+    const restoreMatchMedia = installMatchMedia(1280);
+    sessionFixtures.firstWorkingDirectory = OPENAWORK_PATH;
+
+    try {
+      useUIStateStore.getState().addSessionTab('chat-session-1', 'Chat 会话一');
+
+      const { container } = renderTitlebar('/chat/chat-session-1');
+
+      const tab = screen.getByText('Chat 会话一').closest('[role="tab"]');
+      expect(tab?.getAttribute('data-workspace-layout')).toBe('inline');
+      expect(tab?.querySelector('.titlebar-tab-strip__tab-ws-name')?.textContent).toBe('OpenAWork');
+      expect(tab?.querySelector('.titlebar-tab-strip__tab-ws-dot')).not.toBeNull();
+      expect(tab?.getAttribute('data-workspace-tone')).toBe(
+        String(resolveWorkspaceTone(OPENAWORK_PATH)),
+      );
+      expect(
+        container.querySelector('.titlebar-tab-strip')?.getAttribute('data-workspace-layout'),
+      ).toBe('inline');
+    } finally {
+      restoreMatchMedia();
+    }
+  });
+
+  it('小屏（≤1179）把工作区名放到标题下方的第二行（stacked）', () => {
+    const restoreMatchMedia = installMatchMedia(640);
+    sessionFixtures.firstWorkingDirectory = OPENAWORK_PATH;
+
+    try {
+      useUIStateStore.getState().addSessionTab('chat-session-1', 'Chat 会话一');
+
+      const { container } = renderTitlebar('/chat/chat-session-1');
+
+      const tab = screen.getByText('Chat 会话一').closest('[role="tab"]');
+      expect(tab?.getAttribute('data-workspace-layout')).toBe('stacked');
+      expect(tab?.querySelector('.titlebar-tab-strip__tab-ws')).toBeNull();
+      expect(tab?.querySelector('.titlebar-tab-strip__tab-ws-line-name')?.textContent).toBe(
+        'OpenAWork',
+      );
+      expect(tab?.querySelector('.titlebar-tab-strip__tab-body')).not.toBeNull();
+      expect(tab?.getAttribute('title')).toContain('工作区：OpenAWork');
+      expect(
+        container.querySelector('.titlebar-tab-strip')?.getAttribute('data-workspace-layout'),
+      ).toBe('stacked');
+    } finally {
+      restoreMatchMedia();
+    }
+  });
+
+  it('SSH 远端工作区：大屏带 SSH 微标，小屏副行显示 SSH 前缀', () => {
+    sessionFixtures.firstWorkingDirectory = '/srv/www/shop';
+    sessionFixtures.firstSshConnectionId = 'ssh-conn-1';
+    useUIStateStore.getState().addSessionTab('chat-session-1', 'Chat 会话一');
+
+    const desktopMedia = installMatchMedia(1280);
+    try {
+      renderTitlebar('/chat/chat-session-1');
+
+      const tab = screen.getByText('Chat 会话一').closest('[role="tab"]');
+      expect(tab?.querySelector('.titlebar-tab-strip__tab-ws-host')?.textContent).toBe('SSH');
+      expect(tab?.querySelector('.titlebar-tab-strip__tab-ws-name')?.textContent).toBe('shop');
+      expect(tab?.getAttribute('data-workspace-tone')).toBe(
+        String(resolveWorkspaceTone(`ssh-conn-1\u0000/srv/www/shop`)),
+      );
+    } finally {
+      desktopMedia();
+    }
+
+    cleanup();
+    const mobileMedia = installMatchMedia(640);
+    try {
+      renderTitlebar('/chat/chat-session-1');
+
+      const tab = screen.getByText('Chat 会话一').closest('[role="tab"]');
+      const wsLine = tab?.querySelector('.titlebar-tab-strip__tab-ws-line');
+      expect(wsLine?.className).toContain('titlebar-tab-strip__tab-ws-line--ssh');
+      expect(wsLine?.textContent).toBe('SSH · shop');
+    } finally {
+      mobileMedia();
+    }
+  });
+
+  it('未绑定工作区的会话：大屏显示「未绑定」，小屏副行显示「未绑定工作区」', () => {
+    useUIStateStore.getState().addSessionTab('chat-session-1', 'Chat 会话一');
+
+    const desktopMedia = installMatchMedia(1280);
+    try {
+      renderTitlebar('/chat/chat-session-1');
+
+      const tab = screen.getByText('Chat 会话一').closest('[role="tab"]');
+      expect(tab?.querySelector('.titlebar-tab-strip__tab-ws--unbound')).not.toBeNull();
+      expect(tab?.querySelector('.titlebar-tab-strip__tab-ws-name')?.textContent).toBe('未绑定');
+      expect(tab?.getAttribute('data-workspace-tone')).toBeNull();
+    } finally {
+      desktopMedia();
+    }
+
+    cleanup();
+    const mobileMedia = installMatchMedia(640);
+    try {
+      renderTitlebar('/chat/chat-session-1');
+
+      const tab = screen.getByText('Chat 会话一').closest('[role="tab"]');
+      expect(tab?.querySelector('.titlebar-tab-strip__tab-ws-line--unbound')?.textContent).toBe(
+        '未绑定工作区',
+      );
+    } finally {
+      mobileMedia();
+    }
+  });
+
+  it('工作区别名优先于路径末段', () => {
+    sessionFixtures.firstWorkingDirectory = OPENAWORK_PATH;
+    writeWorkspaceAlias(OPENAWORK_PATH, '主站前端');
+    useUIStateStore.getState().addSessionTab('chat-session-1', 'Chat 会话一');
+
+    renderTitlebar('/chat/chat-session-1');
+
+    const tab = screen.getByText('Chat 会话一').closest('[role="tab"]');
+    expect(tab?.querySelector('.titlebar-tab-strip__tab-ws-name')?.textContent).toBe('主站前端');
+  });
+
+  it('工作区别名在渲染后重命名时实时刷新到标签', () => {
+    sessionFixtures.firstWorkingDirectory = OPENAWORK_PATH;
+    useUIStateStore.getState().addSessionTab('chat-session-1', 'Chat 会话一');
+
+    renderTitlebar('/chat/chat-session-1');
+
+    const tab = () => screen.getByText('Chat 会话一').closest('[role="tab"]');
+    expect(tab()?.querySelector('.titlebar-tab-strip__tab-ws-name')?.textContent).toBe('OpenAWork');
+
+    act(() => {
+      writeWorkspaceAlias(OPENAWORK_PATH, '主站前端');
+    });
+
+    expect(tab()?.querySelector('.titlebar-tab-strip__tab-ws-name')?.textContent).toBe('主站前端');
+  });
+
+  it('会话列表尚未加载完成时不渲染工作区段（不闪一下「未绑定」）', () => {
+    sessionFixtures.isLoadingSessions = true;
+    useUIStateStore.getState().addSessionTab('chat-session-1', 'Chat 会话一');
+
+    renderTitlebar('/chat/chat-session-1');
+
+    const tab = screen.getByText('Chat 会话一').closest('[role="tab"]');
+    expect(tab?.getAttribute('data-has-workspace')).toBeNull();
+    expect(tab?.querySelector('.titlebar-tab-strip__tab-ws')).toBeNull();
+    expect(tab?.getAttribute('title')).toBe('Chat 会话一');
+  });
+
+  it('草稿标签绑定了工作区时同样展示工作区名', () => {
+    useUIStateStore.getState().addDraftTab(OPENAWORK_PATH);
+
+    renderTitlebar('/chat');
+
+    const tab = screen.getByText('新会话').closest('[role="tab"]');
+    expect(tab?.querySelector('.titlebar-tab-strip__tab-ws-name')?.textContent).toBe('OpenAWork');
+  });
+});
+
+describe('TitlebarTabStrip — Team 标签工作区标识', () => {
+  it('大屏（≥1180）在标题后渲染「色点 + 工作区短名」', () => {
+    const restoreMatchMedia = installMatchMedia(1280);
+    try {
+      renderTitlebar('/team/workspace-alpha?sessionId=team-session-1');
+
+      const tab = screen.getByText('团队会话一').closest('[role="tab"]');
+      expect(tab?.getAttribute('data-workspace-layout')).toBe('inline');
+      expect(tab?.querySelector('.titlebar-tab-strip__tab-ws-name')?.textContent).toBe('OpenAWork');
+      expect(tab?.querySelector('.titlebar-tab-strip__tab-ws-dot')).not.toBeNull();
+      expect(tab?.getAttribute('data-workspace-tone')).toBe(
+        String(resolveWorkspaceTone('/home/await/project/OpenAWork')),
+      );
+    } finally {
+      restoreMatchMedia();
+    }
+  });
+
+  it('小屏（≤1179）把工作区名放到标题下方的第二行（stacked）', () => {
+    const restoreMatchMedia = installMatchMedia(640);
+    try {
+      renderTitlebar('/team/workspace-alpha?sessionId=team-session-1');
+
+      const tab = screen.getByText('团队会话一').closest('[role="tab"]');
+      expect(tab?.getAttribute('data-workspace-layout')).toBe('stacked');
+      expect(tab?.querySelector('.titlebar-tab-strip__tab-ws')).toBeNull();
+      expect(tab?.querySelector('.titlebar-tab-strip__tab-ws-line-name')?.textContent).toBe(
+        'OpenAWork',
+      );
+      expect(
+        document.querySelector('.titlebar-tab-strip')?.getAttribute('data-workspace-layout'),
+      ).toBe('stacked');
+    } finally {
+      restoreMatchMedia();
+    }
+  });
+
+  it('多个团队会话分别展示各自的工作目录', () => {
+    useUIStateStore.getState().addTeamSessionTab('team-session-2', '团队会话二', 'workspace-alpha');
+
+    renderTitlebar('/team/workspace-alpha?sessionId=team-session-1');
+
+    const first = screen.getByText('团队会话一').closest('[role="tab"]');
+    const second = screen.getByText('团队会话二').closest('[role="tab"]');
+    expect(first?.querySelector('.titlebar-tab-strip__tab-ws-name')?.textContent).toBe('OpenAWork');
+    expect(second?.querySelector('.titlebar-tab-strip__tab-ws-name')?.textContent).toBe(
+      'AILinkMarket',
+    );
+    expect(second?.getAttribute('data-workspace-tone')).toBe(
+      String(resolveWorkspaceTone('/home/await/project/AILinkMarket')),
+    );
+  });
+
+  it('未绑定工作区的团队会话显示「未绑定」', () => {
+    teamSessionFixtures.sessions[0]!.workspacePath = null;
+
+    renderTitlebar('/team/workspace-alpha?sessionId=team-session-1');
+
+    const tab = screen.getByText('团队会话一').closest('[role="tab"]');
+    expect(tab?.querySelector('.titlebar-tab-strip__tab-ws--unbound')).not.toBeNull();
+    expect(tab?.querySelector('.titlebar-tab-strip__tab-ws-name')?.textContent).toBe('未绑定');
+  });
+
+  it('团队运行时尚未加载完成时不渲染工作区段', () => {
+    teamSessionFixtures.runtime = null;
+
+    renderTitlebar('/team/workspace-alpha?sessionId=team-session-1');
+
+    const tab = screen.getByText('团队会话一').closest('[role="tab"]');
+    expect(tab?.getAttribute('data-has-workspace')).toBeNull();
+    expect(tab?.querySelector('.titlebar-tab-strip__tab-ws')).toBeNull();
+  });
+
+  it('工作区别名在 Team 标签上同样生效', () => {
+    writeWorkspaceAlias('/home/await/project/OpenAWork', '主站前端');
+
+    renderTitlebar('/team/workspace-alpha?sessionId=team-session-1');
+
+    const tab = screen.getByText('团队会话一').closest('[role="tab"]');
+    expect(tab?.querySelector('.titlebar-tab-strip__tab-ws-name')?.textContent).toBe('主站前端');
   });
 });

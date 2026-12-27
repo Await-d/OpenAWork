@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { readFileSync } from 'node:fs';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -103,6 +104,17 @@ vi.mock('../../../../../components/common/modal/WorkspacePickerModal.js', () => 
 }));
 
 import { NewTeamWorkspaceModal } from './NewTeamWorkspaceModal.js';
+import formSource from './NewTeamWorkspaceForm.tsx?raw';
+import heroSource from './NewTeamWorkspaceHero.tsx?raw';
+
+/**
+ * vitest 的 `css: false` 会把 `.css?raw` 也替换成空串，因此直读源文本
+ * （cwd = apps/web）。
+ */
+const modalCss = readFileSync(
+  `${process.cwd()}/src/pages/team/runtime/shell/modals/new-team-workspace-modal.css`,
+  'utf8',
+);
 
 afterEach(() => {
   cleanup();
@@ -149,5 +161,26 @@ describe('NewTeamWorkspaceModal', () => {
 
     expect(onCreated).toHaveBeenCalledWith('workspace-1');
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('Given mobile viewport rules When rendering Then modal exposes responsive hooks for single-column sticky actions', () => {
+    render(<NewTeamWorkspaceModal onClose={vi.fn()} />);
+
+    const dialog = screen.getByRole('dialog');
+    expect(dialog.getAttribute('data-team-workspace-modal')).toBe('true');
+    expect(dialog.querySelector('[data-team-workspace-modal-form]')).toBeTruthy();
+    expect(dialog.querySelector('[data-team-workspace-modal-actions]')).toBeTruthy();
+    expect(dialog.querySelector('[data-team-workspace-modal-hero]')).toBeTruthy();
+
+    expect(heroSource).toContain('data-team-workspace-modal-hero="true"');
+    expect(formSource).toContain('data-team-workspace-modal-form="true"');
+    expect(formSource).toContain('data-team-workspace-modal-actions="true"');
+
+    expect(modalCss).toContain('@media (max-width: 640px)');
+    expect(modalCss).toContain('[data-team-workspace-modal-hero]');
+    expect(modalCss).toContain('display: none !important;');
+    expect(modalCss).toContain('position: sticky !important;');
+    expect(modalCss).toContain('max-height: calc(100dvh - 24px) !important;');
+    expect(modalCss).toContain('font-size: 16px !important;');
   });
 });

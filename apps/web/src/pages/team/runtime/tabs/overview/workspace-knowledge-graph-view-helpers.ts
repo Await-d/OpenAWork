@@ -13,6 +13,7 @@ import type {
 import type { KnowledgeGraphLabelDensity } from './graph/knowledge-graph-canvas.js';
 import {
   MAX_KNOWLEDGE_VALUE_LENGTH,
+  PHASE_LABELS,
   ROLE_LAYER_LABELS,
 } from './graph/knowledge-graph-constants.js';
 import type { LocalGraphDepth } from './workspace-knowledge-graph-toolbar.js';
@@ -116,4 +117,45 @@ export function persistedCountLabel(
   return visibleCount === totalCount && !truncated
     ? `${visibleCount}`
     : `${visibleCount} / 全图 ${totalLabel}`;
+}
+
+export function memoryTypeLabel(type: GraphMemoryType): string {
+  switch (type) {
+    case 'instruction':
+      return '规则';
+    case 'project_context':
+      return '项目上下文';
+    case 'learned_pattern':
+      return '经验';
+    case 'preference':
+      return '偏好';
+    case 'fact':
+      return '事实';
+  }
+}
+
+export function nodeKindLabel(node: GraphNode): string {
+  switch (node.kind) {
+    case 'workspace':
+      return '工作区';
+    case 'category':
+      return '分类';
+    case 'architecture':
+      return '架构';
+    case 'constitution':
+      return '团队规则';
+    case 'memory':
+      return '记忆';
+    case 'knowledge':
+      return '知识';
+    case 'artifact':
+      return '产物';
+  }
+}
+
+export function phaseLabel(phase: string | null): string {
+  if (!phase) {
+    return '产物';
+  }
+  return PHASE_LABELS[phase as keyof typeof PHASE_LABELS] ?? phase;
 }

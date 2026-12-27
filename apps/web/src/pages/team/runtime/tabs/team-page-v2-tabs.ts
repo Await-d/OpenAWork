@@ -17,7 +17,7 @@ import type { MiddleTabKey } from './MiddleTabRouter.js';
 import type { TeamTabIconName } from './team-tab-icons.js';
 
 export type PrimaryTabKey =
-  'overview' | 'files' | 'conversation' | 'tasks' | 'metrics' | 'governance';
+  'overview' | 'files' | 'conversation' | 'canvas' | 'tasks' | 'metrics' | 'governance';
 
 export interface SubTabDef {
   key: MiddleTabKey;
@@ -47,7 +47,11 @@ export const PRIMARY_TABS: ReadonlyArray<PrimaryTabDef> = [
     key: 'files',
     label: '文件',
     icon: 'files',
-    children: [{ key: 'files', label: '工作区文件', icon: 'files' }],
+    children: [
+      { key: 'files', label: '工作区文件', icon: 'files' },
+      { key: 'file-changes', label: '变更', icon: 'review' },
+      { key: 'source-control', label: '源代码', icon: 'source-control' },
+    ],
   },
   {
     key: 'conversation',
@@ -59,6 +63,12 @@ export const PRIMARY_TABS: ReadonlyArray<PrimaryTabDef> = [
       { key: 'layered', label: '历史层级', icon: 'layered' },
       { key: 'messages', label: '消息', icon: 'messages' },
     ],
+  },
+  {
+    key: 'canvas',
+    label: '画布',
+    icon: 'canvas',
+    children: [{ key: 'workflow-canvas', label: '工作流画布', icon: 'canvas' }],
   },
   {
     key: 'tasks',

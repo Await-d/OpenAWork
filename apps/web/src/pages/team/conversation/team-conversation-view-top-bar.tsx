@@ -26,6 +26,13 @@ export interface TeamConversationViewTopBarProps {
   activePendingPermissionCount: number;
   clarificationPendingCount: number;
   classicWorkbench: boolean;
+  /** 紧凑嵌入（画布右侧对话面板）：隐藏单栏 / 分层并排切换，只保留主对话。 */
+  compact?: boolean;
+  /**
+   * 紧凑当前状态卡：只保留单行状态，隐藏原因 / 下一步 / 阶段进度。
+   * 工作流画布已接管失败与动态详情时由外层开启，避免顶部卡与底部画布重复占位。
+   */
+  compactCurrentState?: boolean;
   /** 当前步骤 / 卡点聚合（由 `<TeamConversationView/>` 计算）。 */
   currentState?: TeamCurrentState | null;
   diagnostics: TeamRuntimeDiagnostics | undefined;
@@ -46,6 +53,8 @@ export function TeamConversationViewTopBar({
   activePendingPermissionCount,
   clarificationPendingCount,
   classicWorkbench,
+  compact = false,
+  compactCurrentState = false,
   currentState,
   diagnostics,
   dualDisabled,
@@ -66,22 +75,26 @@ export function TeamConversationViewTopBar({
 
   const blockedState = isTeamCurrentStateBlocked(currentState) ? currentState! : null;
 
-  const rightSlot = (
-    <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-      <TeamPendingInteractionChip
-        pendingPermissionCount={activePendingPermissionCount}
-        pendingClarificationCount={clarificationPendingCount}
-        onClick={onFocusPendingInteraction}
-      />
-      <TeamViewModeToggle
-        viewMode={viewMode}
-        multiLayerMode={multiLayerMode}
-        dualDisabled={dualDisabled}
-        onViewModeChange={onViewModeChange}
-        onMultiLayerModeChange={onMultiLayerModeChange}
-      />
-    </div>
-  );
+  const hasPendingInteraction = activePendingPermissionCount > 0 || clarificationPendingCount > 0;
+  const rightSlot =
+    hasPendingInteraction || !compact ? (
+      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+        <TeamPendingInteractionChip
+          pendingPermissionCount={activePendingPermissionCount}
+          pendingClarificationCount={clarificationPendingCount}
+          onClick={onFocusPendingInteraction}
+        />
+        {compact ? null : (
+          <TeamViewModeToggle
+            viewMode={viewMode}
+            multiLayerMode={multiLayerMode}
+            dualDisabled={dualDisabled}
+            onViewModeChange={onViewModeChange}
+            onMultiLayerModeChange={onMultiLayerModeChange}
+          />
+        )}
+      </div>
+    ) : null;
 
   if (topBar) {
     return topBar;
@@ -94,6 +107,7 @@ export function TeamConversationViewTopBar({
           state={blockedState}
           rightSlot={rightSlot}
           onFocusPendingInteraction={onFocusPendingInteraction}
+          compact={compactCurrentState}
         />
       );
     }
@@ -119,6 +133,7 @@ export function TeamConversationViewTopBar({
         <TeamCurrentStateCard
           state={blockedState}
           onFocusPendingInteraction={onFocusPendingInteraction}
+          compact={compactCurrentState}
         />
       ) : null}
     </>

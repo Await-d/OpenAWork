@@ -377,4 +377,36 @@ describe('ReviewMergedTab', () => {
       );
     });
   });
+
+  it('规划阶段失败时，评审页也展示失败原因与重试入口', async () => {
+    state.bySessionId = new Map([
+      [
+        'session-reception',
+        [
+          {
+            ...createReceptionToPm1Handoff(),
+            id: 'handoff-failed',
+            state: 'failed' as const,
+            failureReason: 'planning-generation-failed: 生成超时；需要用户介入',
+            recoverableFailure: true,
+            updatedAt: '2026-06-03T10:00:00.000Z',
+          },
+        ],
+      ],
+    ]);
+
+    render(<ReviewMergedTab selectedTeam={null} selectedTeamId="session-reception" />);
+
+    expect(screen.getByTestId('team-tab-failure-summary')).toBeTruthy();
+    expect(screen.getByText('生成超时')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: '重试失败任务 handoff-failed' }));
+
+    await waitFor(() => {
+      expect(mockRuntimeReferenceData.runRuntimeAlertRemediation).toHaveBeenCalledWith(
+        'handoff-failure',
+        { handoffId: 'handoff-failed', sessionId: 'session-reception' },
+      );
+    });
+  });
 });

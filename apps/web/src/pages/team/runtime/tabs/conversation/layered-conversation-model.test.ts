@@ -87,6 +87,22 @@ describe('layered-conversation-model', () => {
     expect(filterLayerConversationRows(rows, 'pm1').map((row) => row.sessionId)).toEqual(['pm1']);
   });
 
+  it('会话标题是 UUID 或等于 sessionId 时回退为「层级会话」，不直接露 ID', () => {
+    const pm1Id = '1754d7db-5315-40f4-bb50-c20eb60d2262';
+    const rows = buildLayerConversationRows({
+      handoffs: [],
+      nodes: [],
+      selectedSessionId: 'root',
+      sessions: [
+        { ...session('root', null, 'reception'), title: '团队会话 A' },
+        { ...session(pm1Id, 'root', 'pm1'), title: pm1Id },
+      ],
+    });
+
+    expect(rows.find((row) => row.sessionId === 'root')?.title).toBe('团队会话 A');
+    expect(rows.find((row) => row.sessionId === pm1Id)?.title).toBe('规划会话');
+  });
+
   it('runtime 快照缺少父级时，使用 layer node 父级关系回溯根会话', () => {
     const sessions = [
       session('root', null, 'reception'),

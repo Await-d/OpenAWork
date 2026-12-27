@@ -88,6 +88,29 @@ describe('useTeamSessionListRuntimeState', () => {
     });
   });
 
+  it('基础快照已报 paused 时，本地缓存的 running 不得把暂停态压回运行中', async () => {
+    const { result, rerender } = renderHook(
+      ({ groups }: { groups: AgentTeamsWorkspaceGroup[] }) =>
+        useTeamSessionListRuntimeState(groups),
+      { initialProps: { groups: createWorkspaceGroups('running', '运行中') } },
+    );
+
+    publishSessionRunState('session-root', 'running');
+    await waitFor(() => {
+      expect(result.current.effectiveWorkspaceGroups[0]?.sessions[0]?.status).toBe('running');
+    });
+
+    // pause-all 把 session.paused 置 1（快照 -> paused），而会话的 state_status 仍是
+    // running；通知通道同步过来的本地覆盖仍记着 running。
+    rerender({ groups: createWorkspaceGroups('paused', '已暂停') });
+
+    await waitFor(() => {
+      const session = result.current.effectiveWorkspaceGroups[0]?.sessions[0];
+      expect(session?.status).toBe('paused');
+      expect(session?.subtitle).toBe('已暂停');
+    });
+  });
+
   it('快照刷新时服务端已报 running，则陈旧的本地 idle 被剪掉（会话被网关侧接手）', async () => {
     // 缺陷现场：本端这一侧的流结束 → publish idle；网关的待发队列 auto-run 紧接着
     // 起了下一轮。本地那条 idle 若不剪掉，会把服务端的 running 永久压成「已停止」，

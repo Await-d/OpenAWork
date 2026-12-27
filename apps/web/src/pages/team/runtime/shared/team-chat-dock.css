@@ -1,0 +1,168 @@
+/* ──────────────────────────────────────────────────────────────────────
+ * team-chat-dock · 视图内对话面板样式（画布视图 / 3D 视图共用）
+ *
+ * 停靠：作为视图根节点的右侧 flex 子项，挤压主视图；
+ * 浮层：根节点带 `data-chat-layout="overlay"` 时改为右侧浮层覆盖主视图。
+ * 颜色沿用应用主题 token（--bg-* / --fg-* / --border-*），与画布视图一致。
+ * ────────────────────────────────────────────────────────────────────── */
+
+.team-chat-dock[hidden] {
+  display: none;
+}
+
+.team-chat-dock {
+  position: relative;
+  width: 520px;
+  max-width: 100%;
+  flex: 0 0 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  border-left: 1px solid var(--border-subtle);
+  background: color-mix(in srgb, var(--bg-base) 72%, var(--bg-raised));
+  color: var(--fg-default);
+  z-index: 5;
+}
+
+.team-chat-dock__resizer {
+  position: relative;
+  flex: 0 0 8px;
+  margin: 0 -4px;
+  z-index: 40;
+  cursor: col-resize;
+  touch-action: none;
+  outline: none;
+}
+
+.team-chat-dock__resizer::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 3px;
+  width: 2px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--border-default) 70%, transparent);
+  transition: background 120ms ease;
+}
+
+.team-chat-dock__resizer:hover::after,
+.team-chat-dock__resizer:focus-visible::after,
+.team-chat-dock__resizer.is-dragging::after {
+  background: var(--accent);
+}
+
+[data-chat-layout='overlay'] .team-chat-dock__resizer {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  right: calc(var(--team-chat-width, 520px) - 4px);
+  width: 8px;
+  margin: 0;
+}
+
+.team-chat-dock__head {
+  flex-shrink: 0;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 10px 9px 14px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: color-mix(in srgb, var(--bg-raised) 70%, transparent);
+}
+
+.team-chat-dock__eyebrow {
+  margin: 0 0 2px;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.12em;
+  color: var(--fg-subtle);
+}
+
+.team-chat-dock__title {
+  margin: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 14px;
+  font-weight: 800;
+  color: var(--fg-strong);
+}
+
+.team-chat-dock__title span {
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--fg-muted);
+}
+
+.team-chat-dock__collapse {
+  width: 28px;
+  height: 28px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--fg-muted);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  transition:
+    background 120ms ease,
+    color 120ms ease,
+    border-color 120ms ease;
+}
+
+.team-chat-dock__collapse:hover {
+  color: var(--fg-strong);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  border-color: var(--border-subtle);
+}
+
+.team-chat-dock__body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.team-chat-dock .chat-message-row {
+  gap: 10px;
+  padding: 8px 0;
+}
+
+.team-chat-dock .chat-message-group {
+  gap: 4px;
+}
+
+.team-chat-dock .chat-message-content[data-role='assistant'],
+.team-chat-dock .chat-message-content[data-role='user'] {
+  font-size: 13.5px;
+  line-height: 1.78;
+}
+
+.team-chat-dock .chat-markdown {
+  gap: 8px;
+}
+
+.team-chat-dock .chat-markdown-fold-container[data-expanded='false'] .chat-markdown-fold-body {
+  max-height: 36vh;
+}
+
+/* 根节点宽度不足时（由 useTeamChatDock 写入 data-chat-layout），面板转为右侧浮层。 */
+[data-chat-layout='overlay'] .team-chat-dock {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  max-width: calc(100% - 16px);
+  z-index: 30;
+  border: 1px solid var(--border-default);
+  border-radius: 16px 0 0 16px;
+  box-shadow: var(--shadow-lg);
+  overflow: hidden;
+  background: color-mix(in srgb, var(--bg-base) 94%, var(--bg-raised));
+}

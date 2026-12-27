@@ -275,6 +275,14 @@
   animation: team-conv-pulse-dot 1.6s ease-in-out infinite;
 }
 
+@media (prefers-reduced-motion: reduce) {
+  .team-conv-badge--pulse::before,
+  .team-conv-flow-node[data-active='true'] .team-conv-flow-node__circle,
+  .team-conv-flow-edge[data-active='true'] .team-conv-flow-edge__track {
+    animation: none;
+  }
+}
+
 @keyframes team-conv-pulse-dot {
   0%,
   100% {
@@ -346,6 +354,28 @@
   flex-wrap: wrap;
   flex-shrink: 0;
   padding: 2px 0;
+}
+
+/* 头部内联过滤条：范围标题 / 聚焦 chips / 统计胶囊收进同一行，窄屏自动折行。 */
+.team-conv-panel-header--with-filters {
+  align-items: center;
+  flex-wrap: wrap;
+  row-gap: 6px;
+}
+
+.team-conv-panel-header--with-filters .team-conv-panel-header__title-group {
+  flex: 0 1 auto;
+}
+
+.team-conv-panel-header--with-filters .team-conv-panel-header__actions {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.team-conv-filter-bar--inline {
+  flex: 1 1 320px;
+  min-width: 0;
+  padding: 0;
 }
 
 .team-conv-filter-btn {

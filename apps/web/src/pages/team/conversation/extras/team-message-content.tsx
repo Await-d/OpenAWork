@@ -4,7 +4,10 @@ import type { ChatMessage } from '../../../../components/conversation-runtime/me
 import { buildTeamAssistantPresentation } from './team-assistant-presentation.js';
 import { IncidentReadableCard, tryParseIncidentJson } from './incident-readable-card.js';
 import { TeamRuntimeNoticeCard } from './TeamRuntimeNoticeCard.js';
-import { parseTeamRuntimeNotice } from './team-runtime-notice.js';
+import {
+  parseTeamRuntimeNotice,
+  parseTeamRuntimeNoticeFromMessage,
+} from './team-runtime-notice.js';
 
 const JSON_PREFERRED_KEYS = [
   'summary',
@@ -98,7 +101,7 @@ export function TeamMessageBody({
   // 运行时提示消息直接用原始 content 解析（不走 buildTeamAssistantPresentation 的
   // 「删掉下一步」拆分，否则卡片会丢掉下一步段）。
   if (message.role === 'assistant') {
-    const notice = parseTeamRuntimeNotice(message.content);
+    const notice = parseTeamRuntimeNoticeFromMessage(message);
     if (notice) {
       return <TeamRuntimeNoticeCard notice={notice} />;
     }

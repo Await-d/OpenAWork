@@ -8,7 +8,6 @@
  * 这里 re-export 以保持既有导入路径不变。
  */
 
-import type { GraphEdgeKind, GraphRoleLayer } from '../../../data/build-knowledge-graph.js';
 import { PHASE_LABELS, PHASE_ORDER, phaseRank } from './knowledge-graph-constants.js';
 import { containsEdgeCurveOffset, containsEdgeQuietFactor } from './knowledge-graph-edges.js';
 import type { GraphEdgeModel, GraphNodeModel } from './knowledge-graph-model.js';
@@ -16,7 +15,9 @@ import {
   depthMixAmount,
   mixColorToward,
   relativeLuminance,
+  resolveEdgeColor,
   resolveGroupSurfaceColor,
+  resolveNodeColor,
   type GraphColorMode,
   type GraphPalette,
 } from './knowledge-graph-palette.js';
@@ -26,8 +27,10 @@ export { containsEdgeCurveOffset, containsEdgeQuietFactor };
 export {
   depthMixAmount,
   mixColorToward,
+  resolveEdgeColor,
   resolveGraphPalette,
   resolveGroupSurfaceColor,
+  resolveNodeColor,
 } from './knowledge-graph-palette.js';
 
 const DIM_OPACITY = 0.18;
@@ -130,82 +133,21 @@ const CONTAINS_STROKE_OPACITY = 0.5;
 const CONTAINS_FOCUS_STROKE_OPACITY = 0.85;
 const CONTAINS_CURVE_POSITION = 0.5;
 /**
- * derives（跨层旁支）：默认是**次要**信息——细、低透明度、无箭头，
- * 只在进入焦点邻域时才抬到 accent、加箭头并播放流动，表达「本次聚焦的知识流向」。
- * 若默认就带箭头+高透明度，跨链会盖过层级结构，主次颠倒。更明显的拱形让跨链绕开图心、不横切。
+ * derives（知识派生流）：分层关系图里它就是每条产物链的主路径——默认用清晰的虚线表达
+ * 「规格 → 计划 → 任务 → 实现 → 评审」的流向，但不加箭头避免整图变成箭头噪声；
+ * 进入焦点邻域时抬到 accent、加箭头并播放流动，表达「本次聚焦的知识流向」。
  */
 const DERIVES_LINE_WIDTH = 1.15;
 const DERIVES_LINE_WIDTH_FOCUS = 2.2;
-const DERIVES_STROKE_OPACITY = 0.32;
+const DERIVES_STROKE_OPACITY = 0.5;
 const DERIVES_FOCUS_STROKE_OPACITY = 0.95;
 const DERIVES_DASH_ON = 9;
 const DERIVES_DASH_OFF = 6;
 const DERIVES_ARROW_SIZE = 8;
-const DERIVES_CURVE_OFFSET = 26;
+const DERIVES_CURVE_OFFSET = 14;
 const DERIVES_CURVE_POSITION = 0.44;
 const EDGE_HALO_WIDTH = 12;
 const EDGE_HALO_OPACITY = 0.22;
-
-/** 角色层 → 语义 token；优先取 `roleLayers[0]`。 */
-const ROLE_TOKEN: Record<GraphRoleLayer, keyof GraphPalette> = {
-  reception: 'aux',
-  pm1: 'accent',
-  pm2: 'contrast',
-  executor: 'success',
-  reviewer: 'warning',
-};
-
-/** persistence 模式：已入库用 success，未入库用 fg-muted。 */
-function resolvePersistenceColor(node: GraphNodeModel, palette: GraphPalette): string {
-  return node.persisted ? palette.success : palette.fgMuted;
-}
-
-/** role 模式：`roleLayers[0]` → 语义 token，缺失时回退 accent。 */
-function resolveRoleColor(node: GraphNodeModel, palette: GraphPalette): string {
-  const primary = node.roleLayers?.[0];
-  if (!primary) {
-    return palette.accent;
-  }
-  return palette[ROLE_TOKEN[primary]];
-}
-
-/**
- * 节点填充色：
- * - `group`：组语义色 → 静息表面色（统一明度带）→ 按深度继续向 `bg-base` 混合（同一色相，越深越沉）。
- * - `role`：角色语义色（不随深度变化）。
- * - `persistence`：success / fg-muted。
- */
-export function resolveNodeColor(
-  mode: GraphColorMode,
-  node: GraphNodeModel,
-  palette: GraphPalette,
-): string {
-  if (mode === 'persistence') {
-    return resolvePersistenceColor(node, palette);
-  }
-  if (mode === 'role') {
-    return resolveRoleColor(node, palette);
-  }
-  const surface = resolveGroupSurfaceColor(node.group, palette);
-  return mixColorToward(surface, palette.bgBase, depthMixAmount(node.depth));
-}
-
-/**
- * 边颜色：
- * - `contains`：结构线，安静但可追踪（fg-muted），聚焦时抬到 fg-default。
- * - `derives`：知识派生流，base/dim 用 aux，聚焦时用 accent（active）。
- * `dim` 与 `base` 同色相——变暗由透明度完成，不改变色相。
- */
-export function resolveEdgeColor(
-  kind: GraphEdgeKind,
-  role: 'base' | 'focus' | 'dim',
-  palette: GraphPalette,
-): string {
-  if (kind === 'contains') {
-    return role === 'focus' ? palette.fgDefault : palette.fgMuted;
-  }
-  return role === 'focus' ? palette.accent : palette.aux;
-}
 
 function nodeSizeForModel(node: GraphNodeModel): number {
   if (node.kind === 'workspace') {

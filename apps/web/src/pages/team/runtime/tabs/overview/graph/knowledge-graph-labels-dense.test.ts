@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { aggregateRadiusFor } from './knowledge-graph-layout.js';
+import { aggregateRadiusFor } from './knowledge-graph-radius.js';
 import {
   estimateLabelBox,
   selectVisibleLabels,

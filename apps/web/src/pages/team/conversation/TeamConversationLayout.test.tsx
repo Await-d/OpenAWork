@@ -277,6 +277,54 @@ describe('TeamConversationLayout', () => {
     expect(beforeMessages.nextElementSibling).toBe(scrollRegion);
   });
 
+  it('beforeMessagesInline 渲染在滚动区内内容列顶部，不占滚动区外固定高度', () => {
+    render(
+      <TeamConversationLayout
+        {...createLayoutProps({
+          beforeMessagesInline: <div data-testid="team-before-inline">本轮过程回放</div>,
+        })}
+      />,
+    );
+
+    const scrollRegion = screen.getByTestId('chat-scroll-region');
+    const contentColumn = screen.getByTestId('chat-content-column');
+    const inlineSlot = screen.getByTestId('team-before-inline');
+
+    expect(scrollRegion.contains(inlineSlot)).toBe(true);
+    expect(contentColumn.contains(inlineSlot)).toBe(true);
+    expect(contentColumn.firstElementChild).toBe(inlineSlot);
+  });
+
+  it('afterMessages 固定在滚动区之外、输入框上方，afterMessagesInline 随消息流滚动', () => {
+    render(
+      <TeamConversationLayout
+        {...createLayoutProps({
+          afterMessages: <div data-testid="team-fixed-after-messages">工作流画布</div>,
+          afterMessagesInline: <div data-testid="team-inline-after-messages">团队反馈</div>,
+        })}
+      />,
+    );
+
+    const scrollRegion = screen.getByTestId('chat-scroll-region');
+    const contentColumn = screen.getByTestId('chat-content-column');
+    const fixedSlot = screen.getByTestId('team-fixed-after-messages');
+    const inlineSlot = screen.getByTestId('team-inline-after-messages');
+    const textbox = screen.getByRole('textbox');
+
+    // 固定槽位不在滚动区里：滚动消息时不会跟着滚走
+    expect(scrollRegion.contains(fixedSlot)).toBe(false);
+    // 固定在滚动区之后、输入框之前（贴近 composer 上方）
+    expect(
+      scrollRegion.compareDocumentPosition(fixedSlot) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(
+      fixedSlot.compareDocumentPosition(textbox) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    // inline 槽位仍在内容列内：紧贴最后一条消息，随消息流滚动
+    expect(scrollRegion.contains(inlineSlot)).toBe(true);
+    expect(contentColumn.contains(inlineSlot)).toBe(true);
+  });
+
   it('对话内容列与 composer 同轴：最大宽度 860 且水平居中', () => {
     render(<TeamConversationLayout {...createLayoutProps()} />);
 
@@ -356,5 +404,69 @@ describe('TeamConversationLayout', () => {
     const { container } = render(<TeamConversationLayout {...createLayoutProps()} />);
 
     expect(container.querySelector('.chat-composer__footer-slot')).toBeNull();
+  });
+
+  it('开启 composerExtras.voice 时渲染语音输入入口', () => {
+    render(<TeamConversationLayout {...createLayoutProps({ composerExtras: { voice: true } })} />);
+
+    expect(screen.getByTitle('语音输入')).not.toBeNull();
+  });
+
+  it('透传 statsData 并渲染输入框下方统计栏', () => {
+    render(
+      <TeamConversationLayout
+        {...createLayoutProps({
+          statsData: {
+            totalCostUsd: 0,
+            currentRoundCostUsd: 0,
+            totalInputTokens: 1000,
+            totalOutputTokens: 200,
+            contextUsedTokens: 2000,
+            contextMaxTokens: 10_000,
+            contextIsEstimated: true,
+            messageTurns: 2,
+            hiddenMessageCount: 0,
+            serverTotalTurnCount: null,
+            compactionCount: 0,
+            childSessionCount: 0,
+            sessionTaskCount: 0,
+            totalDurationMs: 0,
+            streaming: false,
+          },
+        })}
+      />,
+    );
+
+    expect(screen.getByRole('group', { name: '会话统计' })).toBeTruthy();
+    expect(screen.getByText('2 轮')).toBeTruthy();
+  });
+
+  it('模型设置里的 Fast 开关接线到 onFastModeToggle', async () => {
+    const onFastModeToggle = vi.fn(async () => undefined);
+    render(
+      <TeamConversationLayout {...createLayoutProps({ fastEnabled: false, onFastModeToggle })} />,
+    );
+
+    fireEvent.click(screen.getByLabelText('打开模型设置与思考等级'));
+    const toggle = screen.getByRole('switch', { name: '切换 OpenAI Fast 模式' });
+    expect((toggle as HTMLButtonElement).disabled).toBe(false);
+
+    await act(async () => {
+      fireEvent.click(toggle);
+    });
+    expect(onFastModeToggle).toHaveBeenCalledWith(true);
+  });
+
+  it('输入框为空时双击 Esc 触发编辑上一条用户消息', () => {
+    const onEditPreviousUserMessage = vi.fn();
+    render(
+      <TeamConversationLayout {...createLayoutProps({ input: '', onEditPreviousUserMessage })} />,
+    );
+
+    const textbox = screen.getByRole('textbox');
+    fireEvent.keyDown(textbox, { key: 'Escape' });
+    fireEvent.keyDown(textbox, { key: 'Escape' });
+
+    expect(onEditPreviousUserMessage).toHaveBeenCalledTimes(1);
   });
 });

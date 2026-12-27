@@ -9,37 +9,54 @@ import {
 
 const ROOT_STYLE: CSSProperties = {
   display: 'grid',
-  gap: 10,
+  gap: 8,
   padding: '10px 12px',
-  borderBottom: '1px solid color-mix(in srgb, var(--border-default) 24%, transparent)',
+  borderRadius: 10,
+  border: '1px solid color-mix(in srgb, var(--border-default) 32%, transparent)',
   background: 'color-mix(in srgb, var(--bg-overlay) 78%, var(--bg-base))',
-  flexShrink: 0,
 };
 
 const HEADER_STYLE: CSSProperties = {
-  display: 'grid',
-  gap: 4,
+  display: 'flex',
+  alignItems: 'baseline',
+  flexWrap: 'wrap',
+  gap: '4px 10px',
 };
 
 const LIST_STYLE: CSSProperties = {
   display: 'grid',
-  gap: 8,
+  gap: 6,
 };
 
 const ITEM_STYLE: CSSProperties = {
   display: 'grid',
   gap: 6,
-  padding: '10px 12px',
-  borderRadius: 10,
+  padding: '8px 10px',
+  borderRadius: 8,
   border: '1px solid color-mix(in srgb, var(--border-default) 32%, transparent)',
   background: 'color-mix(in srgb, var(--bg-overlay) 90%, var(--bg-base))',
 };
 
-const META_ROW_STYLE: CSSProperties = {
+const SUMMARY_STYLE: CSSProperties = {
   display: 'flex',
   alignItems: 'center',
-  gap: 8,
+  gap: 6,
   flexWrap: 'wrap',
+  minWidth: 0,
+  cursor: 'pointer',
+  listStyle: 'none',
+};
+
+const ITEM_BODY_STYLE: CSSProperties = {
+  display: 'grid',
+  gap: 6,
+  marginTop: 6,
+};
+
+const DIALOGUE_GRID_STYLE: CSSProperties = {
+  display: 'grid',
+  gap: 6,
+  gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
 };
 
 const BADGE_STYLE: CSSProperties = {
@@ -91,9 +108,9 @@ function renderDialogueRows(record: LayerProcessRecord) {
   }
 
   return (
-    <div style={{ display: 'grid', gap: 6 }}>
+    <div style={DIALOGUE_GRID_STYLE}>
       {fields.map((field) => (
-        <div key={field.label} style={{ display: 'grid', gap: 2 }}>
+        <div key={field.label} style={{ display: 'grid', gap: 2, minWidth: 0 }}>
           <span style={{ fontSize: 10, fontWeight: 700, color: 'var(--fg-muted)' }}>
             {field.label}
           </span>
@@ -142,12 +159,17 @@ export function LayerProcessPanel({
         </span>
       </div>
       <div style={LIST_STYLE}>
-        {items.map((item) => {
+        {items.map((item, index) => {
           const fromIdentity = getRoleLayerIdentity(item.record.fromRoleLayer);
           const toIdentity = getRoleLayerIdentity(item.record.toRoleLayer);
           return (
-            <div key={item.id} style={ITEM_STYLE}>
-              <div style={META_ROW_STYLE}>
+            <details
+              key={item.id}
+              className="team-conv-process-item"
+              open={index === items.length - 1}
+              style={ITEM_STYLE}
+            >
+              <summary style={SUMMARY_STYLE}>
                 <span style={BADGE_STYLE}>{kindLabel(item)}</span>
                 <span style={BADGE_STYLE}>
                   {fromIdentity.icon} {fromIdentity.short} → {toIdentity.icon} {toIdentity.short}
@@ -156,27 +178,29 @@ export function LayerProcessPanel({
                 <span style={{ marginLeft: 'auto', fontSize: 10, color: 'var(--fg-muted)' }}>
                   {formatTime(item.timeMs)}
                 </span>
-              </div>
-              <div style={{ fontSize: 11, color: 'var(--fg-default)', lineHeight: 1.65 }}>
-                {summarizeLayerProcessRecord(item)}
-              </div>
-              {renderDialogueRows(item)}
-              {item.record.failureReason ? (
-                <div
-                  style={{
-                    padding: '8px 10px',
-                    borderRadius: 8,
-                    border: '1px solid color-mix(in srgb, var(--danger) 24%, transparent)',
-                    background: 'color-mix(in srgb, var(--danger) 8%, transparent)',
-                    color: 'var(--danger)',
-                    fontSize: 11,
-                    lineHeight: 1.55,
-                  }}
-                >
-                  {item.record.failureReason}
+              </summary>
+              <div style={ITEM_BODY_STYLE}>
+                <div style={{ fontSize: 11, color: 'var(--fg-default)', lineHeight: 1.65 }}>
+                  {summarizeLayerProcessRecord(item)}
                 </div>
-              ) : null}
-            </div>
+                {renderDialogueRows(item)}
+                {item.record.failureReason ? (
+                  <div
+                    style={{
+                      padding: '8px 10px',
+                      borderRadius: 8,
+                      border: '1px solid color-mix(in srgb, var(--danger) 24%, transparent)',
+                      background: 'color-mix(in srgb, var(--danger) 8%, transparent)',
+                      color: 'var(--danger)',
+                      fontSize: 11,
+                      lineHeight: 1.55,
+                    }}
+                  >
+                    {item.record.failureReason}
+                  </div>
+                ) : null}
+              </div>
+            </details>
           );
         })}
       </div>

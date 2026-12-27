@@ -1,3 +1,4 @@
+import { parseServerTimestamp } from '@openAwork/shared';
 import type { HandoffRecord } from '@openAwork/web-client';
 import {
   extractLayerDialoguePreview,
@@ -16,8 +17,7 @@ export interface LayerProcessRecord {
 
 function parseRecordTimeMs(record: HandoffRecord): number {
   const value = record.completedAt ?? record.updatedAt;
-  const parsed = Date.parse(value);
-  return Number.isFinite(parsed) ? parsed : 0;
+  return parseServerTimestamp(value) ?? 0;
 }
 
 function classifyProcessRecordKind(

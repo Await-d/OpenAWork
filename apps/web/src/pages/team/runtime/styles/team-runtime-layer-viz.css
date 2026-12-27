@@ -17,10 +17,10 @@
 .team-conv-swimlane {
   display: flex;
   align-items: stretch;
-  flex: 1;
-  /* 内容高度 = 5 条泳道（固定）；父容器更高时撑满，更矮时由外层滚动而不是被压扁 */
+  /* 高度贴合泳道内容：不在高屏上被拉出大片空白画布，横向滚动条紧跟泳道底部；
+   * 内容高于可视区时由外层 wrapper 纵向滚动，而不是把泳道压扁。 */
+  flex: 0 0 auto;
   height: fit-content;
-  min-height: 100%;
   min-width: 0;
   overflow: hidden;
   border-radius: var(--radius-lg, 12px);
@@ -93,6 +93,28 @@
 
 .team-conv-swimlane__lane[data-empty='true'] {
   opacity: 0.55;
+}
+
+/* 当前密度下没有可见节点的泳道：折叠为窄条并弱化，把高度让给有轨迹的泳道 */
+.team-conv-swimlane__lane-label[data-collapsed='true']:not([data-empty='true']) {
+  opacity: 0.78;
+}
+
+.team-conv-swimlane__lane[data-collapsed='true']:not([data-empty='true']) {
+  opacity: 0.7;
+}
+
+/* 列网格线：让空泳道也保留时间槽结构，不再是整片空白画布 */
+.team-conv-swimlane__grid {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background-image: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--border-default) 20%, transparent) 1px,
+    transparent 1px
+  );
+  background-repeat: repeat;
 }
 
 .team-conv-swimlane__lane-label[data-clickable='true']:focus-visible {
@@ -209,6 +231,8 @@
 .team-conv-swimlane__link {
   fill: none;
   stroke-width: 1.5;
+  stroke-linejoin: round;
+  stroke-linecap: round;
   /* 默认压低不透明度：轨迹线是"背景骨架"，节点才是主体 */
   opacity: 0.38;
   transition: opacity var(--motion-normal, 200ms) ease;
@@ -224,6 +248,15 @@
   stroke-width: 2;
   stroke-dasharray: 7 6;
   animation: team-conv-swimlane-dash 1.1s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .team-conv-swimlane__link[data-active='true'],
+  .team-conv-swimlane-node[data-active='true'],
+  .team-conv-trace__bar[data-active='true'],
+  .team-conv-trace__edge[data-active='true'] {
+    animation: none;
+  }
 }
 
 /* 聚焦链之外的连线：降到背景层，但保留可读轮廓（不隐藏） */
@@ -245,6 +278,7 @@
 .team-conv-swimlane-node {
   position: absolute;
   display: grid;
+  align-content: center;
   gap: 3px;
   /* 节点固定高 72px：内边距 + 路由行 + 两行摘要 + 状态脚必须完整容纳，否则摘要被裁 */
   padding: 6px 10px;
@@ -449,6 +483,11 @@
   display: flex;
   align-items: stretch;
   position: relative;
+  /* 同层堆叠行数多时在瀑布内部纵向滚动，避免把下方详情区挤扁 */
+  max-height: clamp(160px, 33vh, 380px);
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .team-conv-trace__labels {
@@ -523,8 +562,8 @@
 
 .team-conv-trace__bar {
   position: absolute;
-  top: 50%;
-  transform: translateY(-50%);
+  z-index: 1;
+  box-sizing: border-box;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -601,6 +640,7 @@
 .team-conv-trace__edges {
   position: absolute;
   inset: 0;
+  z-index: 0;
   pointer-events: none;
 }
 
@@ -633,4 +673,27 @@
   .team-conv-trace__lane-meta {
     display: none;
   }
+}
+
+/* ════════════════════════════════════════════════════════════════════
+   3. 本轮过程回放（历史层级详情 / 跨层线程详情）
+   ════════════════════════════════════════════════════════════════════ */
+
+.team-conv-process-item > summary {
+  list-style: none;
+}
+
+.team-conv-process-item > summary::-webkit-details-marker {
+  display: none;
+}
+
+.team-conv-process-item > summary::before {
+  content: '▸';
+  flex-shrink: 0;
+  font-size: 10px;
+  color: var(--fg-subtle);
+}
+
+.team-conv-process-item[open] > summary::before {
+  content: '▾';
 }

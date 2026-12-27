@@ -22,7 +22,7 @@ import {
   resolveDefaultExpansion,
   toggleExpandedId,
 } from './graph/knowledge-graph-aggregation.js';
-import type { GraphViewportSize } from './graph/knowledge-graph-layout.js';
+import type { GraphViewportSize } from './graph/knowledge-graph-layered-layout.js';
 import { collectGraphSearchMatches } from './graph/knowledge-graph-search.js';
 
 export interface KnowledgeGraphExpansionOptions {

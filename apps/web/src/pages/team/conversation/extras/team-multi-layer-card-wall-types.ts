@@ -11,7 +11,7 @@ import type { LayerMessages } from './team-layer-messages.js';
 export interface CardPendingPermission {
   requestId: string;
   sessionId: string;
-  status: 'pending' | 'approved' | 'rejected';
+  status: 'pending' | 'deciding' | 'approved' | 'rejected';
   toolName: string;
   reason: string;
   scope: string;
@@ -20,7 +20,15 @@ export interface CardPendingPermission {
 }
 
 export type CardStatus =
-  'streaming' | 'active' | 'error' | 'idle' | 'empty' | 'completed' | 'failed' | 'cancelled';
+  | 'streaming'
+  | 'running'
+  | 'active'
+  | 'error'
+  | 'idle'
+  | 'empty'
+  | 'completed'
+  | 'failed'
+  | 'cancelled';
 
 export interface CardStatusTone {
   color: string;

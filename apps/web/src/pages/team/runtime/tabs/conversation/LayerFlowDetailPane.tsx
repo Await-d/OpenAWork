@@ -47,7 +47,7 @@ export function LayerFlowDetailPane({
       {selectedSessionId || selectedHandoff ? (
         <div style={DETAIL_BODY_STYLE}>
           <div style={DETAIL_TOOLBAR_STYLE}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0, flex: 1 }}>
+            <div style={{ display: 'grid', gap: 4, minWidth: 0, flex: 1 }}>
               <strong
                 style={{
                   fontSize: 13,
@@ -55,13 +55,23 @@ export function LayerFlowDetailPane({
                   whiteSpace: 'nowrap',
                   overflow: 'hidden',
                   textOverflow: 'ellipsis',
+                  minWidth: 0,
                 }}
+                title={selectedHandoff?.summary ?? detailSelectedTeam?.title ?? '层级详情'}
               >
                 {selectedHandoff?.summary ?? detailSelectedTeam?.title ?? '层级详情'}
               </strong>
-              {selectedHandoff ? <LayerFlowSelectedHandoffMeta entry={selectedHandoff} /> : null}
+              {selectedHandoff ? (
+                <LayerFlowSelectedHandoffMeta entry={selectedHandoff} />
+              ) : detailSelectedTeam?.title ? (
+                <span style={{ fontSize: 10, color: 'var(--fg-muted)' }}>
+                  {detailSelectedTeam.title}
+                </span>
+              ) : null}
             </div>
-            <LayerFlowDetailModeBar detailMode={detailMode} onChange={onDetailModeChange} />
+            <div style={{ flexShrink: 0 }}>
+              <LayerFlowDetailModeBar detailMode={detailMode} onChange={onDetailModeChange} />
+            </div>
           </div>
 
           {detailMode === 'thread' ? (

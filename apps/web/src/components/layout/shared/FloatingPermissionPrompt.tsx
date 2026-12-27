@@ -46,6 +46,10 @@ import {
   resolvePermissionReplyError,
 } from '../../../utils/permission/permission-reply.js';
 import { resolvePermissionAlwaysOverride } from '../../../utils/permission/permission-scope.js';
+import {
+  filterLocallyResolvedPermissionRequests,
+  isPermissionRequestLocallyResolved,
+} from '../../../utils/permission/permission-resolved-registry.js';
 import { toast } from '../../common/feedback/ToastNotification.js';
 import { BatchPermissionPrompt } from './BatchPermissionPrompt.js';
 
@@ -92,6 +96,7 @@ function arePendingPermissionStatesEqual(
     a.riskLevel === b.riskLevel &&
     a.previewAction === b.previewAction &&
     a.codePreview === b.codePreview &&
+    a.status === b.status &&
     a.sessionTitle === b.sessionTitle &&
     stringArraysEqual(a.always, b.always) &&
     JSON.stringify(a.alwaysGroups ?? []) === JSON.stringify(b.alwaysGroups ?? [])
@@ -227,9 +232,8 @@ async function replyPermissionRequestsInBatch(ctx: {
   accessToken: string;
   decision: 'once' | 'reject';
   gatewayUrl: string;
-  onResolved: (requestId: string) => void;
+  onResolved: (requestId: string, sessionId: string) => void;
   permissions: readonly SessionPendingPermissionState[];
-  sessionId: string;
 }): Promise<void> {
   let firstError: unknown = null;
   for (const permission of ctx.permissions) {
@@ -238,13 +242,13 @@ async function replyPermissionRequestsInBatch(ctx: {
         decision: ctx.decision,
         requestId: permission.requestId,
         gatewayUrl: ctx.gatewayUrl,
-        sessionId: ctx.sessionId,
+        sessionId: permission.targetSessionId,
         token: ctx.accessToken,
       });
-      ctx.onResolved(permission.requestId);
+      ctx.onResolved(permission.requestId, permission.targetSessionId);
     } catch (error) {
       if (isPermissionReplyAlreadyHandled(error)) {
-        ctx.onResolved(permission.requestId);
+        ctx.onResolved(permission.requestId, permission.targetSessionId);
         continue;
       }
       if (firstError === null) {
@@ -271,8 +275,41 @@ export function FloatingPermissionPrompt({ onPendingChange }: FloatingPermission
   const [batchPendingDecision, setBatchPendingDecision] = useState<'once' | 'reject' | null>(null);
   const [replyError, setReplyError] = useState<string | null>(null);
   const [sessionTarget, setSessionTarget] = useState<FloatingPermissionSessionTarget | null>(null);
+  /**
+   * 入场动画闸门：只在「从无到有」时播一次。
+   *
+   * `promptStyle` 的 `animation` 写在 inline style 上，而单条 / 批量弹窗切换、或换到
+   * 另一条请求时组件会重新挂载（`key={requestId}` / 组件类型变化）→ 每次重挂都会重放
+   * slide-in，弹窗看起来「连跳两下」。这里在可见性翻转时开闸，动画播完就关闸，后续
+   * 请求切换不再重放。
+   */
+  const [promptVisible, setPromptVisible] = useState(false);
+  const [promptEntryAnimation, setPromptEntryAnimation] = useState(false);
+  const pendingPermissionCount = pendingPermissions.length;
+  if (pendingPermissionCount > 0 !== promptVisible) {
+    setPromptVisible(pendingPermissionCount > 0);
+    setPromptEntryAnimation(pendingPermissionCount > 0);
+  }
+  useEffect(() => {
+    if (!promptEntryAnimation) {
+      return undefined;
+    }
+    const timer = window.setTimeout(() => setPromptEntryAnimation(false), 300);
+    return () => window.clearTimeout(timer);
+  }, [promptEntryAnimation]);
 
   const pendingPermissionsRef = useRef<SessionPendingPermissionState[]>(EMPTY_PENDING_PERMISSIONS);
+  /**
+   * 按广播来源会话分桶的待审批列表。
+   *
+   * 以前所有会话共用一份平铺列表，任何会话广播空列表（挂载时初始 `[]`、切会话
+   * 重置、团队页卸载清理）都会把当前正在展示的其它会话请求一起清掉，下一拍快照
+   * 再补回来 → 浮窗「一闪而过」。分桶后空发布只作用于自己的会话，其它会话的
+   * 待审批项保持不变。
+   */
+  const pendingBySessionRef = useRef<Map<string, SessionPendingPermissionState[]>>(new Map());
+  /** 正在向服务端确认空广播的会话，防止同一会话并发重复 `listPending`。 */
+  const confirmingSessionsRef = useRef<Set<string>>(new Set());
   /**
    * 本地已明确处理掉的请求（requestId → sessionId；成功回复 / 404 / 409 关闭）。
    *
@@ -339,58 +376,94 @@ export function FloatingPermissionPrompt({ onPendingChange }: FloatingPermission
     [accessToken, gatewayUrl],
   );
 
+  const commitPendingPermissions = useCallback(() => {
+    const current = pendingPermissionsRef.current;
+    const resolvedIds = locallyResolvedRequestIdsRef.current;
+    const flattened: SessionPendingPermissionState[] = [];
+    for (const list of pendingBySessionRef.current.values()) {
+      flattened.push(
+        ...filterLocallyResolvedPermissionRequests(
+          resolvedIds.size > 0 ? list.filter((item) => !resolvedIds.has(item.requestId)) : list,
+        ),
+      );
+    }
+    const merged = preserveResolvedSessionTitles(
+      current,
+      stabilizePendingPermissionOrder(current, flattened),
+    );
+    if (arePendingPermissionListsEqual(current, merged)) {
+      const firstExisting = merged[0];
+      if (firstExisting && !sessionTargetRef.current) {
+        resolveSessionTarget(firstExisting.targetSessionId);
+      }
+      return;
+    }
+
+    const previousSessionId = current[0]?.targetSessionId ?? null;
+    const nextSessionId = merged[0]?.targetSessionId ?? null;
+    pendingPermissionsRef.current = merged;
+    setPendingPermissions(merged);
+
+    if (merged.length === 0) {
+      setReplyPendingDecision(null);
+      setBatchPendingDecision(null);
+      setReplyError(null);
+      sessionTargetRef.current = null;
+      sessionTargetSessionIdRef.current = null;
+      setSessionTarget(null);
+      return;
+    }
+
+    setReplyPendingDecision((active) =>
+      active && merged.some((item) => item.requestId === active.requestId) ? active : null,
+    );
+
+    if (previousSessionId !== nextSessionId) {
+      sessionTargetRef.current = null;
+      sessionTargetSessionIdRef.current = null;
+      setSessionTarget(null);
+    }
+
+    const first = merged[0];
+    if (first) {
+      resolveSessionTarget(first.targetSessionId);
+    }
+  }, [resolveSessionTarget]);
+
   const updatePendingPermissions = useCallback(
-    (incoming: SessionPendingPermissionState[]) => {
-      const current = pendingPermissionsRef.current;
+    (incoming: SessionPendingPermissionState[], sessionId?: string) => {
       // 本地已明确处理掉的请求不能被任何路径（广播 / 同步 / 握手恢复）写回列表。
       const resolvedIds = locallyResolvedRequestIdsRef.current;
-      const filteredIncoming =
+      const filteredIncoming = filterLocallyResolvedPermissionRequests(
         resolvedIds.size > 0
           ? incoming.filter((item) => !resolvedIds.has(item.requestId))
-          : incoming;
-      const merged = preserveResolvedSessionTitles(
-        current,
-        stabilizePendingPermissionOrder(current, filteredIncoming),
+          : incoming,
       );
-      if (arePendingPermissionListsEqual(current, merged)) {
-        const firstExisting = merged[0];
-        if (firstExisting && !sessionTargetRef.current) {
-          resolveSessionTarget(firstExisting.targetSessionId);
+      const pendingBySession = pendingBySessionRef.current;
+      if (sessionId !== undefined) {
+        // 按广播来源会话分桶：空列表只清自己的桶，不牵连其它会话正在展示的请求。
+        if (filteredIncoming.length > 0) {
+          pendingBySession.set(sessionId, filteredIncoming);
+        } else {
+          pendingBySession.delete(sessionId);
         }
-        return;
+      } else if (incoming.length === 0) {
+        // 无会话上下文的空列表只用于登出清空。
+        pendingBySession.clear();
+      } else {
+        const grouped = new Map<string, SessionPendingPermissionState[]>();
+        for (const item of filteredIncoming) {
+          const list = grouped.get(item.targetSessionId) ?? [];
+          list.push(item);
+          grouped.set(item.targetSessionId, list);
+        }
+        for (const [targetSessionId, list] of grouped) {
+          pendingBySession.set(targetSessionId, list);
+        }
       }
-
-      const previousSessionId = current[0]?.targetSessionId ?? null;
-      const nextSessionId = merged[0]?.targetSessionId ?? null;
-      pendingPermissionsRef.current = merged;
-      setPendingPermissions(merged);
-
-      if (merged.length === 0) {
-        setReplyPendingDecision(null);
-        setBatchPendingDecision(null);
-        setReplyError(null);
-        sessionTargetRef.current = null;
-        sessionTargetSessionIdRef.current = null;
-        setSessionTarget(null);
-        return;
-      }
-
-      setReplyPendingDecision((active) =>
-        active && merged.some((item) => item.requestId === active.requestId) ? active : null,
-      );
-
-      if (previousSessionId !== nextSessionId) {
-        sessionTargetRef.current = null;
-        sessionTargetSessionIdRef.current = null;
-        setSessionTarget(null);
-      }
-
-      const first = merged[0];
-      if (first) {
-        resolveSessionTarget(first.targetSessionId);
-      }
+      commitPendingPermissions();
     },
-    [resolveSessionTarget],
+    [commitPendingPermissions],
   );
 
   const removePendingPermission = useCallback(
@@ -398,13 +471,81 @@ export function FloatingPermissionPrompt({ onPendingChange }: FloatingPermission
       // 先记录再判断是否还在列表里：条目可能已被外部广播先移除，但本地回复已经
       // 确认（成功 / 404 / 409），后续迟到的旧响应同样不能把它弹回来。
       locallyResolvedRequestIdsRef.current.set(requestId, sessionId);
-      const current = pendingPermissionsRef.current;
-      if (!current.some((item) => item.requestId === requestId)) {
+      let removed = false;
+      for (const [key, list] of [...pendingBySessionRef.current.entries()]) {
+        if (!list.some((item) => item.requestId === requestId)) {
+          continue;
+        }
+        const next = list.filter((item) => item.requestId !== requestId);
+        if (next.length > 0) {
+          pendingBySessionRef.current.set(key, next);
+        } else {
+          pendingBySessionRef.current.delete(key);
+        }
+        removed = true;
+      }
+      if (!removed) {
         return;
       }
-      updatePendingPermissions(current.filter((item) => item.requestId !== requestId));
+      commitPendingPermissions();
     },
-    [updatePendingPermissions],
+    [commitPendingPermissions],
+  );
+
+  /**
+   * 收到某会话的空列表 / 缺失条目广播时，先向服务端确认再清。
+   *
+   * 空广播可能来自 ChatPage 挂载时 `pendingPermissions` 还是初始 `[]`、切会话重置、
+   * 团队页卸载清理或迟到的旧快照——这些都不是「请求真的消解了」。直接按空列表
+   * 清掉会让刚弹出的浮窗一闪而过；以 `listPending` 的权威结果为准才能区分
+   * 「已被别端处理」与「本地瞬时状态」。
+   */
+  const confirmPendingPermissionsForSession = useCallback(
+    async (sessionId: string): Promise<void> => {
+      if (!accessToken) return;
+      const existing = pendingBySessionRef.current.get(sessionId);
+      if (!existing || existing.length === 0) {
+        updatePendingPermissions([], sessionId);
+        return;
+      }
+      if (confirmingSessionsRef.current.has(sessionId)) return;
+      confirmingSessionsRef.current.add(sessionId);
+      try {
+        const permissionsClient = createPermissionsClient(gatewayUrl);
+        // 同一广播桶里可能混有父会话与子会话的 pending（/status 会把子会话一并投影），
+        // 逐个 targetSessionId 确认，避免只查广播会话而把子会话的待审批误删。
+        const targetSessionIds = [...new Set(existing.map((item) => item.targetSessionId))];
+        const results = await Promise.all(
+          targetSessionIds.map(async (targetSessionId) => ({
+            requests: await permissionsClient.listPending(accessToken, targetSessionId),
+            targetSessionId,
+          })),
+        );
+        const resolvedIds = locallyResolvedRequestIdsRef.current;
+        const states: SessionPendingPermissionState[] = [];
+        for (const { requests, targetSessionId } of results) {
+          for (const [requestId, resolvedSessionId] of [...resolvedIds]) {
+            if (
+              resolvedSessionId === targetSessionId &&
+              !requests.some((request) => request.requestId === requestId)
+            ) {
+              resolvedIds.delete(requestId);
+            }
+          }
+          states.push(
+            ...toSessionPendingPermissionStates(requests).filter(
+              (item) => !resolvedIds.has(item.requestId),
+            ),
+          );
+        }
+        updatePendingPermissions(states, sessionId);
+      } catch {
+        // 网络失败时保留现有列表，不把待审批弹窗误清掉。
+      } finally {
+        confirmingSessionsRef.current.delete(sessionId);
+      }
+    },
+    [accessToken, gatewayUrl, updatePendingPermissions],
   );
 
   /**
@@ -417,21 +558,29 @@ export function FloatingPermissionPrompt({ onPendingChange }: FloatingPermission
   const syncPendingPermissionsForSession = useCallback(
     async (sessionId: string): Promise<void> => {
       if (!accessToken) return;
-      const remaining = pendingPermissionsRef.current;
-      if (remaining.length === 0) return;
-      if (remaining[0]?.targetSessionId !== sessionId) return;
+      const entry = [...pendingBySessionRef.current.entries()].find(
+        ([key, list]) =>
+          key === sessionId || list.some((item) => item.targetSessionId === sessionId),
+      );
+      if (!entry) return;
+      const [mapKey, remainingEntry] = entry;
+      const remainingForSession = remainingEntry.filter(
+        (item) => item.targetSessionId === sessionId,
+      );
+      if (remainingForSession.length === 0) return;
       const requests = await createPermissionsClient(gatewayUrl).listPending(
         accessToken,
         sessionId,
       );
-      if ((pendingPermissionsRef.current[0]?.targetSessionId ?? null) !== sessionId) {
+      const currentEntry = pendingBySessionRef.current.get(mapKey);
+      if (!currentEntry) {
         return;
       }
       // 请求在途期间可能已有新 pending 到达，或用户已处理掉部分条目：
       // 保留新出现的条目，不把本地刚移除的条目用旧响应重新弹回来。
-      const startIds = new Set(remaining.map((item) => item.requestId));
-      const current = pendingPermissionsRef.current;
-      const currentIds = new Set(current.map((item) => item.requestId));
+      const startIds = new Set(remainingForSession.map((item) => item.requestId));
+      const currentForSession = currentEntry.filter((item) => item.targetSessionId === sessionId);
+      const currentIds = new Set(currentForSession.map((item) => item.requestId));
       const resolvedIds = locallyResolvedRequestIdsRef.current;
       const serverStates = toSessionPendingPermissionStates(requests).filter(
         (item) =>
@@ -446,8 +595,9 @@ export function FloatingPermissionPrompt({ onPendingChange }: FloatingPermission
           resolvedIds.delete(requestId);
         }
       }
-      const newlyArrived = current.filter((item) => !startIds.has(item.requestId));
-      updatePendingPermissions([...serverStates, ...newlyArrived]);
+      const newlyArrived = currentForSession.filter((item) => !startIds.has(item.requestId));
+      const otherSessions = currentEntry.filter((item) => item.targetSessionId !== sessionId);
+      updatePendingPermissions([...otherSessions, ...serverStates, ...newlyArrived], mapKey);
     },
     [accessToken, gatewayUrl, updatePendingPermissions],
   );
@@ -472,14 +622,17 @@ export function FloatingPermissionPrompt({ onPendingChange }: FloatingPermission
     }
 
     const snapshot = getSessionPendingInteractionSnapshot();
-    const snapshotList = snapshot.pendingPermissionsBySession
-      ? Array.from(snapshot.pendingPermissionsBySession.values())[0]
-      : undefined;
-    const snapshotFirst = Array.from(snapshot.pendingPermissionBySession.values())[0];
-    const initialPendingPermissions =
-      snapshotList && snapshotList.length > 0 ? snapshotList : snapshotFirst ? [snapshotFirst] : [];
-    if (initialPendingPermissions.length > 0) {
-      updatePendingPermissions(initialPendingPermissions);
+    const snapshotBySession = snapshot.pendingPermissionsBySession;
+    if (snapshotBySession && snapshotBySession.size > 0) {
+      for (const [snapshotSessionId, list] of snapshotBySession) {
+        if (list.length > 0) {
+          updatePendingPermissions(list, snapshotSessionId);
+        }
+      }
+    } else if (snapshot.pendingPermissionBySession.size > 0) {
+      for (const [snapshotSessionId, permission] of snapshot.pendingPermissionBySession) {
+        updatePendingPermissions([permission], snapshotSessionId);
+      }
     }
 
     let cancelled = false;
@@ -566,7 +719,7 @@ export function FloatingPermissionPrompt({ onPendingChange }: FloatingPermission
 
           // 批量工具 / 同轮多工具调用会在同一会话同时产生多条待审批请求：
           // 一次恢复该会话的全部 pending，而不是只恢复第一条、批准后再弹下一条。
-          updatePendingPermissions(restored);
+          updatePendingPermissions(restored, notificationSessionId);
           return;
         }
       };
@@ -580,14 +733,30 @@ export function FloatingPermissionPrompt({ onPendingChange }: FloatingPermission
     connectNotificationEvents(gatewayUrl, accessToken);
 
     const unsubscribePendingPermission = subscribeSessionPendingPermission(
-      (_sessionId, permission, permissions) => {
+      (sessionId, permission, permissions) => {
         const nextPermissions =
           Array.isArray(permissions) && permissions.length > 0
             ? permissions
             : permission
               ? [permission]
               : [];
-        updatePendingPermissions(nextPermissions);
+        const existing = pendingBySessionRef.current.get(sessionId) ?? [];
+        const incomingIds = new Set(nextPermissions.map((item) => item.requestId));
+        const unresolvedExisting = existing.filter(
+          (item) =>
+            !locallyResolvedRequestIdsRef.current.has(item.requestId) &&
+            !isPermissionRequestLocallyResolved(item.requestId),
+        );
+        const droppedUnresolved = unresolvedExisting.some(
+          (item) => !incomingIds.has(item.requestId),
+        );
+        if (droppedUnresolved) {
+          // 广播想移除本会话里尚未确认消解的请求（挂载初始空列表 / 切会话重置 /
+          // 迟到旧快照）：先向服务端确认，别让浮窗被瞬时清掉再补回来。
+          void confirmPendingPermissionsForSession(sessionId);
+        } else {
+          updatePendingPermissions(nextPermissions, sessionId);
+        }
         if (
           nextPermissions.length === 0 &&
           hasPendingPermissionNotification(snapshotNotificationsRef.current)
@@ -618,7 +787,7 @@ export function FloatingPermissionPrompt({ onPendingChange }: FloatingPermission
       unsubscribePendingPermission();
       disconnectNotificationEvents();
     };
-  }, [accessToken, gatewayUrl, updatePendingPermissions]);
+  }, [accessToken, confirmPendingPermissionsForSession, gatewayUrl, updatePendingPermissions]);
 
   const refreshAfterPermissionDecision = useCallback(
     (targetSessionId: string) => {
@@ -641,7 +810,7 @@ export function FloatingPermissionPrompt({ onPendingChange }: FloatingPermission
   const handleDecision = useCallback(
     async (requestId: string, decision: PermissionDecision, scopeLevel?: AlwaysScopeLevel) => {
       const permission = pendingPermissionsRef.current.find((item) => item.requestId === requestId);
-      if (!accessToken || !permission) {
+      if (!accessToken || !permission || permission.status === 'deciding') {
         return;
       }
 
@@ -715,11 +884,18 @@ export function FloatingPermissionPrompt({ onPendingChange }: FloatingPermission
 
   const handleBatchDecision = useCallback(
     async (decision: 'once' | 'reject') => {
-      const targets = pendingPermissionsRef.current;
+      const targets = pendingPermissionsRef.current.filter((item) => item.status !== 'deciding');
       const targetSessionId = targets[0]?.targetSessionId;
       if (!accessToken || !targetSessionId || targets.length === 0) {
         return;
       }
+      const targetSessionIds = [...new Set(targets.map((item) => item.targetSessionId))];
+      const refreshAll = () => {
+        for (const sessionId of targetSessionIds) {
+          refreshAfterPermissionDecision(sessionId);
+          void syncPendingPermissionsForSession(sessionId).catch(() => undefined);
+        }
+      };
 
       setBatchPendingDecision(decision);
       setReplyError(null);
@@ -729,7 +905,7 @@ export function FloatingPermissionPrompt({ onPendingChange }: FloatingPermission
           const resolved = resolvePermissionReplyError(error);
           if (resolved.dismissPrompt) {
             toast(resolved.toastMessage ?? resolved.inlineMessage, 'warning', 4200);
-            refreshAfterPermissionDecision(targetSessionId);
+            refreshAll();
           } else {
             setReplyError(resolved.inlineMessage);
           }
@@ -743,12 +919,11 @@ export function FloatingPermissionPrompt({ onPendingChange }: FloatingPermission
             accessToken,
             decision,
             gatewayUrl,
-            onResolved: (resolvedRequestId) =>
-              removePendingPermission(resolvedRequestId, targetSessionId),
+            onResolved: (resolvedRequestId, resolvedSessionId) =>
+              removePendingPermission(resolvedRequestId, resolvedSessionId),
             permissions: targets,
-            sessionId: targetSessionId,
           });
-          refreshAfterPermissionDecision(targetSessionId);
+          refreshAll();
           // 批量拒绝会在网关级联拒绝同会话其余 pending；批量提交期间若有新请求
           // 到达并已被级联处理，同样需要一次权威列表对齐。
           void syncPendingPermissionsForSession(targetSessionId).catch(() => undefined);
@@ -773,7 +948,7 @@ export function FloatingPermissionPrompt({ onPendingChange }: FloatingPermission
     right: 16,
     width: 440,
     zIndex: 500,
-    animation: 'permissionSlideIn 0.25s ease forwards',
+    ...(promptEntryAnimation ? { animation: 'permissionSlideIn 0.25s ease forwards' } : {}),
   };
   const navigateToSession = sessionTarget?.route
     ? () => {
@@ -813,6 +988,7 @@ export function FloatingPermissionPrompt({ onPendingChange }: FloatingPermission
       codePreview={firstPermission.codePreview}
       always={firstPermission.always}
       alwaysGroups={firstPermission.alwaysGroups}
+      deciding={firstPermission.status === 'deciding'}
       pendingDecision={
         batchPendingDecision !== null
           ? batchPendingDecision

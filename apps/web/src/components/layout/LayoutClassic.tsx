@@ -37,7 +37,6 @@ export function LayoutClassic({ shared, theme, onToggleTheme }: LayoutClassicPro
     gatewayUrl,
     clearAuth,
     navigate,
-    hideGlobalSidebar,
     pendingPermissionIndicator,
     leftSidebarOpen,
     setLeftSidebarOpen,
@@ -45,7 +44,9 @@ export function LayoutClassic({ shared, theme, onToggleTheme }: LayoutClassicPro
 
   const sidebarPresentation = useClassicSidebarPresentation();
   // 抽屉只在浮层模式下存在；inline 模式下 `leftSidebarOpen` 只决定 260 / 56 的宽度差。
-  const drawerOpen = sidebarPresentation === 'overlay' && leftSidebarOpen && !hideGlobalSidebar;
+  // team 路由 + 窄视口不再隐藏侧栏（team 页自己的侧栏已移除，会话列表由全局侧栏承载）——
+  // 这一档 `sidebarPresentation` 本来就是 overlay，侧栏以浮层抽屉呈现。
+  const drawerOpen = sidebarPresentation === 'overlay' && leftSidebarOpen;
 
   /**
    * 首次进入浮层模式时收起抽屉。
@@ -80,21 +81,19 @@ export function LayoutClassic({ shared, theme, onToggleTheme }: LayoutClassicPro
         position: 'relative',
       }}
     >
-      {!hideGlobalSidebar ? (
-        <AppSidebar
-          accessToken={accessToken}
-          gatewayUrl={gatewayUrl}
-          theme={theme}
-          onToggleTheme={onToggleTheme}
-          onLogout={() => {
-            clearAuth();
-            void navigate('/');
-          }}
-          pendingPermissionIndicator={pendingPermissionIndicator}
-          presentation={sidebarPresentation}
-          onRequestClose={() => setLeftSidebarOpen(false)}
-        />
-      ) : null}
+      <AppSidebar
+        accessToken={accessToken}
+        gatewayUrl={gatewayUrl}
+        theme={theme}
+        onToggleTheme={onToggleTheme}
+        onLogout={() => {
+          clearAuth();
+          void navigate('/');
+        }}
+        pendingPermissionIndicator={pendingPermissionIndicator}
+        presentation={sidebarPresentation}
+        onRequestClose={() => setLeftSidebarOpen(false)}
+      />
 
       {/* 遮罩：移动端没有 Esc 键，点击遮罩是主要关闭通道。
           用 `role="presentation"` + onClick 而不是 button：它覆盖整屏，

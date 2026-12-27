@@ -26,7 +26,7 @@ import {
   useGatewayClient,
 } from '../../../hooks/gateway/useGatewayClient.js';
 import { isNonTerminalStreamErrorCode } from '../../../hooks/gateway/stream-error-classification.js';
-import { resolveChatThinkingRequest } from '../../chat-page/conversation/settings/resolve-chat-thinking-request.js';
+import { resolveChatThinkingRequest } from '../../../utils/chat/resolve-chat-thinking-request.js';
 import { useConversationStream } from '../../../components/conversation-runtime/stream/use-conversation-stream.js';
 import { makeOrderedMessageId } from '../../../components/conversation-runtime/messages/ordered-id.js';
 import { estimateTokenCount } from '../../../components/conversation-runtime/messages/support.js';
@@ -848,6 +848,7 @@ export function useTeamConversationStreaming(
                 updatedMessages[updatedMessages.length - 1] = {
                   ...lastMsg,
                   content: buffer,
+                  status: 'streaming',
                 };
                 return { ...cs, messages: updatedMessages };
               }
@@ -861,6 +862,7 @@ export function useTeamConversationStreaming(
                     role: 'assistant' as const,
                     content: buffer,
                     createdAt: Date.now(),
+                    status: 'streaming',
                   } as ChatMessage,
                 ],
               };

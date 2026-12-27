@@ -76,7 +76,6 @@ const INPUT: CSSProperties = {
   background: 'var(--bg-base)',
   color: 'var(--fg-strong)',
   fontSize: 13,
-  outline: 'none',
   boxSizing: 'border-box',
 };
 
@@ -260,6 +259,9 @@ export function CustomRoleModal({
         placeItems: 'center',
         zIndex: 10000,
         padding: 20,
+        // 与 ModalShell 同口径：遮罩可整体滚动，卡片高度上限之外再兜一层。
+        overflowY: 'auto',
+        overscrollBehavior: 'contain',
       }}
     >
       <div
@@ -268,7 +270,7 @@ export function CustomRoleModal({
           background: 'var(--bg-overlay)',
           borderRadius: 14,
           width: 'min(560px, 100%)',
-          maxHeight: '88vh',
+          maxHeight: 'calc(100vh - 40px)',
           display: 'grid',
           gridTemplateRows: 'auto 1fr auto',
           boxShadow: 'var(--shadow-lg)',
@@ -341,7 +343,7 @@ export function CustomRoleModal({
 
           {/* System prompt + AI optimize */}
           <div style={{ display: 'grid', gap: 5 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
               <span style={LABEL}>人物设定 / 提示词</span>
               <span style={{ flex: 1 }} />
               <button
@@ -399,7 +401,7 @@ export function CustomRoleModal({
 
           {/* Toolsets */}
           <div style={{ display: 'grid', gap: 6 }}>
-            <div style={{ display: 'flex', alignItems: 'baseline', gap: 8 }}>
+            <div style={{ display: 'flex', alignItems: 'baseline', gap: 8, flexWrap: 'wrap' }}>
               <span style={LABEL}>工具权限</span>
               <span style={{ fontSize: 10, color: 'var(--fg-subtle)' }}>
                 {meta.label}天花板：{allowedTools.map((t) => TOOLSET_LABEL[t] ?? t).join(' / ')}
@@ -569,7 +571,7 @@ export function CustomRoleModal({
           </div>
 
           {/* 思考模式配置 */}
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
             <span style={LABEL}>思考模式</span>
             <ThinkingConfigControl value={thinking} editable onChange={setThinking} />
             <span style={{ fontSize: 10, color: 'var(--fg-subtle)', lineHeight: 1.5 }}>

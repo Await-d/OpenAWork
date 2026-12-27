@@ -13,7 +13,8 @@ import {
   formatAggregateCount,
   resolveNodeLabelGeometry,
 } from './knowledge-graph-label-text.js';
-import { aggregateRadiusFor, nodeRadiusForModel } from './knowledge-graph-layout.js';
+import { nodeRadiusForModel } from './knowledge-graph-layered-layout.js';
+import { aggregateRadiusFor } from './knowledge-graph-radius.js';
 import { buildGraphModel } from './knowledge-graph-model.js';
 import { buildNodeStyle, type GraphPalette } from './knowledge-graph-style.js';
 

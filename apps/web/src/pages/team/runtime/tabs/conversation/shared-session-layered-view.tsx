@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type CSSProperties } from 'react';
-import type { Message } from '@openAwork/shared';
+import { parseServerTimestamp, type Message } from '@openAwork/shared';
 import type { SharedSessionDetailRecord, TeamAuditLogRecord } from '@openAwork/web-client';
 import type { AgentTeamsSidebarTeam } from '../../data/team-runtime-types.js';
 import { useTeamRuntimeReferenceViewData } from '../../data/team-runtime-reference-data.js';
@@ -106,9 +106,7 @@ function summarizeAssistantMessage(message: Message): string {
 }
 
 function parseIsoMs(value: string | null | undefined): number | null {
-  if (!value) return null;
-  const parsed = Date.parse(value);
-  return Number.isNaN(parsed) ? null : parsed;
+  return parseServerTimestamp(value);
 }
 
 function formatTimeMs(value: number): string {

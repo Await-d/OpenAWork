@@ -41,6 +41,8 @@ export function TeamChangesPanelModal({
         style={{
           width: 'min(560px, 100%)',
           height: 'min(70vh, 640px)',
+          // 极矮视口下 height 仍可能超出可用高度：再给一条硬上限。
+          maxHeight: 'calc(100vh - 40px)',
           borderRadius: 18,
           border: '1px solid var(--border-default)',
           background: 'var(--bg-overlay)',

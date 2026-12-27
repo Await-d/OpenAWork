@@ -225,12 +225,12 @@ export function countDiscRadius(descendantCount: number, baseRadius: number): nu
 /** 节点柔光盘相对关键圆的半径比例；主层绘制，标签层在其下。 */
 export const NODE_DEPTH_OUTER_RATIO = 1.36;
 
-const LABEL_FONT_BASE = 14;
-const LABEL_FONT_DEPTH_STEP = 1.5;
+const LABEL_FONT_BASE = 12;
+const LABEL_FONT_DEPTH_STEP = 0.5;
 const LABEL_FONT_MIN = 10;
-const LABEL_MAX_WIDTH_BASE = 96;
-const LABEL_MAX_WIDTH_DEPTH_STEP = 16;
-const LABEL_MAX_WIDTH_MIN = 84;
+const LABEL_MAX_WIDTH_BASE = 80;
+const LABEL_MAX_WIDTH_DEPTH_STEP = 0;
+const LABEL_MAX_WIDTH_MIN = 80;
 export const LABEL_MAX_LINES = 1;
 export const LABEL_STRONG_DEPTH = 1;
 /** 标签相对节点底边的下移量；标签消歧的盒估算与样式渲染共用此值。 */

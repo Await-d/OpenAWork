@@ -10,7 +10,6 @@ export interface UseFusionLayoutOptions {
 }
 
 export interface FusionLayoutState {
-  readonly hideGlobalSidebar: boolean;
   readonly layoutModeKey: string;
   readonly sidebarProps: FusionSidebarProps;
   readonly titlebarProps: TitlebarTabStripProps;
@@ -21,7 +20,7 @@ export function useFusionLayout({
   theme,
   onToggleTheme,
 }: UseFusionLayoutOptions): FusionLayoutState {
-  const { accessToken, clearAuth, gatewayUrl, hideGlobalSidebar, layoutModeKey, navigate } = shared;
+  const { accessToken, clearAuth, gatewayUrl, layoutModeKey, navigate } = shared;
 
   const handleLogout = useCallback(() => {
     clearAuth();
@@ -56,7 +55,6 @@ export function useFusionLayout({
   );
 
   return {
-    hideGlobalSidebar,
     layoutModeKey,
     sidebarProps,
     titlebarProps,

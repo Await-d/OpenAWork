@@ -5,6 +5,7 @@
  * 由 `useTeamRenderGroups` 与通知行 / 派工卡共用同一套按 `createdAt` 插入算法。
  */
 
+import { cleanUserFacingTaskTitle, formatTeamHandoffSummary } from '@openAwork/shared';
 import type { ChatRenderHandoffEventGroup } from '../../../components/chat/message/chat-message-group-list.js';
 import type { HandoffEntry, LayerNode } from '../../../stores/team/team-events.js';
 import { getRoleLayerIdentity } from '../runtime/data/role-layer-identity.js';
@@ -36,6 +37,14 @@ export function buildTeamHandoffEventGroups(
   return scoped
     .map((handoff): ChatRenderHandoffEventGroup => {
       const createdAt = handoff.startedAt ?? handoff.updatedAt;
+      const readableSummary = handoff.summary ? cleanUserFacingTaskTitle(handoff.summary, 80) : '';
+      const friendlySummary =
+        readableSummary ||
+        formatTeamHandoffSummary({
+          fromRoleLayer: handoff.fromRoleLayer,
+          toRoleLayer: handoff.toRoleLayer,
+          payload: {},
+        });
       return {
         kind: 'handoff-event',
         key: `handoff-event:${handoff.id}`,
@@ -45,7 +54,7 @@ export function buildTeamHandoffEventGroups(
           fromLabel: getRoleLayerIdentity(handoff.fromRoleLayer).label,
           toLabel: getRoleLayerIdentity(handoff.toRoleLayer).label,
           state: handoff.state,
-          summary: handoff.summary ?? null,
+          summary: friendlySummary,
           failureReason:
             handoff.state === 'failed' ? humanizeTeamFailureReason(handoff.failureReason) : null,
         },

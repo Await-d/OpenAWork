@@ -392,7 +392,7 @@ export interface TeamTabBarProps {
   clarificationPending: number;
   /** 失败任务数（任务主 tab 上的红色气泡，引导用户查看任务看板）。 */
   failedTaskCount?: number;
-  /** 是否显示 3D 办公入口（移动端隐藏）。 */
+  /** 是否显示 3D 办公入口（手机端同样保留，由调用方决定）。 */
   showOffice: boolean;
   /** 当前是否处于 3D 办公视图。 */
   officeActive: boolean;
@@ -424,6 +424,10 @@ export interface TeamTabBarProps {
   hideRunStatePill?: boolean;
   /** 单行模式下，最右侧操作区（如暂停按钮、治理齿轮）；显示在运行胶囊与 3D 之后。 */
   trailingSlot?: ReactNode;
+  /** 单行模式下，导航行尾部的终端入口（终端列表 / 快捷终端面板开关）。 */
+  terminalControlsSlot?: ReactNode;
+  /** 当前选中的团队根会话 id：运行状态胶囊只聚合该会话子树，避免跨团队串台。 */
+  selectedSessionId?: string | null;
 }
 
 /** 主 tab 上的 badge 计数。 */
@@ -460,6 +464,8 @@ export function TeamTabBar({
   stackCenterSlot = false,
   hideRunStatePill = false,
   trailingSlot,
+  terminalControlsSlot,
+  selectedSessionId = null,
 }: TeamTabBarProps) {
   const subTabs: ReadonlyArray<SubTabDef> =
     activePrimary && !officeActive
@@ -484,6 +490,8 @@ export function TeamTabBar({
         stackCenterSlot={stackCenterSlot}
         hideRunStatePill={hideRunStatePill}
         trailingSlot={trailingSlot}
+        terminalControlsSlot={terminalControlsSlot}
+        selectedSessionId={selectedSessionId}
       />
     );
   }
@@ -530,7 +538,7 @@ export function TeamTabBar({
             flexShrink: 0,
           }}
         >
-          <TeamRunStatePill />
+          <TeamRunStatePill sessionId={selectedSessionId} />
           {showOffice ? (
             <button
               type="button"
@@ -597,6 +605,8 @@ type SingleRowProps = Pick<
   | 'stackCenterSlot'
   | 'hideRunStatePill'
   | 'trailingSlot'
+  | 'terminalControlsSlot'
+  | 'selectedSessionId'
 >;
 
 /**
@@ -624,6 +634,8 @@ function SingleRowTabBar({
   stackCenterSlot = false,
   hideRunStatePill = false,
   trailingSlot,
+  terminalControlsSlot,
+  selectedSessionId = null,
 }: SingleRowProps) {
   // 上下文行是否需要让 centerSlot 降级为独立状态行。初值 false（先按合并渲染），
   // 首帧测量后收敛；jsdom / 未布局（宽度为 0）时保持合并，避免误降级。
@@ -1004,7 +1016,8 @@ function SingleRowTabBar({
         ) : null}
 
         <span ref={actionsRef} style={SINGLE_ACTIONS_STYLE}>
-          {hideRunStatePill ? null : <TeamRunStatePill />}
+          {terminalControlsSlot}
+          {hideRunStatePill ? null : <TeamRunStatePill sessionId={selectedSessionId} />}
           {showOffice ? (
             <button
               type="button"

@@ -73,7 +73,7 @@ export function TemplateModelPoolPicker({
 
   return (
     <div style={{ display: 'grid', gap: 8 }}>
-      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
         <span
           style={{
             fontSize: 9,
@@ -132,7 +132,15 @@ export function TemplateModelPoolPicker({
                   background: 'var(--bg-base)',
                 }}
               >
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6 }}>
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 8,
+                    marginBottom: 6,
+                    flexWrap: 'wrap',
+                  }}
+                >
                   <span style={{ fontSize: 11, fontWeight: 800, color: 'var(--fg-strong)' }}>
                     {provider.name}
                   </span>

@@ -36,8 +36,12 @@ import {
   PlusIcon,
   SyncIcon,
   TemplateIcon,
+  ViewListIcon,
 } from '../runtime/shared/TeamIcons.js';
+import { MEDIA } from '../../../styles/breakpoints.js';
+import { useMediaQuery } from '../../../styles/use-media-query.js';
 import { SPECIALTY_LABEL } from './templates/template-architecture.js';
+import { TemplateListDrawer } from './templates/TemplateListDrawer.js';
 import { TemplateListSidebar } from './templates/TemplateListSidebar.js';
 import { TemplateLayerRosterEditor } from './templates/TemplateLayerRosterEditor.js';
 import { RolePromptPreviewPanel } from '../runtime/shared/RolePromptPreviewPanel.js';
@@ -131,6 +135,14 @@ async function runAssignModelsOnce(ctx: {
 
 export default function TeamTemplatesPage() {
   const navigate = useNavigate();
+  /**
+   * 窄屏 / 手机端布局：≤1179（与设置页 `useCompactSettingsLayout` 同源的「桌面以下」
+   * 断点）把「左侧 256px 列表 + 右侧工作区」双栏收成单列，列表收进抽屉。
+   */
+  const isCompactLayout = useMediaQuery(MEDIA.belowDesktop);
+  const isMobileLayout = useMediaQuery(MEDIA.mobile);
+  const [listDrawerOpen, setListDrawerOpen] = useState(false);
+  const closeListDrawer = useCallback(() => setListDrawerOpen(false), []);
   const {
     canCreateTemplate,
     createTemplate,
@@ -232,6 +244,11 @@ export default function TeamTemplatesPage() {
       setSelectedId(templates[0]!.id);
     }
   }, [creating, selectedId, templates]);
+
+  // 视口回到桌面宽度（≥1180）时收起抽屉，避免残留一个看不见的模态状态。
+  useEffect(() => {
+    if (!isCompactLayout) setListDrawerOpen(false);
+  }, [isCompactLayout]);
 
   // 列表加载完成后清理偏好里已不存在的模板 id（删除后避免脏数据残留）。
   const prunePrefs = templatePrefs.prune;
@@ -513,6 +530,25 @@ export default function TeamTemplatesPage() {
     setCreating(true);
   }, [guardSwitch]);
 
+  /** 从列表选模板：窄屏下抽屉一并收起（桌面端无抽屉，close 是 no-op）。 */
+  const handleSelectTemplate = useCallback(
+    (id: string) => {
+      void (async () => {
+        if (!(await guardSwitch())) return;
+        setCreating(false);
+        setSelectedId(id);
+        setListDrawerOpen(false);
+      })();
+    },
+    [guardSwitch],
+  );
+
+  /** 从抽屉里点「组建新模板」：先收起抽屉再进入新建草稿态。 */
+  const handleCreateFromList = useCallback(() => {
+    setListDrawerOpen(false);
+    void handleStartCreate();
+  }, [handleStartCreate]);
+
   const handleDiscard = useCallback(() => {
     if (creating) {
       setCreating(false);
@@ -614,15 +650,18 @@ export default function TeamTemplatesPage() {
       <header
         style={{
           display: 'flex',
+          flexWrap: 'wrap',
           justifyContent: 'space-between',
           alignItems: 'center',
           gap: 10,
-          padding: '10px 14px',
+          padding: isCompactLayout ? '8px 10px' : '10px 14px',
           borderBottom: '1px solid var(--border-subtle)',
           background: 'var(--bg-overlay)',
         }}
       >
-        <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
+        <div
+          style={{ display: 'flex', gap: 10, alignItems: 'center', minWidth: 0, flexWrap: 'wrap' }}
+        >
           <button
             type="button"
             onClick={() => navigate('/team')}
@@ -638,19 +677,48 @@ export default function TeamTemplatesPage() {
               placeItems: 'center',
               cursor: 'pointer',
               color: 'var(--fg-default)',
+              flexShrink: 0,
             }}
             title="返回 Team 页面"
           >
             <CollapseLeftIcon size={14} color="currentColor" />
           </button>
+          {isCompactLayout && (
+            <button
+              type="button"
+              onClick={() => setListDrawerOpen(true)}
+              aria-label="打开模板列表"
+              title="打开模板列表"
+              style={{
+                appearance: 'none',
+                border: '1px solid var(--border-subtle)',
+                background: 'var(--bg-surface)',
+                borderRadius: 8,
+                padding: '6px 10px',
+                fontSize: 11,
+                fontWeight: 700,
+                color: 'var(--fg-default)',
+                cursor: 'pointer',
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 4,
+                flexShrink: 0,
+              }}
+            >
+              <ViewListIcon size={12} color="currentColor" />
+              模板列表
+            </button>
+          )}
           <TemplateIcon size={18} color="var(--accent)" />
-          <div style={{ display: 'grid', gap: 1 }}>
+          <div style={{ display: 'grid', gap: 1, minWidth: 0 }}>
             <span style={{ fontSize: 16, fontWeight: 800, color: 'var(--fg-strong)' }}>
               团队模板
             </span>
-            <span style={{ fontSize: 10, color: 'var(--fg-muted)' }}>
-              五层 roster · 复用至新建会话向导
-            </span>
+            {!isMobileLayout && (
+              <span style={{ fontSize: 10, color: 'var(--fg-muted)' }}>
+                五层 roster · 复用至新建会话向导
+              </span>
+            )}
           </div>
           <span
             style={{
@@ -669,7 +737,7 @@ export default function TeamTemplatesPage() {
             {templateCount}
           </span>
         </div>
-        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
           {feedback && (
             <span
               style={{
@@ -802,40 +870,36 @@ export default function TeamTemplatesPage() {
         </div>
       </header>
 
-      {/* Two-column body: list + full-width workspace */}
+      {/* Two-column body: list + full-width workspace（窄屏单列，列表收进抽屉） */}
       <div
         style={{
           display: 'grid',
-          gridTemplateColumns: '256px 1fr',
+          gridTemplateColumns: isCompactLayout ? 'minmax(0, 1fr)' : '256px 1fr',
           minHeight: 0,
           overflow: 'hidden',
         }}
       >
-        {/* Left column: list */}
-        <TemplateListSidebar
-          templates={templates}
-          selectedId={creating ? null : selectedId}
-          loading={templateLoading}
-          onSelect={(id) => {
-            void (async () => {
-              if (!(await guardSwitch())) return;
-              setCreating(false);
-              setSelectedId(id);
-            })();
-          }}
-          onCreate={handleStartCreate}
-          canCreate={canCreateTemplate}
-          isFavorite={templatePrefs.isFavorite}
-          onToggleFavorite={templatePrefs.toggleFavorite}
-          usage={templatePrefs.prefs.usage}
-          recentIds={templatePrefs.prefs.recent}
-        />
+        {/* Left column: list（仅桌面；窄屏由 TemplateListDrawer 承载同一份列表） */}
+        {!isCompactLayout && (
+          <TemplateListSidebar
+            templates={templates}
+            selectedId={creating ? null : selectedId}
+            loading={templateLoading}
+            onSelect={handleSelectTemplate}
+            onCreate={handleStartCreate}
+            canCreate={canCreateTemplate}
+            isFavorite={templatePrefs.isFavorite}
+            onToggleFavorite={templatePrefs.toggleFavorite}
+            usage={templatePrefs.prefs.usage}
+            recentIds={templatePrefs.prefs.recent}
+          />
+        )}
 
         {/* Workspace */}
         <div
           style={{
             overflow: 'auto',
-            padding: '16px 24px 96px',
+            padding: isCompactLayout ? '12px 12px 96px' : '16px 24px 96px',
             background: 'var(--bg-base)',
             minWidth: 0,
             position: 'relative',
@@ -860,7 +924,12 @@ export default function TeamTemplatesPage() {
           )}
 
           {!showWorkspace ? (
-            <CenteredEmpty canCreate={canCreateTemplate} onCreate={handleStartCreate} />
+            <CenteredEmpty
+              canCreate={canCreateTemplate}
+              onCreate={handleStartCreate}
+              compact={isCompactLayout}
+              onOpenList={() => setListDrawerOpen(true)}
+            />
           ) : (
             <div
               style={{
@@ -961,6 +1030,7 @@ export default function TeamTemplatesPage() {
               <div
                 style={{
                   display: 'flex',
+                  flexWrap: 'wrap',
                   alignItems: 'center',
                   justifyContent: 'space-between',
                   gap: 12,
@@ -1108,6 +1178,24 @@ export default function TeamTemplatesPage() {
         editable
         onClose={() => setPreviewLayer(null)}
       />
+
+      {/* Narrow-screen template list drawer（与桌面左栏同源的 TemplateListSidebar） */}
+      {isCompactLayout && (
+        <TemplateListDrawer open={listDrawerOpen} onClose={closeListDrawer}>
+          <TemplateListSidebar
+            templates={templates}
+            selectedId={creating ? null : selectedId}
+            loading={templateLoading}
+            onSelect={handleSelectTemplate}
+            onCreate={handleCreateFromList}
+            canCreate={canCreateTemplate}
+            isFavorite={templatePrefs.isFavorite}
+            onToggleFavorite={templatePrefs.toggleFavorite}
+            usage={templatePrefs.prefs.usage}
+            recentIds={templatePrefs.prefs.recent}
+          />
+        </TemplateListDrawer>
+      )}
 
       {/* Delete confirmation */}
       {confirmDeleteId && (
@@ -1272,7 +1360,17 @@ function ValidationSummary({ issues }: { issues: TemplateIssue[] }) {
   );
 }
 
-function CenteredEmpty({ canCreate, onCreate }: { canCreate: boolean; onCreate: () => void }) {
+function CenteredEmpty({
+  canCreate,
+  onCreate,
+  compact,
+  onOpenList,
+}: {
+  canCreate: boolean;
+  onCreate: () => void;
+  compact?: boolean;
+  onOpenList?: () => void;
+}) {
   return (
     <div
       style={{
@@ -1295,8 +1393,33 @@ function CenteredEmpty({ canCreate, onCreate }: { canCreate: boolean; onCreate: 
           lineHeight: 1.6,
         }}
       >
-        从左侧列表选择一个模板来查看 / 编辑五层 roster，或组建一个新模板。
+        {compact
+          ? '从「模板列表」选择一个模板来查看 / 编辑五层 roster，或组建一个新模板。'
+          : '从左侧列表选择一个模板来查看 / 编辑五层 roster，或组建一个新模板。'}
       </span>
+      {compact && onOpenList && (
+        <button
+          type="button"
+          onClick={onOpenList}
+          style={{
+            minHeight: 36,
+            borderRadius: 10,
+            border: '1px solid var(--border-default)',
+            color: 'var(--fg-default)',
+            background: 'var(--bg-overlay)',
+            fontSize: 12,
+            fontWeight: 700,
+            cursor: 'pointer',
+            padding: '8px 22px',
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 6,
+          }}
+        >
+          <ViewListIcon size={14} color="currentColor" />
+          打开模板列表
+        </button>
+      )}
       {canCreate && (
         <button
           type="button"

@@ -98,6 +98,32 @@ describe('createTeamMentionFileSearch', () => {
     expect(result).toEqual({ files: ['src/app.ts'], directories: ['src'] });
   });
 
+  it('refresh 选项透传给工作区客户端', async () => {
+    searchFileIndexResultMock.mockResolvedValueOnce({
+      ok: true,
+      retryable: false,
+      truncated: false,
+      files: ['src/app.ts'],
+      directories: ['src'],
+    });
+    const search = createTeamMentionFileSearch({
+      workspaceDirectory: '/workspace/demo',
+      gatewayUrl: 'https://gateway.test',
+      token: 'token-test',
+      sessionId: null,
+    });
+    const controller = new AbortController();
+
+    await search('app', controller.signal, { refresh: true });
+
+    expect(searchFileIndexResultMock).toHaveBeenCalledWith('token-test', '/workspace/demo', {
+      query: 'app',
+      limit: MENTION_SEARCH_LIMIT,
+      signal: controller.signal,
+      refresh: true,
+    });
+  });
+
   it('已有会话时把 sessionId 透传给索引检索（网关据此解析 SSH 绑定）', async () => {
     searchFileIndexResultMock.mockResolvedValueOnce({
       ok: true,

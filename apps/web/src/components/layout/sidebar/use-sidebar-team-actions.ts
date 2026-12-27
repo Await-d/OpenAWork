@@ -8,6 +8,7 @@
 import { useCallback, useState } from 'react';
 import { createTeamClient } from '@openAwork/web-client';
 import { useAuthStore } from '../../../stores/auth/auth.js';
+import { useUIStateStore } from '../../../stores/ui/uiState.js';
 import { requestSessionListRefresh } from '../../../utils/session/session-list-events.js';
 import { copyTextToClipboard } from '../file-tree/file-tree-actions.js';
 
@@ -116,6 +117,7 @@ export function useSidebarTeamActions() {
       setDeletingSessionId(sessionId);
       try {
         await createTeamClient(gatewayUrl).deleteSession(accessToken, sessionId);
+        useUIStateStore.getState().closeTeamSessionTabs([sessionId]);
         requestSessionListRefresh();
       } catch (err) {
         console.error('[TeamSession] 删除失败:', err);

@@ -111,3 +111,35 @@ describe('useTeamComposerDraft — 切会话换桶', () => {
     expect(result.current.input).toBe('');
   });
 });
+
+describe('useTeamComposerDraft — 同会话双实例实时同步（TB-004）', () => {
+  it('同一会话挂载两个实例时，一端输入实时同步到另一端', () => {
+    const first = renderDraftHook('s-dual');
+    const second = renderDraftHook('s-dual');
+
+    act(() => {
+      first.result.current.setInput('抽屉里写了一半的草稿');
+    });
+    expect(second.result.current.input).toBe('抽屉里写了一半的草稿');
+
+    act(() => {
+      second.result.current.setInput('主对话区继续补全');
+    });
+    expect(first.result.current.input).toBe('主对话区继续补全');
+  });
+
+  it('一端清空草稿后另一端同步清空，且不会覆盖另一端正在编辑的其它会话', () => {
+    const first = renderDraftHook('s-dual');
+    const other = renderDraftHook('s-other');
+
+    act(() => {
+      first.result.current.setInput('待发送');
+      other.result.current.setInput('别的会话草稿');
+    });
+    act(() => {
+      first.result.current.setInput('');
+    });
+    expect(first.result.current.input).toBe('');
+    expect(other.result.current.input).toBe('别的会话草稿');
+  });
+});

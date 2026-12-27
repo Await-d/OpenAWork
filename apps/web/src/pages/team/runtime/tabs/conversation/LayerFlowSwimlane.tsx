@@ -10,7 +10,7 @@
  *     把高度让给有内容的泳道，避免"内容少时空泳道各占一份高度"。
  *
  * 交互：
- *   - 打开自动滚到最右（最新一条交接），此后仅在用户停留在最右附近时跟随新增；
+ *   - 打开定位到链路起点（最左），先看到上级节点，再向右浏览下级；仅在用户停留在最右附近时跟随新增；
  *   - 滚轮纵向增量转为横向滚动（轨迹浏览的主交互）；
  *   - 选中某条交接时沿交接链聚焦：链上节点/连线保持，其余淡化。
  */
@@ -22,12 +22,16 @@ import { STATE_COLOR, STATE_LABELS } from './layer-flow-state.js';
 import { LayerFlowSwimlaneNode } from './LayerFlowSwimlaneNode.js';
 import {
   SWIMLANE_AXIS_HEIGHT,
+  SWIMLANE_MIN_LANE_HEIGHT,
   buildSwimlaneLinkPath,
+  isSwimlaneLaneCollapsed,
   measureSwimlane,
   resolveSwimlaneColumnWidth,
   resolveSwimlaneFocusHandoffIds,
   resolveSwimlaneLaneCenters,
   resolveSwimlaneLaneMetrics,
+  resolveSwimlaneNodeHeight,
+  resolveSwimlaneNodeWidth,
   swimlaneColumnLeft,
   swimlaneLaneTotalHeight,
   type SwimlaneLane,
@@ -63,8 +67,18 @@ export function LayerFlowSwimlane({
     () => resolveSwimlaneLaneMetrics(model.lanes, availableHeight),
     [availableHeight, model.lanes],
   );
+  const nodeWidth = resolveSwimlaneNodeWidth(columnWidth);
   const laneCenters = useMemo(() => resolveSwimlaneLaneCenters(laneMetrics), [laneMetrics]);
-  const geometry = measureSwimlane(columnCount, columnWidth, swimlaneLaneTotalHeight(laneMetrics));
+  const laneHeights = useMemo(() => laneMetrics.map((metric) => metric.height), [laneMetrics]);
+  const arrowStates = useMemo(
+    () => Array.from(new Set(model.links.map((link) => link.state))),
+    [model.links],
+  );
+  // 泳道高度可能不等（空泳道折叠），画布高度直接取各泳道高度之和。
+  const geometry = {
+    ...measureSwimlane(columnCount, columnWidth),
+    height: swimlaneLaneTotalHeight(laneMetrics),
+  };
   const focusedHandoffIds = useMemo(
     () => resolveSwimlaneFocusHandoffIds(model, selectedHandoffId),
     [model, selectedHandoffId],
@@ -78,7 +92,8 @@ export function LayerFlowSwimlane({
     const previousCount = previousColumnCountRef.current;
     previousColumnCountRef.current = columnCount;
     if (previousCount === 0) {
-      element.scrollLeft = element.scrollWidth;
+      // 从链路起点（上级）开始展示：滚到最右会只看到末级子节点，看不到它们来自哪里。
+      element.scrollLeft = 0;
       return;
     }
     if (columnCount <= previousCount) {
@@ -119,6 +134,7 @@ export function LayerFlowSwimlane({
         {model.lanes.map((lane, index) => (
           <LaneLabel
             key={lane.layer}
+            collapsed={isSwimlaneLaneCollapsed(lane)}
             lane={lane}
             laneHeight={laneMetrics[index]?.height ?? 0}
             onSelectLane={onSelectLane}
@@ -146,16 +162,24 @@ export function LayerFlowSwimlane({
           <div className="team-conv-swimlane__lanes" style={{ height: geometry.height }}>
             {model.lanes.map((lane, index) => {
               const metrics = laneMetrics[index];
+              const collapsed = isSwimlaneLaneCollapsed(lane);
               return (
                 <div
                   key={lane.layer}
                   className="team-conv-swimlane__lane"
                   data-empty={lane.empty ? 'true' : 'false'}
+                  data-collapsed={collapsed ? 'true' : 'false'}
                   data-layer={lane.layer}
                   style={{ height: metrics?.height ?? 0, top: metrics?.top ?? 0 }}
                 />
               );
             })}
+
+            <div
+              aria-hidden="true"
+              className="team-conv-swimlane__grid"
+              style={{ backgroundSize: `${columnWidth}px 100%` }}
+            />
 
             <svg
               aria-hidden="true"
@@ -165,11 +189,30 @@ export function LayerFlowSwimlane({
               viewBox={`0 0 ${geometry.width} ${geometry.height}`}
               width={geometry.width}
             >
+              <defs>
+                {arrowStates.map((state) => (
+                  <marker
+                    key={state}
+                    id={`team-swimlane-arrow-${state}`}
+                    viewBox="0 0 8 8"
+                    refX="7"
+                    refY="4"
+                    markerWidth="5"
+                    markerHeight="5"
+                    orient="auto"
+                  >
+                    <path
+                      d="M 0 0 L 8 4 L 0 8 Z"
+                      style={{ fill: STATE_COLOR[state] ?? 'var(--fg-muted)' }}
+                    />
+                  </marker>
+                ))}
+              </defs>
               {model.links.map((link) => (
                 <path
                   key={link.handoffId}
                   className="team-conv-swimlane__link"
-                  d={buildSwimlaneLinkPath(link, columnWidth, laneCenters)}
+                  d={buildSwimlaneLinkPath(link, columnWidth, laneCenters, nodeWidth, laneHeights)}
                   data-active={link.active ? 'true' : 'false'}
                   data-dim={
                     focusedHandoffIds !== null && !focusedHandoffIds.has(link.handoffId)
@@ -177,6 +220,7 @@ export function LayerFlowSwimlane({
                       : 'false'
                   }
                   data-state={link.state}
+                  markerEnd={`url(#team-swimlane-arrow-${link.state})`}
                   style={{ stroke: STATE_COLOR[link.state] ?? 'var(--fg-muted)' }}
                 />
               ))}
@@ -189,6 +233,10 @@ export function LayerFlowSwimlane({
                 dim={focusedHandoffIds !== null && !focusedHandoffIds.has(node.handoffId)}
                 laneCenterY={laneCenters[node.laneIndex] ?? 0}
                 node={node}
+                nodeHeight={resolveSwimlaneNodeHeight(
+                  laneMetrics[node.laneIndex]?.height ?? SWIMLANE_MIN_LANE_HEIGHT,
+                )}
+                nodeWidth={nodeWidth}
                 onSelect={onSelectHandoff}
                 selected={node.handoffId === selectedHandoffId}
                 timeLabel={model.columns[index]?.label ?? '—'}
@@ -220,10 +268,12 @@ export function LayerFlowSwimlane({
 }
 
 function LaneLabel({
+  collapsed,
   lane,
   laneHeight,
   onSelectLane,
 }: {
+  collapsed: boolean;
   lane: SwimlaneLane;
   laneHeight: number;
   onSelectLane: (layer: TeamRoleLayer) => void;
@@ -239,6 +289,7 @@ function LaneLabel({
       className="team-conv-swimlane__lane-label"
       data-active={lane.active ? 'true' : 'false'}
       data-clickable={clickable ? 'true' : 'false'}
+      data-collapsed={collapsed ? 'true' : 'false'}
       data-empty={lane.empty ? 'true' : 'false'}
       data-layer={lane.layer}
       disabled={!clickable}

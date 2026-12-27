@@ -52,6 +52,25 @@ describe('buildTeamHandoffEventGroups', () => {
     });
   });
 
+  it('交接事件摘要去掉文件路径清单并只显示可读任务标题', () => {
+    const [group] = buildTeamHandoffEventGroups({
+      handoffs: [
+        handoff({
+          id: 'h-clean',
+          fromRoleLayer: 'pm2',
+          toRoleLayer: 'executor',
+          fromSessionId: 'root',
+          toSessionId: 'c1',
+          summary:
+            '[crates/blog-server/src/db/post_repo.rs, docs/verification/a.md] 实现文章保存事务化与失败整体回滚 - 写入失败后恢复',
+        }),
+      ],
+      layerNodes,
+      sessionId: 'root',
+    });
+    expect(group?.event.summary).toBe('实现文章保存事务化与失败整体回滚');
+  });
+
   it('失败 handoff 的人性化失败原因；无 startedAt 时 createdAt 回落 updatedAt', () => {
     const [group] = buildTeamHandoffEventGroups({
       handoffs: [

@@ -152,7 +152,6 @@ function InlineField({
                 color: 'var(--fg-strong)',
                 fontSize: 11,
                 flex: 1,
-                outline: 'none',
               }}
               disabled={saving}
               autoFocus

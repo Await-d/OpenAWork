@@ -34,7 +34,7 @@ const CHECKLIST = [
 
 export function NewTeamWorkspaceHero() {
   return (
-    <div style={HERO_PANE_STYLE} aria-hidden="true">
+    <div style={HERO_PANE_STYLE} aria-hidden="true" data-team-workspace-modal-hero="true">
       <div style={HERO_DECOR_STYLE} />
       <div style={HERO_DECOR_2_STYLE} />
 

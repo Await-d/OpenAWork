@@ -26,6 +26,7 @@ import {
 } from '../../../../../stores/team/team-events.js';
 import {
   countActionablePendingClarifications,
+  resolveClarificationNodeId,
   resolveSupersededClarificationIds,
 } from '../../../../../stores/team/clarification-identity.js';
 import { useAuthStore } from '../../../../../stores/auth/auth.js';
@@ -329,6 +330,17 @@ interface ClarificationsPanelProps {
    */
   filterSessionId?: string | null;
   /**
+   * 按会话作用域过滤（会话根 + 子树 + handoff 端点）：对话内联面板用。
+   * 提供时优先于 filterSessionId。
+   */
+  sessionScope?: ReadonlySet<string> | null;
+  /**
+   * 仅展示仍需回答的待办：隐藏已回答 / 已被新一轮取代的条目；
+   * 没有可回答的 pending 时直接返回 null。对话流内联常驻提示用，
+   * 避免历史已答内容长期占屏。
+   */
+  pendingOnly?: boolean;
+  /**
    * 当用户提交澄清回答失败时的可选回调。
    * 默认行为：在 console 输出错误，并保留 store 中的 pending 状态不动。
    */
@@ -360,6 +372,8 @@ async function runClarificationCardActionOnce(ctx: {
 
 export function ClarificationsPanel({
   filterSessionId = null,
+  sessionScope = null,
+  pendingOnly = false,
   onError,
   headerExtra,
 }: ClarificationsPanelProps) {
@@ -369,14 +383,27 @@ export function ClarificationsPanel({
   const dismiss = useClarificationStore((s) => s.dismiss);
 
   const filtered = useMemo(() => {
+    if (sessionScope) {
+      return items.filter(
+        (item) => sessionScope.has(item.sessionId) || sessionScope.has(item.fromSessionId),
+      );
+    }
     if (!filterSessionId) return items;
     return items.filter((item) => item.sessionId === filterSessionId);
-  }, [items, filterSessionId]);
+  }, [items, filterSessionId, sessionScope]);
 
-  const pending = filtered.filter((item) => item.status === 'pending');
-  const answered = filtered.filter((item) => item.status === 'answered');
   const supersededIds = resolveSupersededClarificationIds(filtered);
+  const pending = pendingOnly
+    ? filtered.filter((item) => item.status === 'pending' && !supersededIds.has(item.id))
+    : filtered.filter((item) => item.status === 'pending');
+  const answered = filtered.filter((item) => item.status === 'answered');
   const actionablePendingCount = countActionablePendingClarifications(filtered);
+  // 内联提示在只剩确认节点时把标题切成「需要你确认」，与普通澄清区分开。
+  const CONFIRM_NODE_ID = '__grill_confirm__';
+  const confirmationOnly =
+    pendingOnly &&
+    pending.length > 0 &&
+    pending.every((item) => resolveClarificationNodeId(item) === CONFIRM_NODE_ID);
 
   const pendingGroupMap = new Map<
     string,
@@ -402,6 +429,7 @@ export function ClarificationsPanel({
   );
 
   if (filtered.length === 0) return null;
+  if (pendingOnly && actionablePendingCount === 0) return null;
 
   const handleAnswer = async (item: ClarificationItem, answer: string): Promise<string | null> => {
     if (!gatewayUrl || !accessToken || !item.fromSessionId) {
@@ -456,10 +484,12 @@ export function ClarificationsPanel({
         <span aria-hidden style={{ fontSize: 18 }}>
           🟡
         </span>
-        <span style={TITLE_STYLE}>需要你回答</span>
+        <span style={TITLE_STYLE}>{confirmationOnly ? '需要你确认' : '需要你回答'}</span>
         <span style={HINT_STYLE}>
           {actionablePendingCount > 0
-            ? `${actionablePendingCount} 个澄清待回答（规划层等待你的输入）`
+            ? confirmationOnly
+              ? `${actionablePendingCount} 项待确认（确认后才进入执行）`
+              : `${actionablePendingCount} 个澄清待回答（规划层等待你的输入）`
             : `共 ${filtered.length} 个澄清，全部已回答`}
         </span>
         <span style={{ flex: 1 }} />
@@ -484,7 +514,7 @@ export function ClarificationsPanel({
         </Fragment>
       ))}
 
-      {answered.length > 0 ? (
+      {!pendingOnly && answered.length > 0 ? (
         <div style={ANSWERED_LIST_STYLE}>
           <span
             style={{

@@ -137,7 +137,7 @@ describe('TeamMultiLayerFeed · resolveRawListOrdering 合并顺序', () => {
     expect(ids).toEqual(['earlier', 'later']);
   });
 
-  it('缺失时间戳的消息不被顶到最前，而是继承所在层的位置', () => {
+  it('无法回填时间戳的消息排在可比消息之后', () => {
     const layerA = makeLayer({
       layer: 'executor',
       messages: [message('a0', 5_000), message('a-missing')],
@@ -148,6 +148,16 @@ describe('TeamMultiLayerFeed · resolveRawListOrdering 合并顺序', () => {
 
     expect(ids).toEqual(['b0', 'a0', 'a-missing']);
     expect(ids[0]).not.toBe('a-missing');
+  });
+
+  it('混合缺失时间戳的多层输入保持传递且稳定的全序', () => {
+    const layerA = makeLayer({ layer: 'executor', messages: [message('a0', 100)] });
+    const layerB = makeLayer({ layer: 'tester', messages: [message('b0')] });
+    const layerC = makeLayer({ layer: 'reviewer', messages: [message('c0', 0)] });
+
+    const ids = resolveRawListOrdering([layerA, layerB, layerC]).map((item) => item.message.id);
+
+    expect(ids).toEqual(['c0', 'a0', 'b0']);
   });
 
   it('层首缺失时间戳回填本层首个可比时间戳，同样不被顶到最前', () => {

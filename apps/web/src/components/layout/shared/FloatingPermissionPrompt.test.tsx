@@ -137,6 +137,7 @@ function makePendingPermission(overrides: Record<string, unknown> = {}) {
     reason: '读取目录',
     riskLevel: 'low',
     previewAction: 'bash pwd',
+    status: 'pending',
     ...overrides,
   };
 }
@@ -225,6 +226,83 @@ describe('FloatingPermissionPrompt', () => {
       expect(screen.queryByRole('button', { name: '允许一次' })).toBeNull();
     });
     expect(mocks.requestSessionListRefresh).toHaveBeenCalled();
+  });
+
+  it('其它会话广播空列表不会清掉当前会话的待审批弹窗', async () => {
+    let emitPendingChange:
+      ((sessionId: string, permission: unknown, permissions?: unknown[]) => void) | null = null;
+    mocks.subscribeSessionPendingPermission.mockImplementation(
+      (onChange: (sessionId: string, permission: unknown, permissions?: unknown[]) => void) => {
+        emitPendingChange = onChange;
+        onChange('target-session-1', makePendingPermission(), [makePendingPermission()]);
+        return () => undefined;
+      },
+    );
+
+    render(<FloatingPermissionPrompt />);
+    expect(await screen.findByText('bash')).toBeTruthy();
+
+    await act(async () => {
+      emitPendingChange?.('other-session', null, []);
+    });
+
+    expect(screen.getByText('bash')).toBeTruthy();
+    expect(mocks.createPermissionsListPending).not.toHaveBeenCalled();
+  });
+
+  it('本会话收到未确认消解的空广播时先 listPending 确认，不直接清掉弹窗', async () => {
+    let emitPendingChange:
+      ((sessionId: string, permission: unknown, permissions?: unknown[]) => void) | null = null;
+    mocks.subscribeSessionPendingPermission.mockImplementation(
+      (onChange: (sessionId: string, permission: unknown, permissions?: unknown[]) => void) => {
+        emitPendingChange = onChange;
+        onChange('target-session-1', makePendingPermission(), [makePendingPermission()]);
+        return () => undefined;
+      },
+    );
+    mocks.createPermissionsListPending.mockResolvedValue([makePendingPermissionRequest()]);
+
+    render(<FloatingPermissionPrompt />);
+    expect(await screen.findByText('bash')).toBeTruthy();
+
+    await act(async () => {
+      emitPendingChange?.('target-session-1', null, []);
+    });
+
+    await waitFor(() => {
+      expect(mocks.createPermissionsListPending).toHaveBeenCalledWith(
+        'token-test',
+        'target-session-1',
+      );
+    });
+    expect(screen.getByText('bash')).toBeTruthy();
+  });
+
+  it('deciding 状态的权限展示「正在裁决」且按钮禁用、点击不提交', async () => {
+    const decidingPermission = makePendingPermission({
+      requestId: 'perm-deciding',
+      status: 'deciding',
+    });
+    mocks.sessionsClientGet.mockResolvedValue({
+      id: 'target-session-1',
+      title: '裁决中会话',
+      role_layer: null,
+      metadata_json: '{}',
+    });
+    mocks.subscribeSessionPendingPermission.mockImplementation(
+      (onChange: (sessionId: string, permission: unknown, permissions?: unknown[]) => void) => {
+        onChange('target-session-1', decidingPermission, [decidingPermission]);
+        return () => undefined;
+      },
+    );
+
+    render(<FloatingPermissionPrompt />);
+
+    expect(await screen.findByText('父代理正在自动裁决，请稍候…')).toBeTruthy();
+    const allowOnce = screen.getByRole('button', { name: '允许一次' }) as HTMLButtonElement;
+    expect(allowOnce.disabled).toBe(true);
+    fireEvent.click(allowOnce);
+    expect(mocks.replyPermissionRequest).not.toHaveBeenCalled();
   });
 
   it('错过实时事件时由握手快照恢复待审批弹层', async () => {

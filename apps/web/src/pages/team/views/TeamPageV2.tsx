@@ -26,7 +26,7 @@
  *   - paused：状态栏标记 + 浮动恢复条（不再用单独大横幅）
  *
  * 响应式：
- *   - mobile <768：左侧会话栏抽屉化、3D 隐藏、右侧面板默认折叠
+ *   - mobile <768：左侧会话栏抽屉化、右侧面板默认折叠；3D 入口与「暂停全部」保留在顶栏
  *   - tablet 768-1023：左侧会话栏 200px，右侧覆盖式
  *   - desktop ≥1024：完整三栏
  *
@@ -59,6 +59,7 @@ import { useTeamEditorOverlay } from '../hooks/use-team-editor-overlay.js';
 import { useTeamOfficeScene } from '../hooks/use-team-office-scene.js';
 import { TeamSessionViewStateProvider } from '../hooks/team-session-view-state-context.js';
 import { useMultiSessionAttach } from '../../../stores/team/use-multi-session-attach.js';
+import { useMultiAttachStore } from '../../../stores/team/multi-attach-store.js';
 import { TeamStatusBar } from '../runtime/shell/header/TeamStatusBar.js';
 import {
   PauseConfirmDialog,
@@ -82,6 +83,9 @@ import {
 import { TeamTabBar } from '../runtime/shell/header/TeamTabBar.js';
 import { useBreakpoint, useTeamPageMode } from '../runtime/hooks/use-team-page-state.js';
 import { useAuthStore } from '../../../stores/auth/auth.js';
+import { useSessionTerminals } from '../../../components/conversation-runtime/terminals/use-session-terminals.js';
+import { QuickTerminalPanel } from '../../../components/chat/terminal/QuickTerminalPanel.js';
+import { QuickTerminalToggle } from '../../../components/chat/terminal/QuickTerminalToggle.js';
 import { useUIStateStore } from '../../../stores/ui/uiState.js';
 import {
   connectTeamEvents,
@@ -117,6 +121,10 @@ import { toast } from '../../../components/common/feedback/ToastNotification.js'
 import { usePageActivation } from '../../../components/common/routing/CachedRouteOutlet.js';
 import { requestSessionListRefresh } from '../../../utils/session/session-list-events.js';
 import { isPathWithinRoot } from '../../../utils/workspace-path.js';
+import {
+  TEAM_STATE_APPLIED_EVENT,
+  notifyTeamStateChanged,
+} from '../../../utils/team/team-state-events.js';
 import { useLinkPreviewRequest } from '../../../utils/preview/use-link-preview-request.js';
 import {
   TeamFocusHandoffBanner,
@@ -129,6 +137,8 @@ import {
   type RuntimeResumeNotice,
 } from './team-page-v2-runtime-resume-notice.js';
 import { resolveMatchedSharedSessionDetail } from '../runtime/data/team-runtime-shared-context.js';
+import { resolveTeamChangeScope } from '../runtime/data/team-change-access.js';
+import { useTeamReviewRevision } from '../runtime/hooks/use-team-review-revision.js';
 import { TeamPageV2RuntimeNotices } from './TeamPageV2RuntimeNotices.js';
 import { useTeamRuntimePauseControl } from './use-team-runtime-pause-control.js';
 import { TeamPageMiddleArea } from './TeamPageMiddleArea.js';
@@ -268,7 +278,13 @@ export default function TeamPageV2() {
   const pendingSelectedTeamIdRef = useRef<string | null>(null);
   /** 跨会话跳转时，等目标会话装载完再应用一次的 tab 意图。 */
   const pendingMiddleTabRef = useRef<{ sessionId: string; tab: MiddleTabKey } | null>(null);
+  /**
+   * 已为该会话作用域做过默认角色兜底的标记：3D 场景里用户主动取消选择后
+   * selectedAgentId 会变空串，不能立刻又被兜底 effect 选回默认角色。
+   */
+  const autoSelectedAgentScopeRef = useRef<string | null>(null);
   const [showNewWorkspaceModal, setShowNewWorkspaceModal] = useState(false);
+  const [terminalPanelOpen, setTerminalPanelOpen] = useState(false);
   const [showNewSessionModal, setShowNewSessionModal] = useState(false);
   const [initialTemplateId, setInitialTemplateId] = useState<string | null>(null);
   const [initialWorkingDirectory, setInitialWorkingDirectory] = useState<string | null>(null);
@@ -290,6 +306,22 @@ export default function TeamPageV2() {
     }
     return SIDEBAR_WIDTH;
   });
+  // 工作台现场从后台回灌后同步左侧栏的开合与宽度。
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const handler = () => {
+      setSidebarCollapsed(window.localStorage.getItem('teamV2.leftSidebar.collapsed') === '1');
+      const saved = window.localStorage.getItem('teamV2.leftSidebar.width');
+      if (saved) {
+        const parsed = parseInt(saved, 10);
+        if (!Number.isNaN(parsed) && parsed >= SIDEBAR_MIN_WIDTH && parsed <= SIDEBAR_MAX_WIDTH) {
+          setSidebarWidth(parsed);
+        }
+      }
+    };
+    window.addEventListener(TEAM_STATE_APPLIED_EVENT, handler);
+    return () => window.removeEventListener(TEAM_STATE_APPLIED_EVENT, handler);
+  }, []);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [selectedWorkspacePath, setSelectedWorkspacePath] = useState<string | null>(null);
   const [focusedHandoffId, setFocusedHandoffId] = useState<string | null>(null);
@@ -319,6 +351,33 @@ export default function TeamPageV2() {
     gatewayUrl,
     enabled: Boolean(accessToken) && pageActive,
   });
+  // 团队主会话的快捷终端：与 chat 共用 QuickTerminalPanel / useSessionTerminals，
+  // 面板打开时才开始同步终端列表（关闭时不空转轮询）。
+  const teamTerminalSessionId = selectedTeamId || null;
+  const teamSessionTerminals = useSessionTerminals({
+    currentSessionId: teamTerminalSessionId,
+    gatewayUrl,
+    token: accessToken,
+    syncEnabled: Boolean(teamTerminalSessionId) && pageActive && terminalPanelOpen,
+  });
+  const handleToggleTerminalPanel = useCallback(() => {
+    setTerminalPanelOpen((previous) => !previous);
+  }, []);
+  // 主会话的多路 SSE 事件里带上终端 started/output/exited 时同步到终端列表，
+  // 与 chat 端一样不必等下一次轮询；未连上 multi-attach 时由面板轮询兜底。
+  const applyTeamTerminalRunEvent = teamSessionTerminals.applyRunEvent;
+  useEffect(() => {
+    if (!teamTerminalSessionId || !accessToken) return undefined;
+    return useMultiAttachStore.getState().registerHandler(teamTerminalSessionId, (event) => {
+      if (
+        event.type === 'terminal_started' ||
+        event.type === 'terminal_output' ||
+        event.type === 'terminal_exited'
+      ) {
+        applyTeamTerminalRunEvent(event);
+      }
+    });
+  }, [accessToken, applyTeamTerminalRunEvent, teamTerminalSessionId]);
   const canCreateWorkspace = Boolean(accessToken);
   const mode = useTeamPageMode();
   const breakpoint = useBreakpoint();
@@ -330,8 +389,8 @@ export default function TeamPageV2() {
   const globalUnreadCount = useTeamNotificationStore((s) => s.unreadCount);
   const clarificationPending = useClarificationStore((s) => s.pendingCount);
   const clarificationItems = useClarificationStore((s) => s.items);
-  // 3D 场景状态 + 办公全屏开关（ESC 退出）收敛到 useTeamOfficeScene；
-  // officeSceneState 同时供中间区与全屏视图共享。
+  // 3D 场景共享状态 + 办公全屏开关（ESC 退出）收敛到 useTeamOfficeScene；
+  // studioState 同时供中间区与全屏视图共享（相机 / 后处理参数）。
   const officeScene = useTeamOfficeScene({ viewState });
   const teamClient = useMemo(() => createTeamClient(gatewayUrl), [gatewayUrl]);
 
@@ -411,10 +470,16 @@ export default function TeamPageV2() {
   }, [data.sessions, drawerTarget, selectedTeamId, setDrawerTarget, setDrawerVisible]);
 
   useEffect(() => {
-    if (!selectedAgentId && data.defaultSelectedAgentId) {
-      setSelectedAgentId(data.defaultSelectedAgentId);
+    const scope = selectedTeamId || '';
+    if (selectedAgentId) {
+      autoSelectedAgentScopeRef.current = scope;
+      return;
     }
-  }, [data.defaultSelectedAgentId, selectedAgentId]);
+    if (!data.defaultSelectedAgentId) return;
+    if (autoSelectedAgentScopeRef.current === scope) return;
+    autoSelectedAgentScopeRef.current = scope;
+    setSelectedAgentId(data.defaultSelectedAgentId);
+  }, [data.defaultSelectedAgentId, selectedAgentId, selectedTeamId]);
 
   useEffect(() => {
     if (
@@ -514,6 +579,35 @@ export default function TeamPageV2() {
         : null,
     [data.activeSharedSession, data.selectedSharedSession, isSelectedSharedSession, selectedTeamId],
   );
+  const teamChangeScope = useMemo(
+    () =>
+      resolveTeamChangeScope({
+        selectedTeamId,
+        isSharedSession: isSelectedSharedSession,
+        sharedPermission: selectedSharedSession?.share.permission ?? null,
+        sharedWorkspacePath: selectedSharedSession?.share.workspacePath ?? null,
+        sessionWorkspacePath:
+          data.sessions.find((session) => session.id === selectedTeamId)?.workspacePath ??
+          selectedTeam?.workingDirectory ??
+          null,
+        fallbackWorkspacePath: fileTreeWorkspacePath,
+      }),
+    [
+      data.sessions,
+      fileTreeWorkspacePath,
+      isSelectedSharedSession,
+      selectedSharedSession?.share.permission,
+      selectedSharedSession?.share.workspacePath,
+      selectedTeam?.workingDirectory,
+      selectedTeamId,
+    ],
+  );
+  const teamChangeRevision = useTeamReviewRevision({
+    enabled: Boolean(selectedTeamId),
+    sessionId: teamChangeScope.sessionId,
+    workspacePath: teamChangeScope.workspacePath,
+    sessionStatus: selectedTeam?.status ?? null,
+  });
   const selectedRuntimeSessionScope = useMemo(() => {
     if (!selectedTeamId || isSelectedSharedSession) {
       return null;
@@ -588,11 +682,11 @@ export default function TeamPageV2() {
   const isMobile = breakpoint === 'mobile';
   const isTablet = breakpoint === 'tablet';
 
-  // 移动端：默认折叠左侧会话栏 + 隐藏 3D
+  // 移动端：默认折叠左侧会话栏；3D 入口在手机端同样保留（用户明确要求）。
   const effectiveSidebarCollapsed = isMobile ? true : sidebarCollapsed;
   // 专注模式：收起左侧栏，全宽展示中间区
   const effectiveFocusMode = focusMode && !isMobile;
-  const showOffice = !isMobile;
+  const showOffice = true;
 
   const handleToggleSidebar = () => {
     if (isMobile) {
@@ -603,6 +697,7 @@ export default function TeamPageV2() {
       const next = !prev;
       if (typeof window !== 'undefined') {
         window.localStorage.setItem('teamV2.leftSidebar.collapsed', next ? '1' : '0');
+        notifyTeamStateChanged();
       }
       return next;
     });
@@ -612,6 +707,7 @@ export default function TeamPageV2() {
     setSidebarWidth(width);
     if (typeof window !== 'undefined') {
       window.localStorage.setItem('teamV2.leftSidebar.width', String(width));
+      notifyTeamStateChanged();
     }
   }, []);
 
@@ -626,6 +722,7 @@ export default function TeamPageV2() {
       const next = !prev;
       if (typeof window !== 'undefined') {
         window.localStorage.setItem('teamV2.leftSidebar.collapsed', next ? '1' : '0');
+        notifyTeamStateChanged();
       }
       return next;
     });
@@ -765,6 +862,7 @@ export default function TeamPageV2() {
     staleHandoffCount,
     canManageSelectedRuntimeTree,
     refreshWorkspaceSnapshot,
+    refreshRuntime: data.refreshRuntime,
   });
 
   const handleSelectLayerSession = useCallback(() => {
@@ -799,9 +897,10 @@ export default function TeamPageV2() {
       setShowNewSessionModal(false);
       setInitialTemplateId(null);
       setInitialWorkingDirectory(null);
-      // 刷新 workspace snapshot，确保新会话立刻出现在 workspaceGroups 中。
-      // 否则 effectiveSessions（优先取 snapshot）还不包含新会话时，纠偏 effect
-      // 会把 selectedTeamId 切回 defaultSelectedTeamId，导致选中态丢失。
+      // 创建后只在这里刷新一次 workspace snapshot（createSession 内部不再重复刷新
+      // `/team/runtime`）：既确保新会话立刻出现在 workspaceGroups 中（否则
+      // effectiveSessions 还不包含新会话时，纠偏 effect 会把 selectedTeamId 切回
+      // defaultSelectedTeamId），又避免创建动作触发两次快照请求。
       refreshWorkspaceSnapshot();
       // 自动选中新创建的会话，让用户立刻看到新会话的对话视图
       selectTeamInternal(createdSessionId);
@@ -918,6 +1017,7 @@ export default function TeamPageV2() {
     (sessionId: string) => {
       void data.deleteSession(sessionId).then((ok) => {
         if (ok) {
+          useUIStateStore.getState().closeTeamSessionTabs([sessionId]);
           // 通知侧边栏会话列表刷新——团队会话删除可能级联删除子会话，
           // useSessions 的本地状态需要从服务器同步。
           requestSessionListRefresh();
@@ -1208,6 +1308,8 @@ export default function TeamPageV2() {
               canActOnRuntimeFailures={canActOnRuntimeFailures}
               canCreateWorkspace={canCreateWorkspace}
               canManageSelectedRuntimeTree={canManageSelectedRuntimeTree}
+              changeRevision={teamChangeRevision}
+              changeScope={teamChangeScope}
               data={data}
               dismissingHandoffIds={dismissingFailedHandoffIds}
               editorOverlay={editorOverlay}
@@ -1222,7 +1324,8 @@ export default function TeamPageV2() {
               isMobile={isMobile}
               middleArea={middleArea}
               middleTab={middleTab}
-              officeSceneState={officeScene.officeSceneState}
+              studioState={officeScene.studioState}
+              officeFullscreenOpen={officeScene.showOfficeFullscreen}
               onCancelHandoff={handleCancelHandoff}
               onClearFocusedHandoff={() => setFocusedHandoffId(null)}
               onDismissFailed={handleDismissFailedHandoffs}
@@ -1246,11 +1349,31 @@ export default function TeamPageV2() {
               selectedTeam={selectedTeam}
               selectedTeamId={selectedTeamId}
               teamWorkspaceDisplayName={teamWorkspaceDisplayName}
+              terminalPanel={
+                selectedTeamId ? (
+                  <QuickTerminalPanel
+                    open={terminalPanelOpen}
+                    onRequestClose={() => setTerminalPanelOpen(false)}
+                    workspacePath={fileTreeWorkspacePath}
+                    gatewayUrl={gatewayUrl}
+                    token={accessToken}
+                    sessionId={selectedTeamId}
+                    terminals={teamSessionTerminals.terminals}
+                    loading={teamSessionTerminals.loading}
+                    onReload={teamSessionTerminals.reload}
+                    onRenameTerminal={teamSessionTerminals.renameTerminal}
+                    onDismissTerminal={teamSessionTerminals.dismissTerminal}
+                    onKillTerminal={teamSessionTerminals.killTerminal}
+                    shellProfiles={teamSessionTerminals.shellProfiles}
+                  />
+                ) : null
+              }
               topBar={
                 selectedTeamId ? (
                   <>
                     <TeamTabBar
                       variant="single"
+                      selectedSessionId={selectedTeamId || null}
                       activePrimary={activePrimary}
                       middleTab={middleTab}
                       onPrimaryChange={handlePrimaryTabChange}
@@ -1285,8 +1408,9 @@ export default function TeamPageV2() {
                       }
                       // classic：状态/操作按钮放最顶上下文行 trailing，避免第二行堆叠
                       // fusion/其它：保持 centerSlot 状态栏 + trailing 摘要
+                      // 移动端：不显示 leading/trailing，状态栏改为独立状态行（含「暂停全部」）
                       centerSlot={
-                        !isMobile && !isClassicWorkbench ? (
+                        !isClassicWorkbench || isMobile ? (
                           <div
                             className="team-v2-control team-v2-control--transparent"
                             style={SUPERBAR_STATUS_TRIGGER_STYLE}
@@ -1305,6 +1429,7 @@ export default function TeamPageV2() {
                               paused={effectiveMode === 'paused'}
                               busy={pauseResumeBusy}
                               selectedSessionId={selectedTeamId || null}
+                              sessionRunning={selectedTeam?.status === 'running'}
                               onPauseAll={canManageSelectedRuntimeTree ? handlePauseAll : undefined}
                               onResumeAll={
                                 canManageSelectedRuntimeTree ? handleRequestResumeAll : undefined
@@ -1317,10 +1442,20 @@ export default function TeamPageV2() {
                         // desktop（含 fusion）优先把「运行状态 + 操作」合并进
                         // 上下文行，与 leading/trailing 三栏同行，压缩顶部纵向占据；
                         // 宽度不足时由 TeamTabBar 内部按实测宽度自动降级。
-                        // tablet 窄屏直接强制独立状态行。
-                        isTablet
+                        // tablet / mobile 窄屏直接强制独立状态行。
+                        isTablet || isMobile
                       }
-                      hideRunStatePill={isClassicWorkbench}
+                      // 移动端状态行已显示运行状态，隐藏 nav 行的重复胶囊，给 3D 入口腾位置
+                      hideRunStatePill={isClassicWorkbench || isMobile}
+                      terminalControlsSlot={
+                        selectedTeamId ? (
+                          <QuickTerminalToggle
+                            open={terminalPanelOpen}
+                            onToggle={handleToggleTerminalPanel}
+                            label="终端"
+                          />
+                        ) : null
+                      }
                       trailingSlot={
                         !isMobile ? (
                           isClassicWorkbench ? (
@@ -1332,6 +1467,7 @@ export default function TeamPageV2() {
                                 paused={effectiveMode === 'paused'}
                                 busy={pauseResumeBusy || retryingFailed}
                                 selectedSessionId={selectedTeamId || null}
+                                sessionRunning={selectedTeam?.status === 'running'}
                                 failCount={failedTaskCount}
                                 focusMode={effectiveFocusMode}
                                 onPauseAll={
@@ -1384,6 +1520,7 @@ export default function TeamPageV2() {
               visible={drawerVisible}
               onClose={() => setDrawerVisible(false)}
               target={drawerTarget}
+              scopeSessionId={selectedTeamId || null}
             />
           ) : null}
           <PauseConfirmDialog
@@ -1457,11 +1594,15 @@ export default function TeamPageV2() {
 
           {officeScene.showOfficeFullscreen ? (
             <TeamPageOfficeScene
-              officeSceneState={officeScene.officeSceneState}
+              studioState={officeScene.studioState}
               selectedAgentId={selectedAgentId}
               runtimeStatus={selectedTeam?.status ?? null}
               selectedSessionTitle={selectedTeam?.title ?? null}
               onSelectAgent={handleSelectAgent}
+              receptionSessionId={middleArea.conversationReceptionSessionId}
+              composerEnabled={inboundComposerEnabled}
+              classicWorkbench={isClassicWorkbench}
+              onOpenSession={handleOpenRoleSession}
               onExitFullscreen={officeScene.exitOfficeFullscreen}
             />
           ) : null}

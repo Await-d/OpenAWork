@@ -110,6 +110,8 @@ export function TabContainer({
   const innerStyle: CSSProperties = {
     ...INNER_BASE,
     maxWidth: maxWidth === 'none' ? undefined : maxWidth,
+    // 限宽时居中，否则长文内容会贴着左侧留出一整条死白。
+    margin: maxWidth === 'none' ? undefined : '0 auto',
     padding: padded ? 'var(--team-tab-container-padding, 16px 18px 22px)' : 0,
   };
 

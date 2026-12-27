@@ -87,6 +87,8 @@ export function BatchPermissionPrompt({
   style,
 }: BatchPermissionPromptProps) {
   const isSubmitting = batchPendingDecision !== null || pendingDecision !== null;
+  const hasActionable = permissions.some((permission) => permission.status !== 'deciding');
+  const batchDisabled = isSubmitting || !hasActionable;
 
   return (
     <div
@@ -113,59 +115,7 @@ export function BatchPermissionPrompt({
         ...style,
       }}
     >
-      {sessionTitle && (
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: 6,
-            fontSize: 11,
-            color: 'var(--fg-muted)',
-            lineHeight: 1.4,
-          }}
-        >
-          <span aria-hidden="true" style={{ fontSize: 12 }}>
-            💬
-          </span>
-          <span>来自</span>
-          {onNavigateToSession ? (
-            <button
-              type="button"
-              onClick={onNavigateToSession}
-              style={{
-                background: 'none',
-                border: 'none',
-                padding: 0,
-                cursor: 'pointer',
-                color: 'var(--accent)',
-                fontWeight: 600,
-                fontSize: 11,
-                maxWidth: 240,
-                overflow: 'hidden',
-                textOverflow: 'ellipsis',
-                whiteSpace: 'nowrap',
-              }}
-              title={`跳转到会话：${sessionTitle}`}
-            >
-              {sessionTitle}
-            </button>
-          ) : (
-            <span
-              style={{
-                fontWeight: 600,
-                color: 'var(--fg-strong)',
-                maxWidth: 240,
-                overflow: 'hidden',
-                textOverflow: 'ellipsis',
-                whiteSpace: 'nowrap',
-              }}
-            >
-              {sessionTitle}
-            </span>
-          )}
-        </div>
-      )}
-
+      {/* 会话标题并入头部同一行：标题异步到达，独立一行会在首帧后把卡片撑高 = 可见跳动。 */}
       <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
         <span
           aria-hidden="true"
@@ -205,6 +155,46 @@ export function BatchPermissionPrompt({
         >
           共 {permissions.length} 项
         </span>
+        <span style={{ flex: 1 }} />
+        {sessionTitle &&
+          (onNavigateToSession ? (
+            <button
+              type="button"
+              onClick={onNavigateToSession}
+              title={`跳转到会话：${sessionTitle}`}
+              style={{
+                background: 'none',
+                border: 'none',
+                padding: 0,
+                cursor: 'pointer',
+                color: 'var(--accent)',
+                fontWeight: 600,
+                fontSize: 10.5,
+                lineHeight: 1.2,
+                maxWidth: 150,
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              来自 {sessionTitle}
+            </button>
+          ) : (
+            <span
+              style={{
+                fontSize: 10.5,
+                lineHeight: 1.2,
+                fontWeight: 600,
+                color: 'var(--fg-muted)',
+                maxWidth: 150,
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              来自 {sessionTitle}
+            </span>
+          ))}
       </div>
 
       <div style={{ fontSize: 11, color: 'var(--fg-muted)', lineHeight: 1.5 }}>
@@ -224,7 +214,8 @@ export function BatchPermissionPrompt({
       >
         {permissions.map((permission) => {
           const rowPending = pendingDecision?.requestId === permission.requestId;
-          const disabled = isSubmitting;
+          const isDeciding = permission.status === 'deciding';
+          const disabled = isSubmitting || isDeciding;
           const riskColor = RISK_COLORS[permission.riskLevel] ?? 'var(--fg-muted)';
           return (
             <div
@@ -339,6 +330,9 @@ export function BatchPermissionPrompt({
                 {rowPending && (
                   <span style={{ fontSize: 10, color: 'var(--fg-muted)' }}>正在提交…</span>
                 )}
+                {isDeciding && (
+                  <span style={{ fontSize: 10, color: 'var(--fg-muted)' }}>正在裁决…</span>
+                )}
               </div>
             </div>
           );
@@ -378,17 +372,17 @@ export function BatchPermissionPrompt({
       <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 2 }}>
         <button
           type="button"
-          disabled={isSubmitting}
+          disabled={batchDisabled}
           onClick={() => onBatchDecide('reject')}
-          style={decisionButtonStyle('danger', isSubmitting)}
+          style={decisionButtonStyle('danger', batchDisabled)}
         >
           全部拒绝
         </button>
         <button
           type="button"
-          disabled={isSubmitting}
+          disabled={batchDisabled}
           onClick={() => onBatchDecide('once')}
-          style={decisionButtonStyle('primary', isSubmitting)}
+          style={decisionButtonStyle('primary', batchDisabled)}
         >
           全部允许一次
         </button>

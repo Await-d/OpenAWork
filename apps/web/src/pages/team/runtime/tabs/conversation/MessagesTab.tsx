@@ -573,7 +573,6 @@ export function MessagesTab({
                         background: 'var(--bg-base)',
                         color: 'var(--fg-strong)',
                         fontSize: 12,
-                        outline: 'none',
                         transition: 'border-color 150ms ease',
                       }}
                     />
@@ -750,7 +749,6 @@ export function MessagesTab({
                 color: 'var(--fg-strong)',
                 fontSize: 12,
                 lineHeight: 1.5,
-                outline: 'none',
                 resize: 'vertical',
                 minHeight: 56,
                 fontFamily: 'inherit',

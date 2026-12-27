@@ -30,53 +30,6 @@ vi.mock('@openAwork/shared-ui', () => ({
   ),
 }));
 
-vi.mock('../../../../../stores/team/team-events.js', async () => {
-  const actual = await vi.importActual('../../../../../stores/team/team-events.js');
-  return {
-    ...actual,
-    useTeamNotificationStore: (selector: (state: { events: unknown[] }) => unknown) =>
-      selector({
-        events: [
-          {
-            type: 'session.inbound.submitted',
-            sessionId: 'b-session-003',
-            timestamp: Date.parse('2026-06-06T10:00:00.000Z'),
-            payload: {
-              blocking: true,
-              reason: 'needs_clarification',
-              fromSessionId: 'pm1-current',
-              context: 'PM1 需要你先补充仓库与部署约束',
-              questions: [
-                { id: 'clarify-1', question: '仓库地址是什么？' },
-                { id: 'clarify-2', question: '部署到哪里？' },
-              ],
-              suggestedActions: [
-                { label: 'GitHub', action: 'select' },
-                { label: 'Google', action: 'select' },
-              ],
-            },
-          },
-          {
-            type: 'session.inbound.submitted',
-            sessionId: 'other-workspace-root',
-            timestamp: Date.parse('2026-06-06T10:01:00.000Z'),
-            payload: {
-              blocking: false,
-              reason: 'needs_clarification',
-              fromSessionId: 'pm1-other',
-              context: '这个是其它工作区的团队动态，不应混进来',
-              questions: [{ id: 'clarify-other', question: '其它会话问题' }],
-            },
-          },
-        ],
-      }),
-    useClarificationStore: (selector: (state: { items: unknown[] }) => unknown) =>
-      selector({
-        items: [],
-      }),
-  };
-});
-
 vi.mock('../../data/team-runtime-reference-data.js', () => ({
   useTeamRuntimeReferenceViewData: () => ({
     error: null,
@@ -100,10 +53,12 @@ vi.mock('../../../conversation/TeamConversationView.js', () => ({
     sessionId,
     composerEnabled,
     afterMessages,
+    fixedAfterMessages,
   }: {
     sessionId: string;
     composerEnabled?: boolean;
     afterMessages?: ReactNode;
+    fixedAfterMessages?: ReactNode;
   }) => (
     <div
       data-testid="team-session-view-mock"
@@ -112,6 +67,7 @@ vi.mock('../../../conversation/TeamConversationView.js', () => ({
     >
       <div>mock-team-session</div>
       <div data-testid="team-session-view-after-messages">{afterMessages}</div>
+      <div data-testid="team-session-view-fixed-after-messages">{fixedAfterMessages}</div>
     </div>
   ),
 }));
@@ -161,6 +117,23 @@ describe('ConversationArea — 三态路由', () => {
 
     const mock = screen.getByTestId('team-session-view-mock');
     expect(mock.getAttribute('data-composer-enabled')).toBe('true');
+  });
+
+  it('conversationFixedAfterMessages 与 conversationAfterMessages 分别透传到固定 / 内联槽位', () => {
+    render(
+      <ConversationArea
+        receptionSessionId="b-session-001"
+        conversationAfterMessages={<div>跟随滚动的内联尾卡</div>}
+        conversationFixedAfterMessages={<div>固定工作流画布</div>}
+      />,
+    );
+
+    expect(screen.getByTestId('team-session-view-after-messages').textContent).toContain(
+      '跟随滚动的内联尾卡',
+    );
+    expect(screen.getByTestId('team-session-view-fixed-after-messages').textContent).toContain(
+      '固定工作流画布',
+    );
   });
 
   it('receptionSessionId 为空 + messagesOverride 缺省 → 走 idle 引导面板', () => {
@@ -242,68 +215,12 @@ describe('ConversationArea — 三态路由', () => {
     expect(getReadyEmptyTitle()).toBeTruthy();
   });
 
-  it('团队动态里的 suggestedActions 渲染为只读标签而不是可点击按钮', () => {
-    render(<ConversationArea receptionSessionId="b-session-003" />);
+  it('间距 token 落在 4/8/12/16/20/24/32/48 标尺上（TB-010）', () => {
+    const { container } = render(<ConversationArea receptionSessionId="b-session-010" />);
+    const root = container.querySelector('.team-conversation-area') as HTMLElement | null;
 
-    expect(screen.getByTestId('team-session-view-after-messages')).toBeTruthy();
-    expect(screen.getByText('团队动态')).toBeTruthy();
-    expect(screen.getByText('GitHub')).toBeTruthy();
-    expect(screen.getByText('Google')).toBeTruthy();
-    expect(screen.queryByText('这个是其它工作区的团队动态，不应混进来')).toBeNull();
-    expect(screen.queryByRole('button', { name: 'GitHub' })).toBeNull();
-    expect(screen.queryByRole('button', { name: 'Google' })).toBeNull();
-  });
-
-  it('团队动态会按当前 team 会话作用域过滤，不混入其它工作区会话', () => {
-    render(<ConversationArea receptionSessionId="b-session-003" />);
-
-    expect(screen.getByText('PM1 需要你先补充仓库与部署约束')).toBeTruthy();
-    expect(screen.queryByText('这个是其它工作区的团队动态，不应混进来')).toBeNull();
-    expect(screen.queryByText('其它会话问题')).toBeNull();
-  });
-
-  it('刷新恢复时即使通知流没有 needs_clarification 事件，也会从 pending clarifications 合成团队动态卡片', async () => {
-    vi.doMock('../../../../../stores/team/team-events.js', async () => {
-      const actual = await vi.importActual('../../../../../stores/team/team-events.js');
-      return {
-        ...actual,
-        useTeamNotificationStore: (selector: (state: { events: unknown[] }) => unknown) =>
-          selector({
-            events: [],
-          }),
-        useClarificationStore: (selector: (state: { items: unknown[] }) => unknown) =>
-          selector({
-            items: [
-              {
-                id: 'clarify-runtime-1',
-                sessionId: 'pm1-session-1',
-                fromSessionId: 'pm1-session-1',
-                question: '仓库地址是什么？',
-                context: '等待你补充 Git 仓库',
-                createdAt: Date.parse('2026-06-06T10:05:00.000Z'),
-                status: 'pending',
-              },
-              {
-                id: 'clarify-runtime-other',
-                sessionId: 'pm1-other',
-                fromSessionId: 'pm1-other',
-                question: '其它工作区问题',
-                context: '其它工作区不应混入当前团队动态',
-                createdAt: Date.parse('2026-06-06T10:06:00.000Z'),
-                status: 'pending',
-              },
-            ],
-          }),
-      };
-    });
-
-    const { ConversationArea: ReimportedConversationArea } = await import('./ConversationArea.js');
-    render(<ReimportedConversationArea receptionSessionId="b-session-004" />);
-
-    expect(screen.getByText('团队动态')).toBeTruthy();
-    expect(screen.getByText('回答澄清问题')).toBeTruthy();
-    expect(screen.queryByText('其它工作区不应混入当前团队动态')).toBeNull();
-    expect(screen.queryByText('其它工作区问题')).toBeNull();
-    expect(screen.queryByRole('button', { name: '回答澄清问题' })).toBeNull();
+    expect(root?.style.getPropertyValue('--team-space-2')).toBe('8px');
+    expect(root?.style.getPropertyValue('--team-space-3')).toBe('12px');
+    expect(root?.style.getPropertyValue('--team-space-8')).toBe('32px');
   });
 });

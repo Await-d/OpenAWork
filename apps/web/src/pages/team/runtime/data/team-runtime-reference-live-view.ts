@@ -58,6 +58,7 @@ export interface TeamRuntimeReferenceLiveViewInput {
   projection: ReturnType<typeof useTeamRuntimeProjection>;
   reconcileStaleDecisions: TeamRuntimeReferenceViewData['reconcileStaleDecisions'];
   reconcileStaleRuntimeThreads: TeamRuntimeReferenceViewData['reconcileStaleRuntimeThreads'];
+  refreshRuntime: NonNullable<TeamRuntimeReferenceViewData['refreshRuntime']>;
   renameWorkspace: TeamRuntimeReferenceViewData['renameWorkspace'];
   replyReview: TeamRuntimeReferenceViewData['replyReview'];
   reviewCards: TeamRuntimeReferenceViewData['reviewCards'];
@@ -271,5 +272,6 @@ export function buildLiveTeamRuntimeReferenceViewData(
     runRuntimeAlertRemediation: input.runRuntimeAlertRemediation,
     reconcileStaleDecisions: input.reconcileStaleDecisions,
     reconcileStaleRuntimeThreads: input.reconcileStaleRuntimeThreads,
+    refreshRuntime: input.refreshRuntime,
   } satisfies TeamRuntimeReferenceViewData;
 }

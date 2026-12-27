@@ -59,7 +59,6 @@ const SELECT_STYLE: CSSProperties = {
   padding: '3px 18px 3px 6px',
   borderRadius: 6,
   cursor: 'pointer',
-  outline: 'none',
   maxWidth: '100%',
 };
 

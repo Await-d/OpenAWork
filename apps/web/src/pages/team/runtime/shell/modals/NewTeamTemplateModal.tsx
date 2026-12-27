@@ -19,18 +19,24 @@ const OVERLAY_STYLE = {
   background: 'color-mix(in srgb, var(--bg-base) 60%, transparent)',
   backdropFilter: 'blur(4px)',
   padding: 16,
+  // 与 ModalShell 同口径：内容高于视口时遮罩可整体滚动。
+  overflowY: 'auto',
+  overscrollBehavior: 'contain',
 } as const;
 
 const MODAL_STYLE = {
   position: 'relative',
   width: 'min(760px, calc(100vw - 32px))',
-  maxHeight: '90vh',
+  maxHeight: 'calc(100vh - 32px)',
   overflow: 'hidden',
   borderRadius: 14,
   background: 'var(--bg-overlay)',
   border: '1px solid var(--border-default)',
   boxShadow: 'var(--shadow-lg)',
   display: 'grid',
+  // 单行轨道必须能被压到 0：否则内部的 TemplateEditor（overflow:auto）拿不到高度上限，
+  // 卡片被 maxHeight 裁掉、内容无法滚动。
+  gridTemplateRows: 'minmax(0, 1fr)',
 } as const;
 
 export function NewTeamTemplateModal({ onClose }: { onClose: () => void }) {

@@ -1,4 +1,5 @@
-import type { HandoffEvent } from '../../../../../stores/team/team-events.js';
+import { cleanUserFacingTaskTitle } from '@openAwork/shared';
+import type { HandoffEvent, TeamRoleLayer } from '../../../../../stores/team/team-events.js';
 import { substateLabelAny } from '../../data/substates.js';
 import { teamEventLayerLabel, teamEventTypeLabel } from '../../data/team-event-labels.js';
 
@@ -10,6 +11,8 @@ export interface TeamDynamicEntry {
   detail?: string;
   eventLabel: string;
   id: string;
+  /** 事件来源层级；工作流画布按它把动态聚合到对应节点。 */
+  layer?: TeamRoleLayer | null;
   layerLabel?: string | null;
   summary: string;
   timeLabel: string;
@@ -115,7 +118,7 @@ function extractSummary(payload: Record<string, unknown>): string {
             ? payload['message'].trim()
             : '';
   if (explicitSummary.length > 0) {
-    return explicitSummary;
+    return cleanUserFacingTaskTitle(explicitSummary, 100) || explicitSummary;
   }
 
   const questionPreview = extractQuestionPreview(payload);
@@ -182,6 +185,11 @@ function shouldDisplayEvent(event: HandoffEvent): boolean {
   if (event.type === 'session.substate.changed') {
     return typeof event.payload['substate'] === 'string';
   }
+  // 普通用户输入已经作为对话消息渲染；动态条再展示一条「收到新输入」纯属重复，
+  // 且会把对话区顶部消息挤出视口。只保留需要用户处理的澄清提示。
+  if (event.type === 'session.inbound.submitted') {
+    return event.payload['reason'] === 'needs_clarification';
+  }
   return true;
 }
 
@@ -198,6 +206,7 @@ function buildMergeKey(entry: TeamDynamicEntry): string {
     entry.title,
     entry.summary,
     entry.detail ?? '',
+    entry.layer ?? '',
     entry.layerLabel ?? '',
     entry.eventLabel,
     entry.actions?.join('|') ?? '',
@@ -212,6 +221,7 @@ function mapEventToDynamicEntry(event: HandoffEvent, index: number): TeamDynamic
     detail: resolveDetail(event, layerLabel) ?? undefined,
     eventLabel: teamEventTypeLabel(event.type),
     id: `team-dynamic-${event.type}-${event.timestamp}-${index}`,
+    layer: event.layer ?? null,
     layerLabel,
     summary: extractSummary(event.payload),
     timeLabel: toTimeLabel(event.timestamp),
@@ -336,7 +346,7 @@ export function filterTeamDynamicEventsForScope(
   });
 }
 
-export function buildTeamDynamicEntries(events: HandoffEvent[]): TeamDynamicEntry[] {
+export function buildTeamDynamicEntries(events: HandoffEvent[], limit = 4): TeamDynamicEntry[] {
   const groups: TeamDynamicEntry[] = [];
   const sorted = events.toSorted((left, right) => left.timestamp - right.timestamp);
 
@@ -356,5 +366,6 @@ export function buildTeamDynamicEntries(events: HandoffEvent[]): TeamDynamicEntr
     groups.push(entry);
   }
 
-  return groups.slice(-4).reverse();
+  const safeLimit = Number.isFinite(limit) ? Math.max(1, Math.floor(limit)) : 4;
+  return groups.slice(-safeLimit).reverse();
 }

@@ -100,6 +100,33 @@
   cursor: grabbing;
 }
 
+/* 3D 力导向画布（3d-force-graph / three）：透明 canvas 透出舞台底纹。
+   tooltip 由 float-tooltip 注入到 .scene-container 内，这里用 Nebula token 覆盖其默认深色胶囊。 */
+.workspace-knowledge-graph-canvas .scene-container {
+  width: 100% !important;
+  height: 100% !important;
+}
+
+.workspace-knowledge-graph-canvas .float-tooltip-kap {
+  min-width: 0;
+  max-width: min(320px, 70vw);
+  padding: 0;
+  border: 1px solid var(--border-emphasis);
+  border-radius: var(--radius-md);
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--bg-overlay) 96%, transparent),
+    color-mix(in srgb, var(--bg-base) 92%, transparent)
+  );
+  box-shadow: var(--shadow-md);
+  color: var(--fg-default);
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.45;
+  pointer-events: none;
+  backdrop-filter: blur(10px);
+}
+
 .workspace-knowledge-graph-toolbar {
   display: flex;
   flex-direction: column;

@@ -119,7 +119,7 @@ export function useTeamConversationViewInteractions(input: {
 
   const handleFocusPendingInteraction = useCallback(() => {
     const firstPendingPermissionRequestId = state.pendingPermissions.find(
-      (permission) => permission.status === 'pending',
+      (permission) => permission.status === 'pending' || permission.status === 'deciding',
     )?.requestId;
     if (firstPendingPermissionRequestId && typeof document !== 'undefined') {
       const targetApprovalBar = document.querySelector<HTMLElement>(
@@ -145,7 +145,10 @@ export function useTeamConversationViewInteractions(input: {
   }, [clarificationPendingCount, state]);
 
   const activePendingPermissionCount = useMemo(
-    () => state.pendingPermissions.filter((permission) => permission.status === 'pending').length,
+    () =>
+      state.pendingPermissions.filter(
+        (permission) => permission.status === 'pending' || permission.status === 'deciding',
+      ).length,
     [state.pendingPermissions],
   );
 

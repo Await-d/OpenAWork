@@ -4,15 +4,18 @@
  *
  * ## 为什么需要这个文件
  *
- * `hideGlobalSidebar`（team 路由 + 窄视口）会把整个 `FusionSidebar` 隐藏 —— 但**紧凑
- * 视口（≤640）下 FusionSidebar 本身是 width:0 且只渲染抽屉**，隐藏它只会让标题栏那个
- * ☰ 变成死按钮：`leftSidebarOpen` 翻转了，却没有任何组件消费它。现场反馈就是
- * 「融合模式下（team 页）打不开抽屉切换」——点 ☰ 没反应，也就切不回 chat。
+ * team 路由 + 窄视口（≤1179）下 team 页自己的侧栏已经移除（会话列表由全局侧栏承载），
+ * 且 team 路由与 chat 视图**同口径**：641–1179 为 Rail + Panel 常驻，≤640 走 compact 抽屉。
+ * 此前 `hideGlobalSidebar` 把整个 FusionSidebar 隐藏，结果 641–1179 的 team 页既没有
+ * Rail 也没有 ☰ 抽屉 → **小平板完全看不见会话列表**（≤640 的手机档由 ☰ 抽屉承接，
+ * 只有这一档缺）。
  *
- * 这里锁住三条：
+ * 现在 `LayoutFusion` 始终渲染 `FusionSidebar`，由它自己的 compact 判据决定
+ * 「Rail + Panel」还是「width:0 抽屉壳」。这里锁住三条：
  *
- * 1. team + 紧凑视口 → 仍然渲染 FusionSidebar（抽屉可开）；
- * 2. team + 非紧凑窄视口（641–1179）→ 仍然隐藏（那里 Rail 会真的占 64px）；
+ * 1. team + 紧凑视口（≤640）→ 渲染 FusionSidebar（抽屉可开）；
+ * 2. team + 非紧凑窄视口（641–1179）→ 同样渲染 FusionSidebar（Rail + Panel 常驻，
+ *    此前这里被隐藏 → 看不见会话列表）；
  * 3. 非 team（chat）→ 照常渲染。
  */
 import { cleanup, render, screen } from '@testing-library/react';
@@ -27,8 +30,7 @@ vi.mock('./TitlebarTabStrip.js', () => ({
   TitlebarTabStrip: () => <div data-testid="titlebar" />,
 }));
 vi.mock('./useFusionLayout.js', () => ({
-  useFusionLayout: ({ shared }: { shared: { hideGlobalSidebar: boolean } }) => ({
-    hideGlobalSidebar: shared.hideGlobalSidebar,
+  useFusionLayout: () => ({
     layoutModeKey: 'fusion',
     sidebarProps: {},
     titlebarProps: {},
@@ -70,8 +72,8 @@ function installMatchMedia(width: number): () => void {
   };
 }
 
-function renderFusion(hideGlobalSidebar: boolean) {
-  const shared = { hideGlobalSidebar } as unknown as LayoutSharedState;
+function renderFusion(isTeamRoute: boolean) {
+  const shared = { isTeamRoute } as unknown as LayoutSharedState;
   return render(<LayoutFusion shared={shared} theme="dark" />);
 }
 
@@ -80,7 +82,7 @@ afterEach(() => {
 });
 
 describe('LayoutFusion · 侧栏渲染条件', () => {
-  it('team + 紧凑视口（≤640）：即使 hideGlobalSidebar 也渲染 FusionSidebar（抽屉可开）', () => {
+  it('team + 紧凑视口（≤640）：渲染 FusionSidebar（抽屉可开）', () => {
     const restore = installMatchMedia(390);
 
     try {
@@ -91,12 +93,12 @@ describe('LayoutFusion · 侧栏渲染条件', () => {
     }
   });
 
-  it('team + 非紧凑窄视口（641–1179）：仍然隐藏（Rail 会真占 64px）', () => {
+  it('team + 非紧凑窄视口（641–1179）：同样渲染 FusionSidebar（Rail + Panel 常驻）', () => {
     const restore = installMatchMedia(800);
 
     try {
       renderFusion(true);
-      expect(screen.queryByTestId('fusion-sidebar')).toBeNull();
+      expect(screen.getByTestId('fusion-sidebar')).toBeTruthy();
     } finally {
       restore();
     }

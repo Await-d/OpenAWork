@@ -82,6 +82,8 @@ export interface TeamFilePreviewPanelProps {
   onOpenInEditor?: (path: string) => void;
   /** 工作区根路径，用于菜单里的相对路径 / 引用到对话；缺失时退回绝对路径。 */
   workspacePath?: string | null;
+  /** 磁盘版本令牌：变化时让 Office / HTML 等派生预览重新读取。 */
+  refreshToken?: number;
 }
 
 export function TeamFilePreviewPanel({
@@ -92,6 +94,7 @@ export function TeamFilePreviewPanel({
   onClose,
   onOpenInEditor,
   workspacePath = null,
+  refreshToken = 0,
 }: TeamFilePreviewPanelProps) {
   const [menu, setMenu] = useState<{ x: number; y: number; selection: string } | null>(null);
 
@@ -228,7 +231,7 @@ export function TeamFilePreviewPanel({
               style={{ flex: 1, margin: 12 }}
             />
           ) : (
-            <FilePreviewPane path={path} content={content} />
+            <FilePreviewPane path={path} content={content} refreshToken={refreshToken} />
           )}
         </ContentContextMenuHost>
       )}

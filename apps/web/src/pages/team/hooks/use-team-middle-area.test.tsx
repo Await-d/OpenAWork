@@ -77,6 +77,26 @@ describe('useTeamMiddleArea', () => {
     expect(result.current.suggestionContext).toBe('failure');
   });
 
+  it('失败态不再叠加建议气泡：首屏已有卡点卡 / 提示卡 / 诊断简报在讲同一件事', () => {
+    const params = baseParams({
+      effectiveMode: 'idle',
+      scopedHandoffs: [failedHandoff()],
+    });
+    const { result } = renderHook(() => useTeamMiddleArea(params as never));
+
+    expect(result.current.suggestionContext).toBe('failure');
+    expect(result.current.showErrorDiagnostics).toBe(true);
+    expect(result.current.showSmartSuggestion).toBe(false);
+  });
+
+  it('空闲无失败时仍保留建议气泡，方便首轮直接填需求', () => {
+    const params = baseParams({ effectiveMode: 'idle' });
+    const { result } = renderHook(() => useTeamMiddleArea(params as never));
+
+    expect(result.current.suggestionContext).toBe('idle');
+    expect(result.current.showSmartSuggestion).toBe(true);
+  });
+
   it('可恢复失败的一键重试走 handoff-failure remediation，而不是 resume-all', async () => {
     const params = baseParams({
       scopedHandoffs: [failedHandoff({ recoverableFailure: true })],

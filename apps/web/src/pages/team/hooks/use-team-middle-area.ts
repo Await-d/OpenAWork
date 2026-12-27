@@ -278,7 +278,7 @@ export function useTeamMiddleArea({
     if (effectiveFocusMode) {
       setFocusMode(false);
     }
-    // 澄清只在「任务 → 待澄清」面板回答：退出专注模式后把该面板滚进视野。
+    // 澄清已内联在输入框上方（对话流内直接回答）；这里退出专注模式后把内联面板滚进视野。
     if (typeof document === 'undefined') return;
     const scrollToClarificationPanel = () => {
       const panel = document.querySelector<HTMLElement>('[data-team-clarification-anchor="true"]');
@@ -288,18 +288,23 @@ export function useTeamMiddleArea({
     requestAnimationFrame(scrollToClarificationPanel);
   }, [effectiveFocusMode, setFocusMode]);
 
-  // classic-only：右侧 layer/todo 工作台；fusion 保持无侧栏（内容仍走中间主 tab）
+  // 层级节点快照：classic 右侧 layer/todo 工作台与工作流画布共用（画布侧会再按会话作用域过滤）。
   const classicLayerNodes = useMemo(() => Array.from(layerNodesMap.values()), [layerNodesMap]);
-  // 右侧 layer/todo 工作台只挂在「对话」相关中间区；其它主 tab 必须回到中间内容切换
-  const classicConversationSurface = middleTab === 'conversation' || middleTab === 'office';
+  // 右侧 layer/todo 工作台只挂在「对话」中间区；其它主 tab（含 office）必须回到中间内容切换。
+  // 注意不能把 office 也算进来：office 是独立 3D 视图（MiddleTabRouter 的 case 'office'），
+  // 若走 classicConversationSurface 会渲染成对话区，导致 3D 按钮第一次点击无任何变化、
+  // 必须点第二次（middleTab 已是 office 时触发全屏）才“进入”。
+  const classicConversationSurface = middleTab === 'conversation';
   const classicConversationChromeActive =
     isClassicWorkbench && Boolean(selectedTeamId) && !isSelectedSharedSession;
   const showErrorDiagnostics =
     !isClassicWorkbench && !isSelectedSharedSession && failedTaskCount > 0;
+  // 失败态不再叠加建议气泡：首屏已经有「当前卡点卡 → 对话流运行提示卡 → 错误诊断简报」
+  // 三处讲同一件事，第四条只会在输入框上方再堆一行红字。建议气泡只服务空闲首轮。
   const showSmartSuggestion =
     !isClassicWorkbench &&
     Boolean(selectedTeamId) &&
-    (suggestionContext === 'failure' || suggestionContext === 'idle') &&
+    suggestionContext === 'idle' &&
     !suggestionDismissed &&
     !isMobile;
   const showWorkbenchSidePanel =

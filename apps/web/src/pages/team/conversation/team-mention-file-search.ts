@@ -80,11 +80,12 @@ export function createTeamMentionFileSearch(
   }
 
   const workspaceClient = createWorkspaceClient(gatewayUrl);
-  return async (query, signal) => {
+  return async (query, signal, options) => {
     const result = await workspaceClient.searchFileIndexResult(token, workspaceDirectory, {
       query,
       limit: MENTION_SEARCH_LIMIT,
       signal,
+      ...(options?.refresh ? { refresh: true } : {}),
       ...(sessionId ? { sessionId } : {}),
       ...(!sessionId && sshConnectionId ? { sshConnectionId } : {}),
       ...(workspaceRoot ? { workspaceRoot } : {}),

@@ -162,7 +162,7 @@ function TraceDetailBody({
           compact
           readOnly
           soloMode
-          beforeMessages={
+          beforeMessagesInline={
             <LayerProcessPanel
               focusHandoffId={null}
               records={handoffs}

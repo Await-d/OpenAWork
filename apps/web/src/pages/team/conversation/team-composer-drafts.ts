@@ -22,6 +22,17 @@ export const TEAM_COMPOSER_DRAFT_MAX_SESSIONS = 24;
 /** key = 归一化后的会话 id，value = 原始输入文本（保留换行与首尾空格）。 */
 const drafts = new Map<string, string>();
 
+/** 按会话订阅草稿变化，供同一会话的多个编辑实例实时同步（TB-004）。 */
+const draftListeners = new Map<string, Set<() => void>>();
+
+function notifyDraftListeners(sessionId: string): void {
+  const listeners = draftListeners.get(sessionId);
+  if (!listeners) return;
+  for (const listener of [...listeners]) {
+    listener();
+  }
+}
+
 /** 会话 id 归一化：空白 / 缺失一律视为「没有会话身份」。 */
 function normalizeSessionId(sessionId: string | null | undefined): string | null {
   if (typeof sessionId !== 'string') return null;
@@ -51,17 +62,24 @@ export function readTeamComposerDraft(sessionId: string | null | undefined): str
 export function writeTeamComposerDraft(sessionId: string | null | undefined, text: string): void {
   const key = normalizeSessionId(sessionId);
   if (!key) return;
-  if (!text.trim()) {
+  const previous = drafts.get(key) ?? '';
+  const next = text.trim() ? text : '';
+  if (!next) {
     drafts.delete(key);
-    return;
+  } else {
+    drafts.delete(key);
+    drafts.set(key, next);
+    // 只可能在一次写入后超出 1 个，但仍用 while 兜住「上限被调小」的改动。
+    while (drafts.size > TEAM_COMPOSER_DRAFT_MAX_SESSIONS) {
+      const oldest = drafts.keys().next();
+      if (oldest.done) break;
+      const evictedKey = oldest.value;
+      drafts.delete(evictedKey);
+      notifyDraftListeners(evictedKey);
+    }
   }
-  drafts.delete(key);
-  drafts.set(key, text);
-  // 只可能在一次写入后超出 1 个，但仍用 while 兜住「上限被调小」的改动。
-  while (drafts.size > TEAM_COMPOSER_DRAFT_MAX_SESSIONS) {
-    const oldest = drafts.keys().next();
-    if (oldest.done) break;
-    drafts.delete(oldest.value);
+  if (previous !== next) {
+    notifyDraftListeners(key);
   }
 }
 
@@ -69,7 +87,37 @@ export function writeTeamComposerDraft(sessionId: string | null | undefined, tex
 export function clearTeamComposerDraft(sessionId: string | null | undefined): void {
   const key = normalizeSessionId(sessionId);
   if (!key) return;
-  drafts.delete(key);
+  const existed = drafts.delete(key);
+  if (existed) {
+    notifyDraftListeners(key);
+  }
+}
+
+/**
+ * 订阅某个会话的草稿变化。返回取消订阅函数。
+ *
+ * 不存在的会话 / 空会话 id 返回 noop；订阅者只会在内容真实变化时被通知。
+ */
+export function subscribeTeamComposerDraft(
+  sessionId: string | null | undefined,
+  listener: () => void,
+): () => void {
+  const key = normalizeSessionId(sessionId);
+  if (!key) return () => undefined;
+  let listeners = draftListeners.get(key);
+  if (!listeners) {
+    listeners = new Set();
+    draftListeners.set(key, listeners);
+  }
+  listeners.add(listener);
+  return () => {
+    const current = draftListeners.get(key);
+    if (!current) return;
+    current.delete(listener);
+    if (current.size === 0) {
+      draftListeners.delete(key);
+    }
+  };
 }
 
 /**
@@ -79,4 +127,5 @@ export function clearTeamComposerDraft(sessionId: string | null | undefined): vo
  */
 export function resetTeamComposerDraftsForTest(): void {
   drafts.clear();
+  draftListeners.clear();
 }

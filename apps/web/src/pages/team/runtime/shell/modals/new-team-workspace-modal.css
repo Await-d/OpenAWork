@@ -63,3 +63,57 @@
   outline-offset: 2px;
   box-shadow: 0 0 0 4px var(--accent-subtle);
 }
+
+/*
+ * 手机视口（≤640px）：收成单列，装饰性 hero 让位给表单，表单区自身滚动、
+ * 动作行吸底，保证「创建工作区 / 取消」始终可点。
+ *
+ * 内联 style 优先级高于普通规则，所以覆盖统一用 !important（与 NewTeamSessionModal 同口径）。
+ */
+@media (max-width: 640px) {
+  [data-team-workspace-modal-overlay] {
+    padding: 12px !important;
+  }
+
+  [data-team-workspace-modal] {
+    width: 100% !important;
+    max-height: calc(100vh - 24px) !important;
+    max-height: calc(100dvh - 24px) !important;
+    display: flex !important;
+    flex-direction: column !important;
+    overflow: hidden !important;
+  }
+
+  /* hero 是 aria-hidden 的装饰区：手机上占掉近半屏，直接收起，让表单首屏可见。 */
+  [data-team-workspace-modal-hero] {
+    display: none !important;
+  }
+
+  [data-team-workspace-modal-form] {
+    flex: 1 1 auto !important;
+    min-height: 0 !important;
+    padding: 16px !important;
+    gap: 12px !important;
+    overflow-y: auto !important;
+    overscroll-behavior: contain;
+  }
+
+  [data-team-workspace-modal-actions] {
+    position: sticky !important;
+    bottom: 0 !important;
+    margin: 0 -16px !important;
+    padding: 12px 16px !important;
+    background: var(--bg-overlay);
+    border-top: 1px solid color-mix(in srgb, var(--border-default) 50%, transparent);
+  }
+
+  [data-team-workspace-modal-form] textarea {
+    resize: none !important;
+  }
+
+  /* iOS Safari 聚焦 <16px 的输入框会自动放大页面，导致弹窗错位。 */
+  [data-team-workspace-modal-form] input,
+  [data-team-workspace-modal-form] textarea {
+    font-size: 16px !important;
+  }
+}

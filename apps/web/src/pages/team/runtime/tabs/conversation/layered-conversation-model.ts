@@ -1,3 +1,5 @@
+import { parseServerTimestamp } from '@openAwork/shared';
+import { resolveDisplayRoleLayer } from '../../../../../stores/team/team-layer-display.js';
 import type { TeamRuntimeSessionRecord } from '@openAwork/web-client';
 import type {
   HandoffEntry,
@@ -20,6 +22,30 @@ export const TEAM_LAYER_LABELS: Record<TeamRoleLayer, string> = {
   tester: '测试',
   reviewer: '评审',
 };
+
+/** 派生会话的 title 常被写成自身 session id（UUID）；界面上不应直接露给用户。 */
+const SESSION_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function resolveLayerRowTitle(input: {
+  displayName: string | null;
+  roleLayer: TeamRoleLayer;
+  sessionId: string;
+  title: string | null;
+}): string {
+  const title = input.title?.trim() ?? '';
+  const looksLikeId =
+    title.length === 0 ||
+    title === input.sessionId ||
+    SESSION_UUID_PATTERN.test(title) ||
+    title.startsWith(`${input.sessionId}:`);
+  if (!looksLikeId) {
+    return title;
+  }
+  if (input.displayName?.trim()) {
+    return input.displayName.trim();
+  }
+  return `${TEAM_LAYER_LABELS[input.roleLayer] ?? '层级'}会话`;
+}
 
 export const TEAM_LAYER_ORDER: TeamRoleLayer[] = [
   'user',
@@ -114,11 +140,7 @@ function normalizeConversationState(value: string | null | undefined): LayerConv
 }
 
 function parseTimestampMs(value: string | null | undefined): number {
-  if (!value) {
-    return 0;
-  }
-  const parsed = Date.parse(value);
-  return Number.isFinite(parsed) ? parsed : 0;
+  return parseServerTimestamp(value) ?? 0;
 }
 
 function mergeCandidate(
@@ -205,11 +227,17 @@ function computeDepth(
 }
 
 function buildSessionCandidateFromRuntime(session: TeamRuntimeSessionRecord): SessionCandidate {
+  const personaKey = session.roleInstance?.personaKey ?? null;
   return {
     displayName: session.roleInstance?.displayName ?? null,
     parentSessionId: session.parentSessionId,
-    personaKey: session.roleInstance?.personaKey ?? null,
-    roleLayer: normalizeTeamRoleLayer(session.roleLayer ?? session.roleInstance?.roleLayer),
+    personaKey,
+    roleLayer: normalizeTeamRoleLayer(
+      resolveDisplayRoleLayer({
+        roleLayer: session.roleLayer ?? session.roleInstance?.roleLayer,
+        personaKey,
+      }),
+    ),
     sessionId: session.id,
     state: normalizeConversationState(session.paused ? 'paused' : session.stateStatus),
     timestampMs: parseTimestampMs(session.updatedAt),
@@ -385,7 +413,12 @@ export function buildLayerConversationRows({
     const roleLayer = handoff?.toRoleLayer ?? candidate.roleLayer;
     const fromRoleLayer = handoff?.fromRoleLayer ?? parent?.roleLayer ?? null;
     const state = handoff?.state ?? candidate.state;
-    const title = candidate.title ?? candidate.displayName ?? candidate.sessionId;
+    const title = resolveLayerRowTitle({
+      displayName: candidate.displayName,
+      roleLayer,
+      sessionId: candidate.sessionId,
+      title: candidate.title,
+    });
     const detail =
       handoff?.summary ??
       (candidate.displayName
@@ -434,7 +467,12 @@ export function buildLayerConversationRows({
       source: 'handoff',
       state: handoff.state,
       timestampMs: handoff.updatedAt,
-      title: sessionId,
+      title: resolveLayerRowTitle({
+        displayName: null,
+        roleLayer,
+        sessionId,
+        title: null,
+      }),
       toRoleLayer: roleLayer,
     });
   }

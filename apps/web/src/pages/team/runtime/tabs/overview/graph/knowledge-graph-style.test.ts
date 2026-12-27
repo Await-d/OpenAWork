@@ -510,7 +510,7 @@ describe('buildEdgeStyle', () => {
     expect(unfocused.endArrow).toBe(false);
     expect(Array.isArray(unfocused.lineDash)).toBe(true);
     expect(unfocused.lineDashOffset).toBeUndefined();
-    expect(unfocused.strokeOpacity).toBe(0.32);
+    expect(unfocused.strokeOpacity).toBe(0.5);
 
     const focused = buildEdgeStyle(makeEdge('derives'), {
       palette: PALETTE,

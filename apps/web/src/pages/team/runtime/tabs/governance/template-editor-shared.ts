@@ -63,7 +63,6 @@ export const inputStyle = (valid?: boolean) => ({
   background: 'var(--bg-base)',
   color: 'var(--fg-strong)',
   fontSize: 13,
-  outline: 'none',
   transition: 'border-color 0.15s',
   width: '100%',
   boxSizing: 'border-box' as const,

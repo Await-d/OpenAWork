@@ -149,6 +149,15 @@ export interface TeamRuntimeReferenceViewData {
   ) => Promise<boolean>;
   reconcileStaleDecisions: () => Promise<boolean>;
   reconcileStaleRuntimeThreads: () => Promise<boolean>;
+  /**
+   * 立即重拉 `/team/runtime` 并覆盖 collaboration 会话状态。
+   *
+   * pause-all / resume-all 只刷新工作区快照（`/team/workspaces/:id/runtime`），
+   * 而 `buildBaseSessions` 合并时 collaboration.sessions（20s 轮询）排在快照之后；
+   * 不刷新它，刚暂停的 `paused=true` 会被旧 collaboration 数据盖回，顶部状态
+   * 栏在最长 20s 内仍显示待命/运行中、「恢复全部」也不出现。
+   */
+  refreshRuntime?: () => Promise<boolean>;
   createTask: (input: TaskDraftInput) => Promise<boolean>;
   moveTask: (taskId: string, direction: 'left' | 'right') => Promise<boolean>;
   replyReview: (cardId: string, status: AgentTeamsReviewCard['status']) => Promise<boolean>;

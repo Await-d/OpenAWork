@@ -11,6 +11,8 @@
 
 import { type CSSProperties, useEffect, useMemo, useRef, useState } from 'react';
 import { isImeComposingKeyboardEvent } from '@openAwork/shared-ui';
+import { MEDIA } from '../../../../styles/breakpoints.js';
+import { useMediaQuery } from '../../../../styles/use-media-query.js';
 import {
   TEAM_RUNTIME_LAYER_ORDER,
   type FixedTeamMemberSlot,
@@ -127,6 +129,8 @@ export function TemplateLayerRosterEditor({
   onMoveCustom,
   onPreviewPrompt,
 }: Props) {
+  /** 手机档（≤767）：层信息列与 chips 列改上下堆叠，去掉分隔线与固定列宽。 */
+  const isMobile = useMediaQuery(MEDIA.mobile);
   const grouped = groupRosterByLayer(roster);
   const selectedKeys = new Set(roster.map((slot) => slotKey(slot.layer, slot.specialty)));
   const [detail, setDetail] = useState<DetailAnchor | null>(null);
@@ -201,7 +205,11 @@ export function TemplateLayerRosterEditor({
         return (
           <section key={layer} style={SECTION_STYLE}>
             {/* 左列：层信息 + 计数 + 批量操作 */}
-            <div style={SECTION_META_COL_STYLE}>
+            <div
+              style={
+                isMobile ? { ...SECTION_META_COL_STYLE, width: '100%' } : SECTION_META_COL_STYLE
+              }
+            >
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
                 <span
                   style={{
@@ -306,10 +314,11 @@ export function TemplateLayerRosterEditor({
                   flex: 1,
                   fontSize: 10,
                   color: 'var(--fg-muted)',
-                  minWidth: 200,
-                  paddingLeft: 14,
-                  borderLeft:
-                    '1px solid color-mix(in oklch, var(--border-default) 45%, transparent)',
+                  minWidth: isMobile ? 0 : 200,
+                  paddingLeft: isMobile ? 0 : 14,
+                  borderLeft: isMobile
+                    ? 'none'
+                    : '1px solid color-mix(in oklch, var(--border-default) 45%, transparent)',
                   alignSelf: 'stretch',
                   display: 'flex',
                   alignItems: 'center',
@@ -318,7 +327,18 @@ export function TemplateLayerRosterEditor({
                 该层暂无成员。
               </span>
             ) : (
-              <div style={SECTION_CHIPS_COL_STYLE}>
+              <div
+                style={
+                  isMobile
+                    ? {
+                        ...SECTION_CHIPS_COL_STYLE,
+                        minWidth: 0,
+                        paddingLeft: 0,
+                        borderLeft: 'none',
+                      }
+                    : SECTION_CHIPS_COL_STYLE
+                }
+              >
                 {presetVisible.map((specialty) => {
                   const key = slotKey(layer, specialty);
                   const selected = selectedKeys.has(key);
@@ -912,6 +932,8 @@ function DetailPopover({
   }
   if (left < margin) left = margin;
   const top = anchor.bottom + 6;
+  // 小屏（尤其手机）上浮层可能顶出视口底边：限高 + 内部滚动，保证「移除成员」等底部操作可达。
+  const maxHeight = Math.max(180, window.innerHeight - top - margin);
 
   return (
     <div
@@ -921,6 +943,8 @@ function DetailPopover({
         top,
         left,
         width: PANEL_WIDTH,
+        maxHeight,
+        overflowY: 'auto',
         zIndex: 1000,
         background: 'var(--bg-overlay)',
         border: `1px solid color-mix(in oklch, ${layerColor} 35%, transparent)`,
@@ -980,7 +1004,6 @@ function DetailPopover({
             borderRadius: 6,
             background: 'var(--bg-base)',
             color: 'var(--fg-strong)',
-            outline: 'none',
           }}
         />
       </label>

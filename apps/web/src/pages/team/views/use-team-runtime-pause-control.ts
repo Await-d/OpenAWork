@@ -41,6 +41,12 @@ type UseTeamRuntimePauseControlOptions = {
   readonly staleHandoffCount: number;
   readonly canManageSelectedRuntimeTree: boolean;
   readonly refreshWorkspaceSnapshot: () => void;
+  /**
+   * 同时刷新 `/team/runtime` 的 collaboration 会话（可选）：`buildBaseSessions` 里
+   * collaboration.sessions 覆盖工作区快照的同名会话，若不刷新，pause-all 刚写入的
+   * `paused=true` 会被旧的 collaboration 数据盖回（最长 20s 仍显示待命/运行中）。
+   */
+  readonly refreshRuntime?: () => Promise<boolean>;
 };
 
 /**
@@ -59,6 +65,7 @@ export function useTeamRuntimePauseControl(options: UseTeamRuntimePauseControlOp
     staleHandoffCount,
     canManageSelectedRuntimeTree,
     refreshWorkspaceSnapshot,
+    refreshRuntime,
   } = options;
 
   const [pauseResumeBusy, setPauseResumeBusy] = useState(false);
@@ -99,12 +106,14 @@ export function useTeamRuntimePauseControl(options: UseTeamRuntimePauseControlOp
           reason: 'team-page-v2-pause-all',
         });
         refreshWorkspaceSnapshot();
+        void refreshRuntime?.();
       },
     });
   }, [
     accessToken,
     isSelectedSharedSession,
     pauseResumeBusy,
+    refreshRuntime,
     refreshWorkspaceSnapshot,
     selectedTeamId,
     teamClient,
@@ -135,6 +144,7 @@ export function useTeamRuntimePauseControl(options: UseTeamRuntimePauseControlOp
         const result = await teamClient.resumeAllRuntimeSessions(accessToken, selectedTeamId);
         setRuntimeResumeNotice(buildRuntimeResumeSubmittedNotice(result));
         refreshWorkspaceSnapshot();
+        void refreshRuntime?.();
       },
     });
   }, [
@@ -142,6 +152,7 @@ export function useTeamRuntimePauseControl(options: UseTeamRuntimePauseControlOp
     isSelectedSharedSession,
     isSelectedTeamPaused,
     pauseResumeBusy,
+    refreshRuntime,
     refreshWorkspaceSnapshot,
     selectedTeamId,
     teamClient,

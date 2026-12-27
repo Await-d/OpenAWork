@@ -37,7 +37,7 @@ function state(overrides: Partial<TeamCurrentState> = {}): TeamCurrentState {
   return {
     tone: 'failed',
     headline: '失败',
-    stageCount: 5,
+    stageCount: 6,
     stages: [],
     pendingClarificationCount: 0,
     ...overrides,
@@ -160,7 +160,7 @@ describe('buildTeamCurrentState', () => {
     expect(state?.reason).toBe('生成超时');
     expect(state?.note).toBe('已重试 2 次');
     expect(state?.stageIndex).toBe(2);
-    expect(state?.stageCount).toBe(5);
+    expect(state?.stageCount).toBe(6);
     expect(state?.stages.find((stage) => stage.layer === 'pm1')?.status).toBe('failed');
   });
 
@@ -168,6 +168,24 @@ describe('buildTeamCurrentState', () => {
     const state = buildTeamCurrentState(
       baseInput({
         phase: 'working',
+        activeLayer: 'pm1',
+        handoffs: [
+          snapshot({
+            toRoleLayer: 'pm1',
+            state: 'failed',
+            failureReason: '已处理',
+            reviewDispositionHandled: true,
+          }),
+        ],
+      }),
+    );
+    expect(state).toBeNull();
+  });
+
+  it('仅存在已确认处置的失败 handoff 时，即使 phase=failed 也不显示卡点', () => {
+    const state = buildTeamCurrentState(
+      baseInput({
+        phase: 'failed',
         activeLayer: 'pm1',
         handoffs: [
           snapshot({

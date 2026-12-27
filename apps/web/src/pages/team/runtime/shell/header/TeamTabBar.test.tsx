@@ -314,14 +314,14 @@ describe('TeamTabBar · 窄屏主 tab 横向滚动（不折叠）', () => {
     return el as HTMLElement;
   }
 
-  it('没有「更多」折叠按钮，6 个主 tab 全部常驻可点', () => {
+  it('没有「更多」折叠按钮，7 个主 tab 全部常驻可点', () => {
     renderSingle();
     expect(screen.queryByRole('button', { name: /更多/ })).toBeNull();
-    for (const label of ['概览', '文件', '对话', '任务', '度量', '治理']) {
+    for (const label of ['概览', '文件', '对话', '画布', '任务', '度量', '治理']) {
       expect(screen.getByRole('tab', { name: new RegExp(label) })).toBeTruthy();
     }
-    // 6 个主 tab + 3 个子 tab（仪表盘 / 关系图谱 / 健康度）
-    expect(screen.getAllByRole('tab').length).toBe(9);
+    // 7 个主 tab + 3 个子 tab（仪表盘 / 关系图谱 / 健康度）
+    expect(screen.getAllByRole('tab').length).toBe(10);
   });
 
   it('主 tab 组是横向滚动容器：overflow-x auto、不换行、隐藏滚动条', () => {

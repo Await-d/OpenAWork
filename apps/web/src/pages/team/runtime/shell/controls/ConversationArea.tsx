@@ -26,22 +26,20 @@
 import type { CSSProperties, ReactNode } from 'react';
 import { useTeamRuntimeReferenceViewData } from '../../data/team-runtime-reference-data.js';
 import { TeamConversationView } from '../../../conversation/TeamConversationView.js';
-import { TeamDynamicStrip } from './TeamDynamicStrip.js';
 import { ErrorState, LoadingState } from './ConversationAreaStates.js';
 import { TeamWelcomeScreen } from './TeamWelcomeScreen.js';
-import { useTeamDynamicEntries } from './use-team-dynamic-entries.js';
 
 type TeamConversationStyle = CSSProperties & Record<`--team-${string}`, string>;
 type ConversationAreaPresentation = 'session-first' | 'workspace-first';
 
 const CONTAINER_STYLE: TeamConversationStyle = {
   '--team-space-1': '4px',
-  '--team-space-2': '6px',
-  '--team-space-3': '10px',
+  '--team-space-2': '8px',
+  '--team-space-3': '12px',
   '--team-space-4': '12px',
   '--team-space-5': '16px',
   '--team-space-6': '20px',
-  '--team-space-8': '28px',
+  '--team-space-8': '32px',
   '--team-radius-sm': '6px',
   '--team-radius-md': '8px',
   '--team-radius-lg': '12px',
@@ -109,14 +107,23 @@ export interface ConversationAreaProps {
    */
   onOpenSession?: (sessionId: string) => void;
   /**
-   * 注入到内嵌 TeamConversationView 的 afterMessages 槽位（与团队动态条并存）。
-   * classic 用它挂 InlineOpsCard（失败/澄清/进度）。
+   * 注入到内嵌 TeamConversationView 的 afterMessages（滚动区内、随消息流滚动）槽位。
+   * 由 TeamPageMiddleArea 挂入 classic 内联卡与智能输入引导。
    */
   conversationAfterMessages?: ReactNode;
+  /**
+   * 注入到内嵌 TeamConversationView 的 fixedAfterMessages（滚动区外、固定在输入框
+   * 上方）槽位。工作流画布走这里，贴近 composer 展示，不随消息滚动。
+   */
+  conversationFixedAfterMessages?: ReactNode;
   /**
    * classic 工作台模式：内嵌 TeamConversationView 隐藏旧 topBar / dual 多层侧栏。
    */
   classicWorkbench?: boolean;
+  /**
+   * 顶部当前状态卡是否走紧凑单行模式（由外层判断工作流画布是否会展示时传入）。
+   */
+  compactCurrentState?: boolean;
   /**
    * 隐藏 ConversationArea 自带的 textarea + 发送按钮（已废弃）。
    *
@@ -143,12 +150,13 @@ export function ConversationArea({
   receptionComposerEnabled = false,
   conversationBeforeMessages,
   conversationAfterMessages,
+  conversationFixedAfterMessages,
   onOpenSession,
   classicWorkbench = false,
+  compactCurrentState = false,
   workspaceLabel,
 }: ConversationAreaProps) {
   const { error, loading } = useTeamRuntimeReferenceViewData();
-  const dynamicEntries = useTeamDynamicEntries(receptionSessionId ?? null);
   const handleSuggestion = onSelectSuggestion ?? onSubmitMessage;
 
   // ─── Path 1: 外部注入消息内容（如 conversation tab 选中具体子 session）───
@@ -174,15 +182,16 @@ export function ConversationArea({
             sessionId={receptionSessionId}
             composerEnabled={receptionComposerEnabled}
             classicWorkbench={classicWorkbench}
+            compactCurrentState={compactCurrentState}
             beforeMessages={conversationBeforeMessages}
             onOpenSession={onOpenSession}
             afterMessages={
               <>
                 {conversationAfterMessages}
                 {fallbackContent}
-                <TeamDynamicStrip entries={dynamicEntries} />
               </>
             }
+            fixedAfterMessages={conversationFixedAfterMessages}
           />
         </ConversationAreaBody>
       </section>

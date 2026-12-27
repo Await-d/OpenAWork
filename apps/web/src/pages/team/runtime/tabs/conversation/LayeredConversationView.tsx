@@ -141,19 +141,48 @@ export function LayeredConversationView({
         style={{
           display: 'flex',
           flexDirection: 'column',
-          gap: 12,
+          gap: 10,
           flex: 1,
           minHeight: 0,
-          overflow: 'hidden',
+          // 视口很矮时宁可整页纵向滚动，也不把详情区压到看不见
+          overflowX: 'hidden',
+          overflowY: 'auto',
           padding: '10px 12px',
         }}
       >
         {/* 头部：固定内容高度——team-conv-panel 自带 flex:1，这里必须显式 flex:none 才不会被拉伸 */}
         <div className="team-conv-panel" style={{ flex: 'none' }}>
-          <div className="team-conv-panel-header">
+          <div className="team-conv-panel-header team-conv-panel-header--with-filters">
             <div className="team-conv-panel-header__title-group">
               <span className="team-conv-panel-header__title">{scopeTitle}</span>
               <span className="team-conv-panel-header__subtitle">{scopeSubtitle}</span>
+            </div>
+            <div className="team-conv-filter-bar team-conv-filter-bar--inline">
+              <button
+                type="button"
+                className="team-conv-filter-btn"
+                data-active={activeLayer === 'all'}
+                onClick={() => setActiveLayer('all')}
+              >
+                全部 · {rows.length}
+              </button>
+              {TEAM_LAYER_ORDER.map((layer) => {
+                const count = rowCountByLayer.get(layer) ?? 0;
+                if (count === 0) return null;
+                return (
+                  <button
+                    key={layer}
+                    type="button"
+                    className="team-conv-filter-btn"
+                    data-layer-filter
+                    data-layer={layer}
+                    data-active={activeLayer === layer}
+                    onClick={() => setActiveLayer(layer)}
+                  >
+                    {TEAM_LAYER_LABELS[layer]} · {count}
+                  </button>
+                );
+              })}
             </div>
             <div className="team-conv-panel-header__actions">
               <span className="team-conv-stat-pill">
@@ -169,33 +198,6 @@ export function LayeredConversationView({
               ) : null}
             </div>
           </div>
-          <div className="team-conv-filter-bar" style={{ padding: '8px 12px' }}>
-            <button
-              type="button"
-              className="team-conv-filter-btn"
-              data-active={activeLayer === 'all'}
-              onClick={() => setActiveLayer('all')}
-            >
-              全部 · {rows.length}
-            </button>
-            {TEAM_LAYER_ORDER.map((layer) => {
-              const count = rowCountByLayer.get(layer) ?? 0;
-              if (count === 0) return null;
-              return (
-                <button
-                  key={layer}
-                  type="button"
-                  className="team-conv-filter-btn"
-                  data-layer-filter
-                  data-layer={layer}
-                  data-active={activeLayer === layer}
-                  onClick={() => setActiveLayer(layer)}
-                >
-                  {TEAM_LAYER_LABELS[layer]} · {count}
-                </button>
-              );
-            })}
-          </div>
         </div>
 
         <LayerTraceWaterfall
@@ -205,7 +207,7 @@ export function LayeredConversationView({
           selectedSessionId={selectedSessionId}
         />
 
-        <div className="team-conv-panel" style={{ flex: 1, minHeight: 0 }}>
+        <div className="team-conv-panel" style={{ flex: 1, minHeight: 300 }}>
           <LayerTraceDetailPane
             onPreviewPrompt={setPromptPreviewLayer}
             onSelectSessionDrawer={onSelectSessionDrawer}

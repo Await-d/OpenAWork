@@ -28,7 +28,11 @@ import {
   useRollbackVoidWindows,
 } from '../../../../stores/team/rollback-tombstones.js';
 import { useSessionPendingInteractionSnapshot } from '../../../../utils/session/use-session-pending-interaction-snapshot.js';
-import { collectSessionScope } from '../data/team-runtime-session-scope.js';
+import {
+  collectSessionScope,
+  isHandoffInSessionScope,
+  isSessionInScope,
+} from '../data/team-runtime-session-scope.js';
 import {
   resolvePendingInteractionCountsInScope,
   resolveSessionScopeStallState,
@@ -66,6 +70,13 @@ export function useTeamRunState(input?: {
   pendingPermissionCount?: number;
   pendingQuestionCount?: number;
   pendingSessionId?: string | null;
+  /**
+   * 团队根会话 id（或任意 team 会话 id）。传入时只聚合该会话子树内的
+   * handoff / 事件 / 暂停与失败计数 —— 多个团队并行时顶部横幅与胶囊只反映
+   * 当前团队，不被其它团队会话的运行态带偏。不传时保持全量口径（兼容
+   * 无团队上下文的紧凑胶囊 scene）。
+   */
+  rootSessionId?: string | null;
 }): TeamRunState {
   const handoffs = useHandoffStore((s) => s.handoffs);
   const nodes = useLayerStore((s) => s.nodes);
@@ -87,8 +98,51 @@ export function useTeamRunState(input?: {
     void tick;
     // 被回退回合的 handoff / 事件不再参与运行态聚合：否则失败横幅会停留在
     // 已经回退掉的回合上，直到下一次全量快照才消失。
-    const entries = filterActiveAuditEntries(Array.from(handoffs.values()), rollbackVoidWindows);
+    const allEntries = filterActiveAuditEntries(Array.from(handoffs.values()), rollbackVoidWindows);
+    const allEvents = filterActiveAuditEntries(events, rollbackVoidWindows);
     const nodeEntries = Array.from(nodes.values());
+    const rootSessionId = input?.rootSessionId?.trim() || null;
+    const scope = rootSessionId ? collectSessionScope(rootSessionId, nodeEntries) : null;
+    if (scope) {
+      // handoff / event 引用的会话可能尚未进入 layer store（节点晚于 handoff 落库），
+      // 按「与当前 scope 有交集」做传递闭包补全，避免漏统计自己子树里的下游 handoff；
+      // 不能无条件把**所有** handoff 的会话都塞进 scope，否则其它团队会被一起并进来。
+      let expanded = true;
+      while (expanded) {
+        expanded = false;
+        for (const entry of allEntries) {
+          const ids = [entry.fromSessionId, entry.toSessionId, entry.sessionId].filter(
+            (value): value is string => typeof value === 'string' && value.length > 0,
+          );
+          if (!ids.some((sessionId) => scope.has(sessionId))) {
+            continue;
+          }
+          for (const sessionId of ids) {
+            if (!scope.has(sessionId)) {
+              scope.add(sessionId);
+              expanded = true;
+            }
+          }
+        }
+      }
+    }
+    const entries = scope
+      ? allEntries.filter((entry) => isHandoffInSessionScope(entry, scope))
+      : allEntries;
+    const scopedEvents = scope
+      ? allEvents.filter((event) => {
+          const payload = event.payload as Record<string, unknown>;
+          const candidates = [
+            event.sessionId,
+            payload['sessionId'],
+            payload['fromSessionId'],
+            payload['toSessionId'],
+          ];
+          return candidates.some(
+            (value) => typeof value === 'string' && isSessionInScope(value, scope),
+          );
+        })
+      : allEvents;
     const totalCount = entries.length;
     // 暂停的 handoff 在 DB 里仍是 running/pending（paused 是独立标志位），不能算作
     // 「正在执行」——否则用户点了暂停全部，顶部仍一直显示「运行中 / 执行中」。
@@ -100,7 +154,9 @@ export function useTeamRunState(input?: {
         h.state !== 'cancelled',
     );
     const activeEntries = entries.filter((h) => ACTIVE_STATES.has(h.state) && h.paused !== true);
-    const failedCount = entries.filter((h) => h.state === 'failed').length;
+    const failedCount = entries.filter(
+      (h) => h.state === 'failed' && h.reviewDispositionHandled !== true,
+    ).length;
     const completedCount = entries.filter((h) => h.state === 'completed').length;
     const cancelledCount = entries.filter((h) => h.state === 'cancelled').length;
 
@@ -109,11 +165,17 @@ export function useTeamRunState(input?: {
       (max, h) => (h.updatedAt && h.updatedAt > max ? h.updatedAt : max),
       0,
     );
-    const eventLatest = filterActiveAuditEntries(events, rollbackVoidWindows).reduce(
+    const eventLatest = scopedEvents.reduce(
       (max, event) => (event.timestamp > max ? event.timestamp : max),
       0,
     );
-    const latestActivity = Math.max(handoffLatest, eventLatest);
+    // 长任务执行期间 handoff.updatedAt 不变（只在状态切换时写），但 running 会话
+    // 的服务端心跳会每 ~60s 推进 sessions.updated_at；纳入它，避免把正常执行误报成停滞。
+    const nodeLatest = nodeEntries.reduce((max, node) => {
+      if (scope && !scope.has(node.sessionId)) return max;
+      return typeof node.updatedAt === 'number' && node.updatedAt > max ? node.updatedAt : max;
+    }, 0);
+    const latestActivity = Math.max(handoffLatest, eventLatest, nodeLatest);
     let lastActivityAgoMs = latestActivity > 0 ? Math.max(0, Date.now() - latestActivity) : null;
 
     // 最近活跃 handoff 的目标层（用于「正在 X 层工作」提示）。
@@ -123,9 +185,11 @@ export function useTeamRunState(input?: {
     const activeScopeStates = activeEntries.map((entry) => {
       const scopeRootSessionId =
         entry.sessionId ?? entry.toSessionId ?? entry.fromSessionId ?? null;
-      const sessionScope = scopeRootSessionId
-        ? collectSessionScope(scopeRootSessionId, nodeEntries)
-        : new Set<string>();
+      const sessionScope = scope
+        ? new Set(scope)
+        : scopeRootSessionId
+          ? collectSessionScope(scopeRootSessionId, nodeEntries)
+          : new Set<string>();
       const scopePending = resolvePendingInteractionCountsInScope(
         pendingInteractionSnapshot,
         sessionScope,
@@ -137,7 +201,7 @@ export function useTeamRunState(input?: {
         sessionScope.has(pendingSessionId);
       return resolveSessionScopeStallState({
         clarifications,
-        events,
+        events: scopedEvents,
         handoffs: entries,
         nodes: nodeEntries,
         pendingPermissionCount:
@@ -193,5 +257,6 @@ export function useTeamRunState(input?: {
     input?.pendingPermissionCount,
     input?.pendingQuestionCount,
     input?.pendingSessionId,
+    input?.rootSessionId,
   ]);
 }

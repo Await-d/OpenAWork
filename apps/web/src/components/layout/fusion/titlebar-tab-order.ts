@@ -99,7 +99,7 @@ export function orderTitlebarTabs({
   // 稳定排序：`Array.prototype.sort` 在 ES2019 起保证稳定，但这里仍显式用
   // `originalIndex` 做兜底比较——排序结果会被拖拽逻辑当作视觉顺序使用，
   // 任何引擎差异都会变成「拖一下跳两格」。
-  return [...entries].sort((left, right) => {
+  return entries.toSorted((left, right) => {
     const leftRank = left.workspaceKey === null ? undefined : pinRank.get(left.workspaceKey);
     const rightRank = right.workspaceKey === null ? undefined : pinRank.get(right.workspaceKey);
     const leftPin = leftRank ?? Number.POSITIVE_INFINITY;

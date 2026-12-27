@@ -10,6 +10,8 @@
 import { type CSSProperties, useState } from 'react';
 import type { WorkflowTemplateScale } from '@openAwork/web-client';
 import { CopyIcon, TrashIcon } from '../../runtime/shared/TeamIcons.js';
+import { MEDIA } from '../../../../styles/breakpoints.js';
+import { useMediaQuery } from '../../../../styles/use-media-query.js';
 import type { TemplateEditorState } from './template-roster-state.js';
 
 interface Props {
@@ -54,7 +56,6 @@ const INPUT: CSSProperties = {
   background: 'var(--bg-base)',
   color: 'var(--fg-strong)',
   fontSize: 12,
-  outline: 'none',
   boxSizing: 'border-box',
 };
 
@@ -73,6 +74,7 @@ export function TemplateMetaHeader({
   onDuplicate,
   onDelete,
 }: Props) {
+  const isMobile = useMediaQuery(MEDIA.mobile);
   // 默认展开：新建时（要填）或只读模板带有可读详情时（让用户一眼看到设定）。
   const hasDetails =
     state.description.trim().length > 0 ||
@@ -115,7 +117,6 @@ export function TemplateMetaHeader({
             color: 'var(--fg-strong)',
             fontSize: 16,
             fontWeight: 800,
-            outline: 'none',
           }}
         />
 
@@ -318,7 +319,13 @@ export function TemplateMetaHeader({
             )}
           </label>
 
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+          <div
+            style={{
+              display: 'grid',
+              gridTemplateColumns: isMobile ? 'minmax(0, 1fr)' : '1fr 1fr',
+              gap: 10,
+            }}
+          >
             <label style={{ display: 'grid', gap: 4 }}>
               <span style={FIELD_LABEL}>重点方向</span>
               {editable ? (

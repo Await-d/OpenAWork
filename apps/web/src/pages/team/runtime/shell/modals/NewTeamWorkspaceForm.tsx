@@ -69,7 +69,7 @@ export function NewTeamWorkspaceForm({
   onSubmit,
 }: NewTeamWorkspaceFormProps) {
   return (
-    <div style={FORM_PANE_STYLE}>
+    <div style={FORM_PANE_STYLE} data-team-workspace-modal-form="true">
       <div style={FORM_HEADER_STYLE}>
         <div style={{ flex: 1, minWidth: 0 }}>
           <div id="new-ws-title" style={HEADER_TITLE_STYLE}>
@@ -208,7 +208,7 @@ export function NewTeamWorkspaceForm({
         </div>
       ) : null}
 
-      <div style={ACTIONS_ROW_STYLE}>
+      <div style={ACTIONS_ROW_STYLE} data-team-workspace-modal-actions="true">
         <button
           type="button"
           onClick={onClose}

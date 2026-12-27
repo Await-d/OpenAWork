@@ -50,6 +50,10 @@ export interface AgentTeamsOfficeAgent {
   id: string;
   label: string;
   note: string;
+  /** 由角色绑定派生的展示角色名（如 规划层 / 执行层）。 */
+  role?: string;
+  /** 0–100 的推进度（有分配任务时按完成比例，否则按运行态派生）。 */
+  progress?: number;
   selected?: boolean;
   status: AgentOfficeStatus;
   x: number;

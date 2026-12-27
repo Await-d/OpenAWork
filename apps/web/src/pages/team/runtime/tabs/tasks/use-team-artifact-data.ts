@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { parseServerTimestamp } from '@openAwork/shared';
 import { createTeamPhaseAClient, type TeamPhaseAClient } from '@openAwork/web-client';
 import { useAuthStore } from '../../../../../stores/auth/auth.js';
 import { useTeamEventsConnectionStore } from '../../../../../stores/team/team-events.js';
@@ -94,7 +95,9 @@ async function loadLatestArtifactResult(input: {
           input.preferredArtifactCreatedBeforeMs != null
             ? result.artifacts.filter((artifact) => {
                 const createdAtMs =
-                  typeof artifact.createdAt === 'string' ? Date.parse(artifact.createdAt) : NaN;
+                  typeof artifact.createdAt === 'string'
+                    ? (parseServerTimestamp(artifact.createdAt) ?? NaN)
+                    : NaN;
                 return (
                   Number.isNaN(createdAtMs) ||
                   createdAtMs <= input.preferredArtifactCreatedBeforeMs!

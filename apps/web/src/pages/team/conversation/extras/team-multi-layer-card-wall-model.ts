@@ -26,12 +26,31 @@ function parseTimestamp(value: number | string | undefined): number {
 
 function latestTimestamp(instance: LayerMessages): number {
   const last = instance.messages[instance.messages.length - 1];
-  return parseTimestamp(last?.createdAt);
+  const lastTs = parseTimestamp(last?.createdAt);
+  const streamingTs = parseTimestamp(instance.streamingMessage?.createdAt);
+  return Math.max(lastTs, streamingTs);
 }
 
-/** 活跃实例置顶，其余按最近消息时间倒序 —— 让「正在说话的人」总在最前面。 */
+const LIVE_LIFECYCLE_STATES = new Set(['pending', 'claimed', 'running']);
+
+/**
+ * 实例活跃度排序：正在流式输出 > 运行中 / 当前角色 > 其它。
+ *
+ * 子会话实例的 `isActive` 恒为 false（只有当前主会话为 true），所以不能只看
+ * `isActive`：一个正在流式输出的子会话如果最后一条落库消息较旧，会被一堆
+ * 时间更新的终态卡片压到列表底部，右侧面板看起来就像「实时消息完全看不见」。
+ */
+function livePriority(instance: LayerMessages): number {
+  if (instance.streamingMessage) return 0;
+  if (instance.isActive) return 1;
+  if (instance.lifecycle && LIVE_LIFECYCLE_STATES.has(instance.lifecycle)) return 1;
+  return 2;
+}
+
+/** 活跃 / 流式实例置顶，其余按最近消息时间倒序 —— 让「正在说话的人」总在最前面。 */
 function compareInstances(a: LayerMessages, b: LayerMessages): number {
-  if (a.isActive !== b.isActive) return a.isActive ? -1 : 1;
+  const priorityDiff = livePriority(a) - livePriority(b);
+  if (priorityDiff !== 0) return priorityDiff;
   return latestTimestamp(b) - latestTimestamp(a);
 }
 
@@ -65,6 +84,50 @@ export function buildLanes(layers: LayerMessages[]): LayerLane[] {
       ),
     }))
     .sort((a, b) => layerDepth(a.layer) - layerDepth(b.layer) || a.layer.localeCompare(b.layer));
+}
+
+/**
+ * 墙面的一行：`full` 独占整行（同层多实例需要横向排开），`pair` 是单实例层级
+ * 两两并排的半宽单元格。
+ */
+export type LaneRow =
+  | { kind: 'full'; key: string; lane: LayerLane }
+  | { kind: 'pair'; key: string; lanes: LayerLane[] };
+
+/**
+ * 把泳道按文档顺序编排成行。
+ *
+ * 只有 1 个实例的层级不需要整行宽度：整行只放一张 448px 封顶的卡片，面板右半侧
+ * 会空出一大片。把**连续的单实例层级**两两并排（4 个单实例层级 → 2×2），
+ * 既填满宽度又不改变层级顺序（文档流仍是 reception → pm1 → pm2 → …）。
+ * 同层 ≥2 个实例的层级必须独占整行，给并排的卡片留出横向空间。
+ */
+export function buildLaneRows(lanes: LayerLane[]): LaneRow[] {
+  const rows: LaneRow[] = [];
+  let pending: LayerLane[] = [];
+
+  const flushPending = (): void => {
+    if (pending.length === 0) return;
+    rows.push({
+      kind: 'pair',
+      key: pending.map((lane) => lane.layer).join('\u0000'),
+      lanes: pending,
+    });
+    pending = [];
+  };
+
+  for (const lane of lanes) {
+    if (lane.instances.length <= 1) {
+      pending.push(lane);
+      if (pending.length === 2) flushPending();
+    } else {
+      flushPending();
+      rows.push({ kind: 'full', key: lane.layer, lane });
+    }
+  }
+  flushPending();
+
+  return rows;
 }
 
 /**
@@ -108,7 +171,9 @@ export function selectPendingPermissions(
     return [];
   }
   return permissions.filter(
-    (permission) => permission.status === 'pending' && permission.sessionId === ownerSessionId,
+    (permission) =>
+      (permission.status === 'pending' || permission.status === 'deciding') &&
+      permission.sessionId === ownerSessionId,
   );
 }
 
@@ -118,6 +183,7 @@ export function resolveCardStatus(instance: LayerMessages): CardStatus {
   const terminal = resolveTerminalStatus(instance);
   if (terminal) return terminal;
   if (instance.streamingMessage) return 'streaming';
+  if (instance.lifecycle && LIVE_LIFECYCLE_STATES.has(instance.lifecycle)) return 'running';
   const last = instance.messages[instance.messages.length - 1];
   if (last?.status === 'error') return 'error';
   if (instance.messages.length === 0) return 'empty';

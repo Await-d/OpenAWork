@@ -23,20 +23,36 @@
  * - `docs/team-architecture-l1-3-streaming-handoff-spec.md` §1.3
  */
 
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type ReactNode,
+} from 'react';
 import { useChatSearch } from '../../../components/chat/search/chat-search-overlay.js';
 import { applyContextWindowOverride } from '../../../components/conversation-runtime/messages/context-usage.js';
+import { ChatPinnedQuestionLayer } from '../../../components/conversation-runtime/views/chat-pinned-question-layer.js';
+import {
+  PINNED_QUESTION_EMPTY_PREVIEW,
+  resolvePinnedQuestionPreview,
+} from '../../../components/conversation-runtime/views/pinned-question-preview.js';
+import type { PinnedQuestionTurn } from '../../../components/conversation-runtime/views/use-pinned-question-turn.js';
 import { SnapshotRestoreConfirmDialog } from '../../../components/chat/snapshot/SnapshotRestoreConfirmDialog.js';
 import { useSnapshotAwareAction } from '../../../components/chat/snapshot/useSnapshotAwareAction.js';
 import { LatestAssistantMessageContext } from '../../../components/chat/message/collapsible-assistant-content.js';
 import type { UnifiedComposerSubmitPayload } from '../../../components/chat/composer/UnifiedComposer.js';
 import type { MentionFileSearchFn } from '../../../components/chat/composer/use-mention-file-search.js';
-import { prepareStandardChatSendInput } from '../../chat-page/conversation/composer/prepare-standard-chat-send-input.js';
+import { prepareStandardChatSendInput } from '../../../utils/chat/prepare-standard-chat-send-input.js';
 import type { InputImageContent } from '@openAwork/shared';
 import { useAuthStore } from '../../../stores/auth/auth.js';
 import { useUIStateStore } from '../../../stores/ui/uiState.js';
+import { useDisplayPreferencesStore } from '../../../stores/settings/display-preferences.js';
 import { useCurrentUserDisplayName } from '../../../stores/user-profile/current-user-profile.js';
 import { useComposerWorkspaceCatalog } from '../../../hooks/chat/useComposerWorkspaceCatalog.js';
+import { useProviderFastMode } from '../../../hooks/chat/useProviderFastMode.js';
 import { useMessageMultiSelect } from '../../../components/chat/message/message-multi-select.js';
 import { PromptTemplatePanel } from '../../../components/chat/misc/prompt-template-panel.js';
 import { TeamConversationLayout } from './TeamConversationLayout.js';
@@ -44,6 +60,7 @@ import { TeamSessionEmptyState } from './extras/TeamSessionEmptyState.js';
 import { TeamSessionHeader } from './extras/TeamSessionHeader.js';
 import { TeamUserJumpRail } from './extras/TeamUserJumpRail.js';
 import { TeamRoleTypingIndicator } from './extras/TeamRoleTypingIndicator.js';
+import { TeamActiveChildStream } from './extras/TeamActiveChildStream.js';
 import { TeamInitModal } from './extras/TeamInitModal.js';
 import { TeamChangesPanelModal } from './extras/TeamChangesPanelModal.js';
 import { TeamRunEventsPreview } from './extras/TeamRunEventsPreview.js';
@@ -60,6 +77,8 @@ import {
   useHandoffStore,
   useLayerStore,
 } from '../../../stores/team/team-events.js';
+import { countActionablePendingClarifications } from '../../../stores/team/clarification-identity.js';
+import { collectSessionScope } from '../runtime/data/team-runtime-session-scope.js';
 import {
   filterActiveAuditEntries,
   useRollbackVoidWindows,
@@ -69,6 +88,8 @@ import {
   readTeamMentionSshConnectionId,
   readTeamMentionWorkspaceDirectory,
 } from './team-mention-file-search.js';
+import { buildTeamComposerStatsData } from './team-composer-stats.js';
+import { extractInputImageParts } from './team-conversation-input-parts.js';
 import {
   TEAM_CONVERSATION_COMPOSER_EXTRAS,
   useTeamConversationViewComposerDispatch,
@@ -98,8 +119,13 @@ import {
   useTeamConversationViewInteractions,
 } from './team-conversation-view-host-interactions.js';
 import { useTeamConversationViewInlineInteractions } from './team-conversation-view-inline-interactions.js';
-import { buildTeamConversationMultiLayerMessages } from './team-conversation-view-multi-layer.js';
+import {
+  buildLayerMessagesSignature,
+  buildTeamConversationMultiLayerMessages,
+} from './team-conversation-view-multi-layer.js';
 import { TeamConversationViewTopBar } from './team-conversation-view-top-bar.js';
+import { TEAM_CONVERSATION_COLUMN_MAX_WIDTH } from './team-conversation-column.js';
+import { ClarificationsPanel } from '../runtime/tabs/tasks/ClarificationsPanel.js';
 
 export interface TeamConversationViewProps {
   /** 要渲染的 team session id。 */
@@ -111,8 +137,15 @@ export interface TeamConversationViewProps {
   topBar?: ReactNode;
   /** 消息列表前 slot（如 team 任务流缩略）。 */
   beforeMessages?: ReactNode;
-  /** 消息列表后 slot（如 push 消息条）。 */
+  /** 消息列表前、内容列内部 slot（随消息流滚动，不挤占滚动区高度）。 */
+  beforeMessagesInline?: ReactNode;
+  /** 消息列表后 slot（如 push 消息条 / 智能引导），渲染在滚动区内、随消息流滚动。 */
   afterMessages?: ReactNode;
+  /**
+   * 固定在滚动区之外、输入框上方的 slot（如工作流画布）。
+   * 与 `afterMessages` 不同，它不随消息流滚动，始终贴近 composer 展示。
+   */
+  fixedAfterMessages?: ReactNode;
   /**
    * 是否启用 composer 输入。
    * - **默认 false**（兼容只读模式 / 从 LayerConversationDrawer 等位置嵌入时）
@@ -136,7 +169,7 @@ export interface TeamConversationViewProps {
   focusedLayer?: string | null;
   /**
    * 嵌入只读模式：禁用浮动交互元素（JumpRail、SessionHeader、RunEventsPreview、
-   * InitModal）、消息 hover actions，仅保留对话内容的滚动浏览。
+   * 初始化清单）、消息 hover actions，仅保留对话内容的滚动浏览。
    * 用于 LayerFlowView 等需要纯净对话展示的嵌入场景。
    */
   readOnly?: boolean;
@@ -162,13 +195,39 @@ export interface TeamConversationViewProps {
   onOpenSession?: (sessionId: string) => void;
   /** 外壳已解析的当前团队接待会话；不从其他用户会话猜测。 */
   conversationReceptionSessionId?: string | null;
+  /**
+   * 紧凑顶部当前状态卡：只保留单行状态。主对话挂了工作流画布时开启，
+   * 失败详情 / 下一步由画布浮层承载，避免顶部大卡重复挤压对话区。
+   */
+  compactCurrentState?: boolean;
+  /**
+   * 多层级消息派生结果回调（画布视图用）：把当前会话树（主会话 + 子会话）
+   * 的 `LayerMessages[]` 上报给外层，供画布层级卡片展示各层真实消息；
+   * 仅在内容签名变化时触发，不传时零副作用。
+   */
+  onLayerMessagesChange?: (layers: LayerMessages[]) => void;
 }
+
+/**
+ * 对话内联待澄清/待确认提示的容器：与消息列 / composer 共用 860px 居中轴，
+ * 固定在输入框上方（滚动区外），待办出现即自动可见，无需切到「任务与产物」页。
+ */
+const CLARIFICATION_INLINE_WRAP_STYLE: CSSProperties = {
+  width: '100%',
+  maxWidth: TEAM_CONVERSATION_COLUMN_MAX_WIDTH,
+  margin: '0 auto',
+  padding: '0 clamp(10px, 3vw, 32px) 8px',
+  boxSizing: 'border-box',
+  flexShrink: 0,
+};
 
 export function TeamConversationView({
   sessionId,
   topBar,
   beforeMessages,
+  beforeMessagesInline,
   afterMessages,
+  fixedAfterMessages,
   composerEnabled = false,
   composerDisabledHint = '该会话正在执行中，请通过 b 与团队对话',
   composerPlaceholder,
@@ -179,17 +238,66 @@ export function TeamConversationView({
   classicWorkbench = false,
   onOpenSession,
   conversationReceptionSessionId,
+  compactCurrentState = false,
+  onLayerMessagesChange,
 }: TeamConversationViewProps) {
   const token = useAuthStore((s) => s.accessToken);
   const gatewayUrl = useAuthStore((s) => s.gatewayUrl);
   const currentUserEmail = useAuthStore((s) => s.email) ?? '';
   const currentUserDisplayName = useCurrentUserDisplayName();
   const { diagnostics } = useTeamRuntimeReferenceViewData();
+  // 主对话顶部横幅只反映当前会话：workspace 级 diagnostics 会把同工作区其它
+  // 历史团队会话的 failed handoff / 告警一起带进来（例如「86 条 failed handoff」），
+  // 让当前会话看起来像出了问题。当前会话自己的失败/等待已由 scoped currentState
+  // 优先渲染成卡点卡；这里清掉全局 alerts / incidents 摘要，只保留运行态聚合。
+  const bannerDiagnostics = useMemo(() => {
+    if (!diagnostics) {
+      return undefined;
+    }
+    return { ...diagnostics, activeAlerts: [], incidents: [] };
+  }, [diagnostics]);
   const layerNodes = useLayerStore((s) => s.nodes);
   const handoffs = useHandoffStore((s) => s.handoffs);
+  const clarificationItems = useClarificationStore((s) => s.items);
   const rollbackVoidWindows = useRollbackVoidWindows();
   // team 会话的「提问」计数唯一来源：澄清 store（可回答 pending，已被新一轮取代的不计）。
-  const clarificationPendingCount = useClarificationStore((s) => s.pendingCount);
+  // 必须按当前会话子树作用域过滤：clarification store 是全用户级别的，
+  // 其它团队/历史会话遗留的 pending 澄清不能显示在当前主对话的「待处理」chip 上。
+  const clarificationScope = useMemo(() => {
+    const scope = collectSessionScope(sessionId, layerNodes.values());
+    // 只从与当前作用域有交集的 handoff 扩展端点（不能把 workspace 内其它团队会话
+    // 的 handoff 端点全塞进 scope，否则其它会话的澄清会被误计入当前会话）。
+    let expanded = true;
+    while (expanded) {
+      expanded = false;
+      for (const handoff of handoffs.values()) {
+        const endpoints = [handoff.fromSessionId, handoff.toSessionId, handoff.sessionId].filter(
+          (value): value is string => typeof value === 'string' && value.length > 0,
+        );
+        if (!endpoints.some((id) => scope.has(id))) {
+          continue;
+        }
+        for (const endpoint of endpoints) {
+          if (!scope.has(endpoint)) {
+            scope.add(endpoint);
+            expanded = true;
+          }
+        }
+      }
+    }
+    return scope;
+  }, [handoffs, layerNodes, sessionId]);
+
+  const clarificationPendingCount = useMemo(
+    () =>
+      countActionablePendingClarifications(
+        clarificationItems.filter(
+          (item) =>
+            clarificationScope.has(item.sessionId) || clarificationScope.has(item.fromSessionId),
+        ),
+      ),
+    [clarificationItems, clarificationScope],
+  );
 
   const [viewMode, setViewMode] = useState<ViewMode>('single');
   const [multiLayerMode, setMultiLayerMode] = useState<MultiLayerViewMode>('cards');
@@ -325,7 +433,7 @@ export function TeamConversationView({
     roleLayer: state.roleLayer,
     sessionStateStatus: state.sessionStateStatus,
     pendingPermissionCount: activePendingPermissionCount,
-    pendingQuestionCount: state.pendingQuestions.length,
+    pendingQuestionCount: state.pendingQuestions.length + clarificationPendingCount,
   });
 
   // 默认 placeholder：根据 roleLayer + substate 给出更贴合团队语义的占位文案。
@@ -535,6 +643,45 @@ export function TeamConversationView({
     activeProvider,
   });
   const activeModelTooltip = buildTeamActiveModelTooltip(activeProvider, activeModelOption);
+  const fastEnabled = activeProvider?.openaiFastMode === true;
+  // Fast 模式复用 chat 的同一份 hook（写设置服务 + 就地更新 providers），
+  // 不在 team 侧维护副本。
+  const handleFastModeToggle = useProviderFastMode({
+    activeProviderType: activeProvider?.type,
+    effectiveProviderId: state.activeProviderId,
+    gatewayUrl,
+    setProviders: state.setProviders,
+    token,
+  });
+
+  // 输入框下方统计栏（与 chat 同口径）：上下文占用 / 轮数 / token / 耗时。
+  // 派生逻辑见 team-composer-stats.ts；无消息且无上下文窗口时返回 null（不渲染）。
+  const composerStatsData = buildTeamComposerStatsData({
+    messages: state.messages,
+    streaming: state.streaming,
+    streamBuffer: state.streamBuffer,
+    reportedStreamUsage: state.reportedStreamUsage,
+    contextWindow: activeModelOption?.contextWindow,
+    contextWindowOverride: activeModelOption?.contextWindowOverride,
+    hiddenMessageCount: state.hiddenMessageCount,
+    childSessionCount: state.childSessions.length,
+    sessionTaskCount: 0,
+  });
+
+  // 双击 Esc（输入框为空）编辑上一条用户消息：与 chat 端
+  // `useChatComposerShortcuts.handleEditPreviousUserMessage` 同语义。
+  const handleEditPreviousUserMessage = () => {
+    if (!composerEnabled || state.streaming) return;
+    const previousUserMessage = state.messages.findLast((message) => message.role === 'user');
+    if (!previousUserMessage) return;
+    const inputParts = extractInputImageParts(previousUserMessage.rawContent);
+    setRetryPrompt(null);
+    setHistoryEditPrompt({
+      messageId: previousUserMessage.id,
+      text: previousUserMessage.content,
+      ...(inputParts.length > 0 ? { inputParts } : {}),
+    });
+  };
 
   // Latest finalized assistant message id —— 驱动 CollapsibleAssistantContent
   // 的"最新一条不折叠"行为。倒序扫描命中即返回，廉价派生 → 内联。
@@ -542,6 +689,31 @@ export function TeamConversationView({
 
   // 用户输入条数 —— 驱动右侧「用户输入快捷跳转」控件（<=1 条时控件自隐）。filter 计数 → 内联。
   const userMessageCount = countTeamUserMessages(state.messages);
+
+  // 顶部固定提问条（与 chat 侧同一组件）：提问滚出视口顶部后停一条，点了跳回去。
+  // team 的轮次列表直接由本地 user 消息派生（没有服务端轮次台账时与 chat 的回退口径一致）。
+  const showPinnedQuestion = useDisplayPreferencesStore((s) => s.showPinnedQuestion);
+  const pinnedMessageOrderById = useMemo(
+    () => new Map(state.messages.map((message, index) => [message.id, index] as const)),
+    [state.messages],
+  );
+  const resolvePinnedMessageOrder = useCallback(
+    (messageId: string) => pinnedMessageOrderById.get(messageId) ?? null,
+    [pinnedMessageOrderById],
+  );
+  const pinnedQuestionTurns = useMemo<PinnedQuestionTurn[]>(
+    () =>
+      state.messages
+        .filter((message) => message.role === 'user')
+        .map((message) => {
+          const preview = resolvePinnedQuestionPreview(message.id, message.content);
+          return {
+            id: message.id,
+            text: preview.length > 0 ? preview : PINNED_QUESTION_EMPTY_PREVIEW,
+          };
+        }),
+    [state.messages],
+  );
 
   // canStopCurrentSessionStream: true while the user is actively streaming
   // through THIS hook (gatewayClient runs internally) — gives the composer a
@@ -563,6 +735,22 @@ export function TeamConversationView({
     streamingSegments: state.streamingSegments,
     visibleStreaming: state.visibleStreaming,
   });
+
+  const layerMessagesSignature = buildLayerMessagesSignature(multiLayerMessages);
+  const layerMessagesCallbackRef = useRef({
+    layers: multiLayerMessages,
+    callback: onLayerMessagesChange,
+  });
+  useEffect(() => {
+    layerMessagesCallbackRef.current = {
+      layers: multiLayerMessages,
+      callback: onLayerMessagesChange,
+    };
+  });
+  useEffect(() => {
+    const { layers, callback } = layerMessagesCallbackRef.current;
+    callback?.(layers);
+  }, [layerMessagesSignature]);
 
   useEffect(() => {
     const updateNarrowLayout = () => setIsNarrowLayout(window.innerWidth < 900);
@@ -601,13 +789,10 @@ export function TeamConversationView({
   // 被拍平塞进本容器），本容器必须同时设 minHeight:0 + overflow:hidden —— 否则
   // 消息流变长时，column flex 子项总高溢出会把 composer / 底部状态栏推出可视区，
   // 表现为「输入框看不到 / 滚不到最底 / 底部被裁一截」三种同源症状。
-  const effectiveViewMode: ViewMode = classicWorkbench || soloMode ? 'single' : viewMode;
+  const effectiveViewMode: ViewMode = classicWorkbench || soloMode || compact ? 'single' : viewMode;
 
   return (
     <>
-      {state.roleLayer === 'reception' && !readOnly ? (
-        <TeamInitModal sessionId={sessionId} sessionMetadata={state.sessionMetadata} />
-      ) : null}
       {readOnly ? null : (
         <PromptTemplatePanel
           isOpen={showTemplatePanel}
@@ -644,7 +829,8 @@ export function TeamConversationView({
               : resolveTeamConversationMainPanelStyle(effectiveViewMode)
           }
         >
-          <LatestAssistantMessageContext value={latestAssistantMessageId}>
+          {/* 画布内嵌的紧凑对话面板宽度有限：最新超长回复也走折叠，避免整屏文字墙。 */}
+          <LatestAssistantMessageContext value={compact ? null : latestAssistantMessageId}>
             <TeamConversationLayout
               sessionId={sessionId}
               sessionSource="team"
@@ -657,8 +843,10 @@ export function TeamConversationView({
                   activePendingPermissionCount={activePendingPermissionCount}
                   clarificationPendingCount={clarificationPendingCount}
                   classicWorkbench={classicWorkbench}
+                  compact={compact}
+                  compactCurrentState={compactCurrentState}
                   currentState={currentState}
-                  diagnostics={diagnostics}
+                  diagnostics={bannerDiagnostics}
                   dualDisabled={isNarrowLayout}
                   multiLayerMode={multiLayerMode}
                   onFocusPendingInteraction={handleFocusPendingInteraction}
@@ -674,6 +862,18 @@ export function TeamConversationView({
               }
               beforeMessages={
                 <>
+                  {/* 初始化清单内联在会话顶部（不再自动弹全屏遮罩弹窗）。 */}
+                  {state.roleLayer === 'reception' && !readOnly ? (
+                    <TeamInitModal sessionId={sessionId} sessionMetadata={state.sessionMetadata} />
+                  ) : null}
+                  {!readOnly && showPinnedQuestion ? (
+                    <ChatPinnedQuestionLayer
+                      scrollRegionRef={state.scrollRegionRef}
+                      sessionKey={sessionId}
+                      turns={pinnedQuestionTurns}
+                      resolveMessageOrder={resolvePinnedMessageOrder}
+                    />
+                  ) : null}
                   {/* classic 工作台弃用 SessionHeader / RunEventsPreview 等旧 chrome，
                       运营信息改由外层 ops chrome / inline cards 承载。 */}
                   {!classicWorkbench &&
@@ -693,6 +893,20 @@ export function TeamConversationView({
                   {beforeMessages}
                 </>
               }
+              beforeMessagesInline={beforeMessagesInline}
+              afterMessages={
+                <>
+                  {fixedAfterMessages}
+                  {!readOnly && clarificationPendingCount > 0 ? (
+                    <div
+                      style={CLARIFICATION_INLINE_WRAP_STYLE}
+                      data-testid="team-inline-clarifications"
+                    >
+                      <ClarificationsPanel sessionScope={clarificationScope} pendingOnly />
+                    </div>
+                  ) : null}
+                </>
+              }
               afterMessagesInline={
                 <>
                   <TeamRoleTypingIndicator
@@ -702,8 +916,23 @@ export function TeamConversationView({
                       (!state.visibleStreaming && state.remoteSessionBusyState === 'running')
                     }
                   />
-                  {/* 推送条（团队反馈）等尾随内容也走 inline，紧贴对话流末尾，
-                  消息很少时不会孤零零悬浮在输入框上方与对话脱节。 */}
+                  {/* 接待层/主会话空闲时，把当前活跃子会话的流式输出内联到主对话底部，
+                  避免用户只看到静态的接待层消息而误以为团队没在推进。 */}
+                  <TeamActiveChildStream
+                    childSessions={state.childSessions}
+                    layerNodes={layerNodes}
+                    visible={
+                      !readOnly &&
+                      !state.streaming &&
+                      !state.visibleStreaming &&
+                      effectiveViewMode === 'single'
+                    }
+                    onOpenSession={onOpenSession}
+                  />
+                  {/* 推送条（团队反馈）等尾随内容走 inline，紧贴对话流末尾，
+                  消息很少时不会孤零零悬浮在输入框上方与对话脱节；工作流画布
+                  等需要常驻在输入框上方的控件走 fixedAfterMessages（滚动区外、
+                  composer 上方）。 */}
                   {afterMessages}
                 </>
               }
@@ -717,9 +946,8 @@ export function TeamConversationView({
                   />
                 )
               }
-              anchorConversationToBottom
               composerDisabled={!composerEnabled}
-              composerDisabledHint={composerDisabledHint}
+              composerDisabledHint={readOnly ? '' : composerDisabledHint}
               composerExtras={TEAM_CONVERSATION_COMPOSER_EXTRAS}
               composerRecipient={{
                 roleLayer: state.roleLayer,
@@ -821,17 +1049,21 @@ export function TeamConversationView({
               onComposerModelSelect={handleComposerModelSelect}
               onRefreshProviders={handleRefreshProviders}
               providersRefreshing={providersRefreshing}
+              fastEnabled={fastEnabled}
+              onFastModeToggle={handleFastModeToggle}
               onContextWindowOverrideChange={handleContextWindowOverrideChange}
               onToggleWebSearch={disabledComposerAction}
               onThinkingEnabledChange={state.setThinkingEnabled}
               onReasoningEffortChange={state.setReasoningEffort}
               onManualAgentChange={disabledComposerAction}
               onClearManualAgentId={disabledComposerAction}
+              onEditPreviousUserMessage={handleEditPreviousUserMessage}
+              statsData={composerStatsData}
               composerPlaceholder={effectivePlaceholder}
             />
           </LatestAssistantMessageContext>
         </div>
-        {soloMode || classicWorkbench ? null : (
+        {soloMode || classicWorkbench || compact ? null : (
           <TeamConversationLayerSidePanel
             activeLayer={state.roleLayer}
             currentSessionId={sessionId}

@@ -122,6 +122,18 @@ describe('LayerFlowSwimlane', () => {
     expect(screen.getByText(/共 3 条交接被「活跃」密度过滤/)).toBeTruthy();
   });
 
+  it('连线带箭头标记（按状态着色），上下级方向可见', () => {
+    const model = buildModel([
+      makeHandoff({ id: 'arrow-entry', state: 'running', summary: '执行中', updatedAt: 1_000 }),
+    ]);
+
+    const { container } = renderSwimlane(model);
+
+    const link = container.querySelector('.team-conv-swimlane__link');
+    expect(link?.getAttribute('marker-end')).toBe('url(#team-swimlane-arrow-running)');
+    expect(container.querySelector('#team-swimlane-arrow-running')).toBeTruthy();
+  });
+
   it('tester 层的交接落在评审泳道而不是被丢弃', () => {
     const model = buildModel([
       makeHandoff({ id: 'to-tester', toRoleLayer: 'tester', updatedAt: 1_000 }),
@@ -171,5 +183,36 @@ describe('LayerFlowSwimlane', () => {
 
     const dimmedLinks = container.querySelectorAll('.team-conv-swimlane__link[data-dim="true"]');
     expect(dimmedLinks).toHaveLength(1);
+  });
+
+  it('节点摘要去掉 markdown 记号并截断过长文本', () => {
+    const model = buildModel([
+      makeHandoff({
+        id: 'md-node',
+        summary: `**核心目标**：打造一个「阅读优先」的极简博客\n\n${'很长的描述'.repeat(80)}`,
+        updatedAt: 1_000,
+      }),
+    ]);
+
+    const { container } = renderSwimlane(model);
+    const summary = container.querySelector('.team-conv-swimlane-node__summary');
+    expect(summary?.textContent).toContain('核心目标：打造一个「阅读优先」的极简博客');
+    expect(summary?.textContent).not.toContain('**');
+    expect(summary?.textContent?.endsWith('…')).toBe(true);
+    expect((summary?.textContent ?? '').length).toBeLessThanOrEqual(181);
+  });
+
+  it('摘要清洗不会移除标识符 / 文件名里的下划线', () => {
+    const model = buildModel([
+      makeHandoff({
+        id: 'underscore-node',
+        summary: '同步 team_backlog.md 与 task_id 字段',
+        updatedAt: 1_000,
+      }),
+    ]);
+
+    const { container } = renderSwimlane(model);
+    const summary = container.querySelector('.team-conv-swimlane-node__summary');
+    expect(summary?.textContent).toBe('同步 team_backlog.md 与 task_id 字段');
   });
 });

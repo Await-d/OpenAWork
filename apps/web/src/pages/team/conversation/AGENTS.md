@@ -56,13 +56,17 @@ team/conversation/
 ## 运行时提示卡片（TeamRuntimeNoticeCard）
 
 - 网关写入会话的失败 / 异常提示（`⚠️ PM1 规划未能完成，已停止自动重试。`、`❌ executor 层任务执行失败：…`、
-  编排 LLM 失败的 ack）不再铺成 markdown 文字墙：`parseTeamRuntimeNotice` 把「标题 / 原因 / 下一步 /
-  提示 / 技术详情」解析成结构体，`TeamRuntimeNoticeCard` 渲染成卡片（技术详情默认折叠）。
+  编排 LLM 失败的 ack、`⚠️ 团队已尝试调整方案 N 轮…`）不再铺成 markdown 文字墙：
+  `parseTeamRuntimeNotice` 把「标题 / 原因 / 最新情况 / 下一步 / 提示 / 技术详情」解析成结构体，
+  `TeamRuntimeNoticeCard` 渲染成卡片。
+- **默认折叠为一行摘要**：图标 + 标题 + 语气标签 + 原因预览（单行省略），点击标题行才展开
+  原因 / 最新情况 markdown / 下一步 / 提示 / 技术详情（技术详情自身仍是默认折叠的 `<details>`）。
+  警告与错误提示在消息流里长期占屏的问题由这条守卫。
 - **接入点有两处**：`build-team-message-entries.tsx`（主对话 renderContent）与
   `team-message-content.tsx`（卡片墙 / feed 的 `TeamMessageBody` + `TeamRichTextContent`）；
   `getTeamRichTextPreviewText` 对提示消息取「标题 · 原因」作为折叠态一行预览。
 - **解析必须保守**：只有 emoji 开头且首行是失败 / 异常语境，或带 `**原因**` / `**下一步**` / `**建议**`
-  结构化标记的消息才命中；普通回复与普通带 emoji 的回复原样走 markdown。
+  / `**最新情况**` 结构化标记的消息才命中；普通回复与普通带 emoji 的回复原样走 markdown。
 - **失败原因走 `humanizeTeamFailureReason`**（与 `TeamCurrentStateCard` 同口径），`❌ <layer> 层任务执行失败`
   的层名统一翻译成中文层名（`executor` → 执行层）。
 
@@ -76,11 +80,13 @@ team/conversation/
 
 ## 角色窗口墙（TeamMultiLayerCardWall）的几个硬约束
 
-- **稀疏层级并排**：接待层与规划层（`COMPACT_LANE_LAYERS`）几乎只会有一个实例，实例数 ≤1 时
-  并到同一行左右各占一半（单元格带 `data-compact-lane`），实例 ≥2 自动回落为整行泳道。
-  并排只是布局合并，层级顺序（文档流）仍是 reception → pm1 → …，不改变泳道语义。
-  但并排的单元格 basis = `CARD_WIDTH`：**两半各自都要放得下一张同宽卡片才并排**，
-  面板不够宽时自动折成上下两行 —— 否则上半屏 280px、下半屏 560px 两种卡型会同时出现在一屏里。
+- **单实例层级两两并排**：任意层级实例数 ≤1 时作为半宽单元格（带 `data-compact-lane`），
+  按层级深度顺序把**连续的单实例层级**两两并排（4 个单实例层级 → 2×2：1|2、3|4）；
+  同层 ≥2 个实例的层级始终独占整行泳道。并排只是布局合并，层级顺序（文档流）仍是
+  reception → pm1 → pm2 → …，不改变泳道语义。并排的单元格 basis = `CARD_WIDTH`：
+  **两半各自都要放得下一张同宽卡片才并排**，面板不够宽时自动折成上下两行 ——
+  否则上半屏 280px、下半屏 560px 两种卡型会同时出现在一屏里。
+  编排纯函数是 `team-multi-layer-card-wall-model.ts` 的 `buildLaneRows`（行组顺序即文档顺序）。
 - **卡片是「基准宽 + 等分剩余 + 上限」**：`CARD_WIDTH = 336` 是 flex-basis（不是硬宽度），
   泳道内 flex-wrap 折行、剩余横向空间由卡片等分吸收，单卡上限 `CARD_MAX_WIDTH = 448`。
   不要再写死一个 px 宽度：窄面板会挤、宽面板会留大片空白。
@@ -97,6 +103,11 @@ team/conversation/
 - **泳道 meta 必须保持单一文本节点**：testing-library 的 `getNodeText` 只拼接**直接文本子节点**，
   把「第 N 层」「主会话所在层」拆进不同 `<span>` 会让 `/第 4 层.*主会话所在层/` 之类的既有断言直接失效。
 - **底栏只放动作**：消息条数在身份头副行；底栏不要再放一个和头部按钮同义的「展开 / 收起」。
+- **失败原因不做单行省略**：卡片墙的失败原因与顶部卡同口径 —— 默认 line-clamp 两行，
+  超过阈值（48 字或含换行）时给「展开完整原因 / 收起完整原因」按钮，完整换行展示。
+- **非终态状态必须带文案**：色点只是辅助，身份头右侧渲染「色点 + 状态文案」胶囊
+  （正在生成 / 当前角色 / 已就绪 / 出现错误 / 暂无消息）；终态由图标徽章 + 底部标识条承担文案，
+  不重复渲染同义胶囊。`role="img"` + `aria-label` 保留在色点 / 徽章上，既有可访问性查询不变。
 
 - **终态展示**：实例结束/关闭后卡片**不消失**，切终态展示态（已完成/已失败/已取消 + 结束时间）。
   判定「结束」只能走 handoff 记录（`sessions.state_status` 表达不了结束），且：
@@ -179,15 +190,12 @@ team/conversation/
 ## 依赖约束（关键）
 
 - ❌ **禁止** import `pages/chat-page/**`（chat 是平级产品，不互引）
-  - **历史例外：现存 5 条，全在运行路径上，没有一条是死代码**（2026-11-28 实测清点）
-
-    | #   | 跨引                                                                                 | 文件:行                                                              | team 端真实用途                                                                                   |
-    | --- | ------------------------------------------------------------------------------------ | -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-    | 1   | `pages/chat-page/conversation/views/history-edit-dialog` → `HistoryEditInlineEditor` | `TeamConversationLayout.tsx:59`                                      | 「编辑重发」原位编辑器（见下 §1）                                                                 |
-    | 2   | `pages/chat-page/conversation/views/retry-mode-dialog` → `RetryModeDialog`           | `TeamConversationLayout.tsx:60`                                      | 「重试」弹窗（见下 §1）                                                                           |
-    | 3   | `pages/chat-page/conversation/composer/prepare-standard-chat-send-input`             | `TeamConversationView.tsx:34`（用点 `:356`）                         | **提交主路径**：组装标准发送入参（附件 / 图片 / 文本规整），`dispatchTeamText` 之前必过           |
-    | 4   | `pages/chat-page/conversation/settings/resolve-chat-thinking-request`                | `use-team-conversation-state-streaming.ts:29`（用点 `:199`、`:354`） | 把 thinkingEnabled / reasoningEffort 归一成请求参数，两条起流路径共用                             |
-    | 5   | `pages/chat-page/mode/dialogue-mode` → `DialogueMode`                                | `TeamConversationLayout.tsx:48`                                      | type-only；`dialogueMode` prop 与 `welcomeScreen.onSelectMode` 的类型来源（team 恒传 `"coding"`） |
+  - **TB-007 已收口：当前 0 条例外。** 历史上曾有 5 条运行路径上的跨引（两个对话框、标准发送入参装配、thinking 请求归一、dialogue-mode），现已全部下沉到共享层：
+    - `HistoryEditInlineEditor` / `HistoryEditAttachments` → `components/conversation-runtime/views/history-edit-dialog.tsx` / `history-edit-attachments.tsx`（样式 `history-edit-inline-editor.css` 同目录）
+    - `RetryModeDialog` → `components/conversation-runtime/views/retry-mode-dialog.tsx`
+    - `prepareStandardChatSendInput` → `utils/chat/prepare-standard-chat-send-input.ts`
+    - `resolveChatThinkingRequest` / `normalizeChatThinkingState` → `utils/chat/resolve-chat-thinking-request.ts`
+    - `DialogueMode` / `DIALOGUE_MODE_OPTIONS` / `getDefaultAgentForDialogueMode` → `utils/chat/dialogue-mode.ts`
 
     **§1 两个对话框不是 chat 遗留物，禁止随 chat 重构一并清理**——删了等于掐掉 team 的编辑重发 / 重试：
 
@@ -204,23 +212,21 @@ team/conversation/
     旧版文档把这条能力裁剪错写成了「对话框不会渲染」，结论反了：`historyEditPrompt` / `retryPrompt`
     由 `useState` 持有，用户点消息动作就会置非空，对话框如实渲染。
 
-    已消除的跨引：`pages/chat-page/conversation/render/image-edit-reference-artifacts` 的 type 跨引**已不存在**。
-    team 侧只剩字符串 prop `selectedImageEditReferenceArtifactId`（`TeamConversationLayout.tsx:291`、`:893`），
-    由 `TeamConversationView.tsx:815` 传 `null` —— 普通 prop，不构成模块依赖，别把它当跨引再登记回来。
+    team 侧仅有字符串 prop `selectedImageEditReferenceArtifactId`（`TeamConversationLayout.tsx:291`、`:893`），
+    由 `TeamConversationView.tsx:815` 传 `null` —— 普通 prop，不构成模块依赖，不要把它当跨引再登记回来。
 
-    **这份清单由机器守卫**：`conversation/team-chat-page-cross-imports.test.ts` 扫描 `pages/team/**`
-    的 `pages/chat-page/**` import，断言「实际集合 == 上表 5 条」且上表 5 条路径都还出现在本文件里。
-    新增 / 删除跨引而不改本段，测试会红——这条守卫存在的理由就是本段曾漂移（登记 3 条，实际 5 条）。
-
-    彻底剥离的前提是先有 team 自己的实现（尤其是 #3 提交主路径），属跨目录决策，
-    见 `.agentdocs/workflow/team-backlog.md` 的「需要人工决策」。
+    **机器守卫**：`conversation/team-chat-page-cross-imports.test.ts` 扫描 `pages/team/**`
+    的 `pages/chat-page/**` import，断言实际集合为空（登记集合恒为 0 条），并断言本文件不再出现旧错误断言、
+    两个对话框由共享视图层导出且 team 经共享路径引用。新增跨引会直接变红——这条守卫存在的理由就是本段曾漂移
+    （登记 3 条、实际 5 条）。
 
   - **已下沉的协议工具（不再跨引）**：
     - `groupChatRenderEntries` → `components/conversation-runtime/messages/group-render-entries.ts`
     - scroll 常量 → `components/conversation-runtime/scroll/scroll-constants.ts`
 
-- ✅ **允许** import `components/conversation-runtime/**`（共享协议层）
+- ✅ **允许** import `components/conversation-runtime/**`（共享协议层 / 共享视图）
 - ✅ **允许** import `components/chat/**`（共享 atoms：UnifiedComposer / ChatMessageGroupList / InlineQuestionPanel / chat-search-overlay 等）
+- ✅ **允许** import `utils/chat/**`（chat / team 共享纯逻辑工具）
 - ✅ **允许** import `pages/team/**`（同产品的 team runtime / shell / tabs / stores）
 
 ## 演进规则

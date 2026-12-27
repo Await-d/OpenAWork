@@ -1,14 +1,16 @@
-import type {
-  GraphMemoryType,
-  GraphNode,
-  GraphRoleLayer,
-} from '../../data/build-knowledge-graph.js';
+import type { GraphNode, GraphRoleLayer } from '../../data/build-knowledge-graph.js';
 import { StatusPill } from '@openAwork/shared-ui';
 import {
   MAX_KNOWLEDGE_VALUE_LENGTH,
   ROLE_LAYER_LABELS,
   ROLE_LAYER_ORDER,
 } from './graph/knowledge-graph-constants.js';
+import type { KnowledgeMapRelations } from './workspace-knowledge-map-model.js';
+import {
+  memoryTypeLabel,
+  nodeKindLabel,
+  phaseLabel,
+} from './workspace-knowledge-graph-view-helpers.js';
 import type { LocalGraphDepth } from './workspace-knowledge-graph-toolbar.js';
 import { SectionPanel } from '../../shared/content-kit/SectionPanel.js';
 import { SegmentedToggle } from '../../shared/content-kit/SegmentedToggle.js';
@@ -16,31 +18,37 @@ import { SegmentedToggle } from '../../shared/content-kit/SegmentedToggle.js';
 export function KnowledgeNodeInspector({
   activeRoleLayer,
   error,
-  localGraphAutoApplied,
-  localGraphDepth,
+  localGraphAutoApplied = false,
+  localGraphDepth = 0,
   message,
+  mode = 'graph',
   node,
   onLocalGraphDepthChange,
   onPersist,
+  onSelectRelatedNode,
   onToggleRoleLayer,
   onUseAllRoleLayers,
   onUseAutoLocalGraph,
   persistable,
+  relations,
   selectedRoleLayers,
   saving,
 }: {
   activeRoleLayer: GraphRoleLayer | null;
   error: string | null;
-  localGraphAutoApplied: boolean;
-  localGraphDepth: LocalGraphDepth;
+  localGraphAutoApplied?: boolean;
+  localGraphDepth?: LocalGraphDepth;
   message: string | null;
+  mode?: 'graph' | 'map';
   node: GraphNode | null;
-  onLocalGraphDepthChange: (depth: LocalGraphDepth) => void;
+  onLocalGraphDepthChange?: (depth: LocalGraphDepth) => void;
   onPersist: () => void;
+  onSelectRelatedNode?: (nodeId: string) => void;
   onToggleRoleLayer: (roleLayer: GraphRoleLayer) => void;
   onUseAllRoleLayers: () => void;
-  onUseAutoLocalGraph: () => void;
+  onUseAutoLocalGraph?: () => void;
   persistable: boolean;
+  relations?: KnowledgeMapRelations | null;
   selectedRoleLayers: GraphRoleLayer[] | null;
   saving: boolean;
 }) {
@@ -123,40 +131,46 @@ export function KnowledgeNodeInspector({
             <span className="workspace-knowledge-graph-inspector-notice">{disabledReason}</span>
           ) : null}
 
-          <SectionPanel title="邻域范围" style={{ padding: '8px 10px', gap: 6 }}>
-            <span className="workspace-knowledge-graph-inspector-section-note">
-              {localGraphAutoApplied
-                ? `已自动打开 ${localGraphDepth} 跳邻域`
-                : localGraphDepth === 0
-                  ? '当前显示全图'
-                  : `当前显示 ${localGraphDepth} 跳邻域`}
-            </span>
-            <div className="workspace-knowledge-graph-inspector-depth-row">
-              <button
-                type="button"
-                className={`workspace-knowledge-graph-toggle-btn is-sm${
-                  localGraphAutoApplied ? ' is-active' : ''
-                }`}
-                aria-pressed={localGraphAutoApplied}
-                onClick={onUseAutoLocalGraph}
-              >
-                自动
-              </button>
-              <SegmentedToggle
-                size="sm"
-                ariaLabel="节点详情局部图范围"
-                value={String(localGraphAutoApplied ? 0 : localGraphDepth)}
-                onChange={(val) => onLocalGraphDepthChange(Number(val) as LocalGraphDepth)}
-                options={[
-                  { value: '0', label: '全图' },
-                  { value: '1', label: '1跳' },
-                  { value: '2', label: '2跳' },
-                  { value: '3', label: '3跳' },
-                ]}
-                style={{ flex: 1 }}
-              />
-            </div>
-          </SectionPanel>
+          {mode === 'graph' && onLocalGraphDepthChange && onUseAutoLocalGraph ? (
+            <SectionPanel title="邻域范围" style={{ padding: '8px 10px', gap: 6 }}>
+              <span className="workspace-knowledge-graph-inspector-section-note">
+                {localGraphAutoApplied
+                  ? `已自动打开 ${localGraphDepth} 跳邻域`
+                  : localGraphDepth === 0
+                    ? '当前显示全图'
+                    : `当前显示 ${localGraphDepth} 跳邻域`}
+              </span>
+              <div className="workspace-knowledge-graph-inspector-depth-row">
+                <button
+                  type="button"
+                  className={`workspace-knowledge-graph-toggle-btn is-sm${
+                    localGraphAutoApplied ? ' is-active' : ''
+                  }`}
+                  aria-pressed={localGraphAutoApplied}
+                  onClick={onUseAutoLocalGraph}
+                >
+                  自动
+                </button>
+                <SegmentedToggle
+                  size="sm"
+                  ariaLabel="节点详情局部图范围"
+                  value={String(localGraphAutoApplied ? 0 : localGraphDepth)}
+                  onChange={(val) => onLocalGraphDepthChange(Number(val) as LocalGraphDepth)}
+                  options={[
+                    { value: '0', label: '全图' },
+                    { value: '1', label: '1跳' },
+                    { value: '2', label: '2跳' },
+                    { value: '3', label: '3跳' },
+                  ]}
+                  style={{ flex: 1 }}
+                />
+              </div>
+            </SectionPanel>
+          ) : null}
+
+          {mode === 'map' ? (
+            <RelatedNodesPanel relations={relations ?? null} onSelect={onSelectRelatedNode} />
+          ) : null}
 
           <button
             type="button"
@@ -282,36 +296,61 @@ function RoleLayerScopeSelector({
   );
 }
 
-function memoryTypeLabel(type: GraphMemoryType): string {
-  switch (type) {
-    case 'instruction':
-      return '规则';
-    case 'project_context':
-      return '项目上下文';
-    case 'learned_pattern':
-      return '经验';
-    case 'preference':
-      return '偏好';
-    case 'fact':
-      return '事实';
-  }
-}
+function RelatedNodesPanel({
+  onSelect,
+  relations,
+}: {
+  readonly onSelect?: (nodeId: string) => void;
+  readonly relations: KnowledgeMapRelations | null;
+}) {
+  const parents = relations?.parents ?? [];
+  const children = relations?.children ?? [];
+  const hasRelations = parents.length > 0 || children.length > 0;
 
-function nodeKindLabel(node: GraphNode): string {
-  switch (node.kind) {
-    case 'workspace':
-      return '工作区';
-    case 'category':
-      return '分类';
-    case 'architecture':
-      return '架构';
-    case 'constitution':
-      return '团队规则';
-    case 'memory':
-      return '记忆';
-    case 'knowledge':
-      return '知识';
-    case 'artifact':
-      return '产物';
-  }
+  return (
+    <SectionPanel title="关联节点" style={{ padding: '8px 10px', gap: 6 }}>
+      {!hasRelations ? (
+        <span className="workspace-knowledge-graph-inspector-section-note">
+          该节点暂无派生关联，独立存在于当前分类。
+        </span>
+      ) : (
+        <div className="workspace-knowledge-map-relations">
+          {parents.map((related) => (
+            <button
+              key={`parent:${related.id}`}
+              type="button"
+              className="workspace-knowledge-map-relation-btn"
+              title={`源自 ${related.label}`}
+              onClick={() => onSelect?.(related.id)}
+            >
+              <span className="workspace-knowledge-map-relation-dir">源自</span>
+              <span className="workspace-knowledge-map-relation-label">{related.label}</span>
+              {related.phase ? (
+                <span className="workspace-knowledge-map-relation-phase">
+                  {phaseLabel(related.phase)}
+                </span>
+              ) : null}
+            </button>
+          ))}
+          {children.map((related) => (
+            <button
+              key={`child:${related.id}`}
+              type="button"
+              className="workspace-knowledge-map-relation-btn"
+              title={`派生 ${related.label}`}
+              onClick={() => onSelect?.(related.id)}
+            >
+              <span className="workspace-knowledge-map-relation-dir is-child">派生</span>
+              <span className="workspace-knowledge-map-relation-label">{related.label}</span>
+              {related.phase ? (
+                <span className="workspace-knowledge-map-relation-phase">
+                  {phaseLabel(related.phase)}
+                </span>
+              ) : null}
+            </button>
+          ))}
+        </div>
+      )}
+    </SectionPanel>
+  );
 }

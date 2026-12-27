@@ -1,9 +1,14 @@
 import { useMemo } from 'react';
-import { useHandoffStore, useLayerStore } from '../../../../stores/team/team-events.js';
+import {
+  useHandoffStore,
+  useLayerStore,
+  useTeamNotificationStore,
+} from '../../../../stores/team/team-events.js';
 import {
   filterActiveAuditEntries,
   useRollbackVoidWindows,
 } from '../../../../stores/team/rollback-tombstones.js';
+import { collectSessionScope } from '../../runtime/data/team-runtime-session-scope.js';
 import { useTeamRunState } from '../../runtime/hooks/use-team-run-state.js';
 import {
   buildTeamCurrentState,
@@ -19,20 +24,26 @@ export interface UseTeamCurrentStateInput {
   pendingQuestionCount: number;
 }
 
+const ACTIVE_HANDOFF_STATES = new Set(['pending', 'claimed', 'running']);
+
 /**
  * 订阅团队 store 并聚合当前步骤 / 卡点。
  *
- * 运行态（phase / 活跃层 / 等待态 / 最后活动）复用 `useTeamRunState`，本 hook 只负责
- * 把当前会话子树作用域内的 handoff 收齐后交给纯函数 `buildTeamCurrentState`。
+ * 运行态（phase / 活跃层 / 最后活动）必须按当前会话子树作用域计算：
+ * `useTeamRunState` 是全局口径，其它团队会话在跑 / 失败 / 等待时会把
+ * phase、activeLayer 与最后活动时间带偏，顶部卡片就会在空闲会话上误报卡点。
+ * 这里只复用 `useTeamRunState` 的 `waitingAllowed`（全局保守值只会漏报不会误报）。
  */
 export function useTeamCurrentState(input: UseTeamCurrentStateInput): TeamCurrentState | null {
   const handoffs = useHandoffStore((state) => state.handoffs);
   const layerNodes = useLayerStore((state) => state.nodes);
+  const events = useTeamNotificationStore((state) => state.events);
   const rollbackVoidWindows = useRollbackVoidWindows();
   const runState = useTeamRunState({
     pendingPermissionCount: input.pendingPermissionCount,
     pendingQuestionCount: input.pendingQuestionCount,
     pendingSessionId: input.sessionId,
+    rootSessionId: input.sessionId,
   });
 
   return useMemo(() => {
@@ -45,34 +56,98 @@ export function useTeamCurrentState(input: UseTeamCurrentStateInput): TeamCurren
       layerNodes,
       sessionId: input.sessionId,
     });
-    // 只看当前会话作用域内的活跃 handoff：`useTeamRunState` 的 activeLayer 是
-    // 全局口径，其它会话在跑时会把它带成别的层，顶部卡片的阶段定位会串台。
-    const scopedActiveHandoff = scopedHandoffs
-      .filter(
-        (handoff) =>
-          handoff.state === 'pending' || handoff.state === 'claimed' || handoff.state === 'running',
-      )
-      .sort((left, right) => (right.updatedAt ?? 0) - (left.updatedAt ?? 0))[0];
+
+    const scopeIds = collectSessionScope(input.sessionId, layerNodes.values());
+    for (const handoff of scopedHandoffs) {
+      for (const id of [handoff.fromSessionId, handoff.toSessionId, handoff.sessionId]) {
+        if (typeof id === 'string' && id.length > 0) {
+          scopeIds.add(id);
+        }
+      }
+    }
+
+    const scopedActive = scopedHandoffs.filter(
+      (handoff) => ACTIVE_HANDOFF_STATES.has(handoff.state) && handoff.paused !== true,
+    );
+    const scopedPaused = scopedHandoffs.filter(
+      (handoff) =>
+        handoff.paused === true &&
+        handoff.state !== 'completed' &&
+        handoff.state !== 'failed' &&
+        handoff.state !== 'cancelled',
+    );
+    const activeLayer =
+      scopedActive.toSorted((left, right) => (right.updatedAt ?? 0) - (left.updatedAt ?? 0))[0]
+        ?.toRoleLayer ?? null;
+    const failedCount = scopedHandoffs.filter(
+      (handoff) => handoff.state === 'failed' && handoff.reviewDispositionHandled !== true,
+    ).length;
+    const completedCount = scopedHandoffs.filter((handoff) => handoff.state === 'completed').length;
+
+    let phase: string;
+    if (runState.phase === 'disconnected') {
+      phase = 'disconnected';
+    } else if (scopedActive.length > 0) {
+      phase = 'working';
+    } else if (scopedPaused.length > 0) {
+      // 暂停态沿用全局运行态的语义：不展示「停滞」卡点，等待用户恢复即可。
+      phase = 'paused';
+    } else if (failedCount > 0 && completedCount === 0) {
+      phase = 'failed';
+    } else if (scopedHandoffs.length > 0) {
+      phase = 'completed';
+    } else if (input.sessionStateStatus === 'running') {
+      phase = 'working';
+    } else {
+      phase = 'idle';
+    }
+
+    const handoffLatest = scopedHandoffs.reduce(
+      (max, handoff) => Math.max(max, handoff.updatedAt ?? 0),
+      0,
+    );
+    const eventLatest = filterActiveAuditEntries(events, rollbackVoidWindows).reduce(
+      (max, event) => {
+        if (event.sessionId && !scopeIds.has(event.sessionId)) {
+          return max;
+        }
+        return Math.max(max, event.timestamp);
+      },
+      0,
+    );
+    // 执行层单任务可能跑几十分钟，期间 handoff.updatedAt 不动；服务端会给 running
+    // 会话每 ~60s 推进一次 sessions.updated_at（心跳），更新到 LayerNode.updatedAt。
+    // 纳入最后活动时间，避免主对话误报「长时间没有新进展 / 可能卡住了」。
+    const nodeLatest = Array.from(layerNodes.values()).reduce((max, node) => {
+      if (!scopeIds.has(node.sessionId)) return max;
+      return typeof node.updatedAt === 'number' && node.updatedAt > max ? node.updatedAt : max;
+    }, 0);
+    const latestActivity = Math.max(handoffLatest, eventLatest, nodeLatest);
+    const lastActivityAgoMs = latestActivity > 0 ? Math.max(0, Date.now() - latestActivity) : null;
 
     return buildTeamCurrentState({
-      activeLayer: scopedActiveHandoff?.toRoleLayer ?? null,
+      activeLayer,
       currentLayer: input.roleLayer,
       handoffs: scopedHandoffs,
-      lastActivityAgoMs: runState.lastActivityAgoMs,
+      lastActivityAgoMs,
       pendingClarificationCount: input.pendingQuestionCount,
       pendingPermissionCount: input.pendingPermissionCount,
-      phase: runState.phase,
+      phase,
       waitingAllowed: runState.waitingAllowed,
     });
   }, [
     handoffs,
     layerNodes,
+    events,
     rollbackVoidWindows,
-    runState.lastActivityAgoMs,
     runState.phase,
     runState.waitingAllowed,
+    // `useTeamRunState` 每 5s 触发一次重算并更新该值；作为依赖项让本 hook 的
+    // `lastActivityAgoMs`（基于 Date.now()）随 tick 刷新，否则「停滞」态永远不会出现。
+    runState.lastActivityAgoMs,
     input.sessionId,
     input.roleLayer,
+    input.sessionStateStatus,
     input.pendingPermissionCount,
     input.pendingQuestionCount,
   ]);

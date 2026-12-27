@@ -85,9 +85,15 @@ export interface TeamStatusBarProps {
   failCount?: number;
   busy?: boolean;
   selectedSessionId?: string | null;
+  /** 当前团队子树是否有运行中的会话（含没有 handoff 的 reception 自身流）。 */
+  sessionRunning?: boolean;
 }
 
-function statusChip(paused?: boolean, running = 0): { label: string; style: CSSProperties } {
+function statusChip(
+  paused?: boolean,
+  running = 0,
+  sessionRunning = false,
+): { label: string; style: CSSProperties } {
   if (paused) {
     return {
       label: '已暂停',
@@ -98,9 +104,9 @@ function statusChip(paused?: boolean, running = 0): { label: string; style: CSSP
       },
     };
   }
-  if (running > 0) {
+  if (running > 0 || sessionRunning) {
     return {
-      label: `运行中 ${running}`,
+      label: running > 0 ? `运行中 ${running}` : '运行中',
       style: {
         ...CHIP_STYLE,
         color: 'var(--success)',
@@ -125,6 +131,7 @@ export function TeamStatusBar({
   failCount,
   busy = false,
   selectedSessionId = null,
+  sessionRunning = false,
 }: TeamStatusBarProps) {
   const handoffs = useHandoffStore((s) => s.handoffs);
   const nodes = useLayerStore((s) => s.nodes);
@@ -134,7 +141,7 @@ export function TeamStatusBar({
   );
   const stats = useMemo(() => computeTeamStatusBarStats(scopedHandoffs), [scopedHandoffs]);
   const failed = failCount ?? stats.failed;
-  const chip = statusChip(paused, stats.running);
+  const chip = statusChip(paused, stats.running, sessionRunning);
 
   const hasActions = Boolean(
     (onPauseAll && !paused) ||
@@ -144,7 +151,7 @@ export function TeamStatusBar({
     onToggleFocus,
   );
 
-  if (scopedHandoffs.length === 0 && !paused && !hasActions) {
+  if (scopedHandoffs.length === 0 && !paused && !sessionRunning && !hasActions) {
     return (
       <div style={BAR_STYLE} role="status" aria-label="团队运行状态（待命中）">
         <span style={CHIP_STYLE}>待命</span>

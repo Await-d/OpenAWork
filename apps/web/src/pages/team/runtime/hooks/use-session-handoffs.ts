@@ -19,6 +19,7 @@
  */
 
 import { useEffect, useRef, useState } from 'react';
+import { parseServerTimestamp } from '@openAwork/shared';
 import {
   createTeamHandoffsClient,
   type HandoffRecord,
@@ -80,11 +81,8 @@ function isHandoffRelevantToSession(record: HandoffRecord, sessionId: string): b
 }
 
 function parseTimestampMs(value: string | null): number | undefined {
-  if (!value) {
-    return undefined;
-  }
-  const parsed = Date.parse(value);
-  return Number.isNaN(parsed) ? undefined : parsed;
+  const parsed = parseServerTimestamp(value);
+  return parsed ?? undefined;
 }
 
 function mapHandoffRecordToEntry(record: HandoffRecord): HandoffEntry {

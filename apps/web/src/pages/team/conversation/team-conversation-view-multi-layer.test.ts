@@ -1,7 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import type { ChatMessage } from '../../../components/conversation-runtime/messages/support.js';
 import type { HandoffEntry, LayerNode } from '../../../stores/team/team-events.js';
-import { buildTeamConversationMultiLayerMessages } from './team-conversation-view-multi-layer.js';
+import {
+  buildLayerMessagesSignature,
+  buildTeamConversationMultiLayerMessages,
+} from './team-conversation-view-multi-layer.js';
+import type { LayerMessages } from './extras/team-layer-messages.js';
 
 /**
  * 多层汇总装配。
@@ -156,11 +160,118 @@ describe('buildTeamConversationMultiLayerMessages · 基本装配', () => {
     ]);
   });
 
+  it('子会话的 streaming:<id> 占位消息进入 streamingMessage，不混入历史消息', () => {
+    const layers = buildTeamConversationMultiLayerMessages(
+      baseInput({
+        childSessions: [
+          {
+            id: 'session-child',
+            role_layer: 'executor',
+            messages: [
+              message('c-1', '已完成第一步', 1_000),
+              {
+                ...message('streaming:session-child', '正在输出第二步', 2_000),
+                status: 'streaming',
+              },
+            ],
+          },
+        ],
+      }),
+    );
+
+    const child = layers.find((layer) => layer.sessionIds[0] === 'session-child');
+    expect(child?.messages.map((item) => item.id)).toEqual(['c-1']);
+    expect(child?.streamingMessage?.id).toBe('streaming:session-child');
+    expect(child?.streamingMessage?.content).toBe('正在输出第二步');
+    expect(child?.streamingMessage?.status).toBe('streaming');
+    expect(child?.streamingMessage?.agentId).toBe('executor');
+  });
+
   it('soloMode 下不展开子会话', () => {
     const input = baseInput({
       childSessions: [{ id: 'child-a', role_layer: 'pm1', messages: [] }],
     });
     const layers = buildTeamConversationMultiLayerMessages({ ...input, soloMode: true });
     expect(layers).toHaveLength(1);
+  });
+});
+
+describe('buildLayerMessagesSignature · 下游刷新粒度', () => {
+  function layer(overrides: Partial<LayerMessages> = {}): LayerMessages {
+    return {
+      isActive: false,
+      layer: 'pm1',
+      messages: [message('m-1', '已完成', 1_000)],
+      sessionIds: ['session-a'],
+      ...overrides,
+    };
+  }
+
+  it('内容未变时签名稳定（数组/对象新引用不触发刷新）', () => {
+    expect(buildLayerMessagesSignature([layer()])).toBe(buildLayerMessagesSignature([layer()]));
+  });
+
+  it('流式文本增长会改变签名，但 createdAt 抖动不会', () => {
+    const first = layer({
+      streamingMessage: {
+        id: 'live',
+        role: 'assistant',
+        content: '正在',
+        createdAt: 1,
+        status: 'streaming',
+      },
+    });
+    const grown = layer({
+      streamingMessage: {
+        id: 'live',
+        role: 'assistant',
+        content: '正在生成中',
+        createdAt: 2,
+        status: 'streaming',
+      },
+    });
+    const sameContentNewClock = layer({
+      streamingMessage: {
+        id: 'live',
+        role: 'assistant',
+        content: '正在',
+        createdAt: 999,
+        status: 'streaming',
+      },
+    });
+    expect(buildLayerMessagesSignature([grown])).not.toBe(buildLayerMessagesSignature([first]));
+    expect(buildLayerMessagesSignature([sameContentNewClock])).toBe(
+      buildLayerMessagesSignature([first]),
+    );
+  });
+
+  it('流式占位出现/结束、消息追加与生命周期变化都会改变签名', () => {
+    const baseSig = buildLayerMessagesSignature([layer()]);
+    const withStreaming = layer({
+      streamingMessage: {
+        id: 'live',
+        role: 'assistant',
+        content: '正在生成',
+        createdAt: 1,
+        status: 'streaming',
+      },
+    });
+    const appended = layer({
+      messages: [message('m-1', '已完成', 1_000), message('m-2', '补充', 2_000)],
+    });
+    const ended = layer({ lifecycle: 'completed' });
+    expect(buildLayerMessagesSignature([withStreaming])).not.toBe(baseSig);
+    expect(buildLayerMessagesSignature([appended])).not.toBe(baseSig);
+    expect(buildLayerMessagesSignature([ended])).not.toBe(baseSig);
+  });
+
+  it('末条消息原地流式增长（status=streaming）也会改变签名', () => {
+    const partial = layer({
+      messages: [{ ...message('m-1', '正在', 1_000), status: 'streaming' }],
+    });
+    const grown = layer({
+      messages: [{ ...message('m-1', '正在输出内容', 1_000), status: 'streaming' }],
+    });
+    expect(buildLayerMessagesSignature([grown])).not.toBe(buildLayerMessagesSignature([partial]));
   });
 });

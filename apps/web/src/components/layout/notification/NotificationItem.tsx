@@ -730,6 +730,12 @@ function NotificationItemImpl({
             />
           )}
 
+        {isPermission && permDetail?.status === 'deciding' && isActionablePending && (
+          <div style={{ fontSize: 11, color: 'var(--fg-muted)', lineHeight: 1.5 }}>
+            父代理正在自动裁决，请稍候…
+          </div>
+        )}
+
         {/* 处理出口：只读归档视图不提供任何改动待办态的动作。 */}
         {!isArchivedView && (
           <div

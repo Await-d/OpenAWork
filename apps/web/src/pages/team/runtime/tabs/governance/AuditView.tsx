@@ -25,6 +25,8 @@ const ACTION_LABELS: Record<TeamAuditLogRecord['action'], string> = {
   share_deleted: '删除共享',
   share_permission_updated: '权限变更',
   shared_comment_created: '共享评论',
+  shared_file_content_reverted: '共享块回滚',
+  shared_file_review_decided: '共享文件审查',
   shared_permission_replied: '权限回复',
   shared_question_replied: '问题回复',
   runtime_incident: '运行异常',
@@ -38,6 +40,7 @@ const ACTION_LABELS: Record<TeamAuditLogRecord['action'], string> = {
 
 const ENTITY_LABELS: Record<TeamAuditLogRecord['entityType'], string> = {
   artifact: '产物',
+  file_change: '文件变更',
   layer: '层级',
   session_share: '会话共享',
   shared_session_comment: '共享评论',

@@ -2,7 +2,7 @@
  * 知识图谱 · G6 v5 运行时辅助（非 React）。
  *
  * 该模块只做三件事，便于宿主组件保持精简并可独立推理：
- *   1. 把 `KnowledgeGraph` + 力导向布局 + 焦点态编译成 G6 `GraphData`（含样式、状态、标签密度）；
+ *   1. 把 `KnowledgeGraph` + 分层布局 + 焦点态编译成 G6 `GraphData`（含样式、状态、标签密度）；
  *   2. 创建 / 销毁 G6 实例（WebGL 优先，回退默认 canvas 渲染器）；
  *   3. 读写视口（pan / zoom）与焦点播报文案。
  *
@@ -36,16 +36,15 @@ import {
 } from './knowledge-graph-edges.js';
 import type { GraphFocusState } from './knowledge-graph-focus.js';
 import {
-  computeForceLayout,
-  reheatForceNeighbourhood,
-  type ForceLayoutResult,
-} from './knowledge-graph-force.js';
-import {
   selectVisibleLabels,
   shouldShowNodeLabel,
   type LabelCandidate,
 } from './knowledge-graph-labels.js';
-import { layoutRadialTree, type GraphViewportSize } from './knowledge-graph-layout.js';
+import {
+  computeLayeredLayout,
+  type GraphViewportSize,
+  type LayeredLayoutResult,
+} from './knowledge-graph-layered-layout.js';
 import type { GraphModel } from './knowledge-graph-model.js';
 import type { GraphPinMap, GraphPinUpdate } from './knowledge-graph-pins.js';
 import { GRAPH_NODE_TYPE, registerGraphNodeExtensions } from './knowledge-graph-nodes.js';
@@ -140,29 +139,15 @@ function withAnimationSwitch(
 }
 
 /**
- * 最终几何：径向环只作为**弱种子**，力导向解算产出自组织、不均匀的有机形态。
+ * 最终几何：确定性的左→右分层布局（工作区 → 分类 → 上下文 / 规格 → 计划 → 任务 → 实现 → 评审）。
  * 同一 `model` / 视口 / pins 只解算一次（缓存），焦点 / 配色变化不触发重算。
  */
-function resolveForceLayout(
+function resolveGraphLayout(
   model: GraphModel,
   viewport: GraphViewportSize,
   pins: GraphPinMap,
-): ForceLayoutResult {
-  return computeForceLayout(model, viewport, pins, () => layoutRadialTree(model, viewport, pins));
-}
-
-/**
- * 拖拽 reheating：从当前实时坐标出发，只重解被拖节点的有界邻域，邻居弹性让位。
- * 被拖节点与已固定点作为硬约束不动；返回邻域内节点的新坐标。
- */
-export function computeReheatedPositions(input: {
-  readonly model: GraphModel;
-  readonly viewport: GraphViewportSize;
-  readonly pins: GraphPinMap;
-  readonly positions: ReadonlyMap<string, { readonly x: number; readonly y: number }>;
-  readonly dragId: string;
-}): Map<string, { readonly x: number; readonly y: number }> {
-  return reheatForceNeighbourhood(input);
+): LayeredLayoutResult {
+  return computeLayeredLayout(model, viewport, pins);
 }
 
 /**
@@ -196,7 +181,7 @@ export function buildKnowledgeGraphData(input: BuildGraphDataInput): GraphDataBu
     focusNodeId,
     palette,
   } = input;
-  const layout = resolveForceLayout(model, viewport, pins);
+  const layout = resolveGraphLayout(model, viewport, pins);
   const positioned = layout.positions;
   const states: Record<string, State[]> = {};
   const nodes: NodeData[] = [];

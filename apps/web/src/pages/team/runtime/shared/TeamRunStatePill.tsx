@@ -61,6 +61,8 @@ export interface TeamRunStatePillProps {
   /** 紧凑模式：仅显示圆点 + 计数，不显示文字标签（更省空间）。 */
   compact?: boolean;
   style?: CSSProperties;
+  /** 团队根会话 id：传入后只反映该团队子树的状态（不串到其它团队）。 */
+  sessionId?: string | null;
 }
 
 function StatusIcon({ icon }: { readonly icon: PhaseVisual['icon'] }): ReactNode {
@@ -114,8 +116,12 @@ function StatusIcon({ icon }: { readonly icon: PhaseVisual['icon'] }): ReactNode
   );
 }
 
-export function TeamRunStatePill({ compact = false, style }: TeamRunStatePillProps) {
-  const run = useTeamRunState();
+export function TeamRunStatePill({
+  compact = false,
+  style,
+  sessionId = null,
+}: TeamRunStatePillProps) {
+  const run = useTeamRunState({ rootSessionId: sessionId });
   if (run.phase === 'idle') return null;
 
   const visual = PHASE_VISUAL[run.phase];

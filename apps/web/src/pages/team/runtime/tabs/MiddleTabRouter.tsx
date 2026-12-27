@@ -18,7 +18,7 @@ import { WorkspaceFileTreePanel } from '../../../../components/layout/sidebar/Wo
 import { EditorBrowserWorkspace } from '../../../../components/file-editor/EditorBrowserWorkspace.js';
 import type { FileTreeNode } from '../../../../components/common/modal/WorkspacePickerModal.js';
 import type { OpenFile, RevealTarget } from '../../../../hooks/editor/useFileEditor.js';
-import type { OfficeSceneState } from './office/OfficeScene.js';
+import type { StudioSharedState } from './office/team-studio/shared-state.js';
 import type { AgentTeamsSidebarTeam } from '../data/team-runtime-types.js';
 import type { HandoffEntry, HandoffEvent } from '../../../../stores/team/team-events.js';
 import { OfficeThreeCanvas } from './office/OfficeThreeCanvas.js';
@@ -46,6 +46,9 @@ import { TeamInitSummaryPanel } from './overview/TeamInitSummaryPanel.js';
 import { SharedSessionGraphView } from './overview/SharedSessionGraphView.js';
 import { SharedSessionInitView } from './overview/SharedSessionInitView.js';
 import type { TeamRuntimeHandoffContextInput } from './team-runtime-navigation.js';
+import type { TeamChangeScope } from '../data/team-change-access.js';
+import { TeamFileChangesTab } from './files/TeamFileChangesTab.js';
+import { TeamSourceControlTab } from './files/TeamSourceControlTab.js';
 
 function ignoreTemplateUse(): void {
   return undefined;
@@ -57,6 +60,7 @@ export type MiddleTabKey =
   | 'graph'
   | 'health'
   | 'conversation'
+  | 'workflow-canvas'
   | 'flow'
   | 'layered'
   | 'messages'
@@ -71,7 +75,9 @@ export type MiddleTabKey =
   | 'audit'
   | 'settings'
   | 'init'
-  | 'files';
+  | 'files'
+  | 'file-changes'
+  | 'source-control';
 
 export interface MiddleTabRenderArgs {
   middleTab: MiddleTabKey;
@@ -79,7 +85,15 @@ export interface MiddleTabRenderArgs {
   selectedTeamId: string;
   selectedTeam: AgentTeamsSidebarTeam | null;
   focusHandoffId?: string | null;
-  officeSceneState: OfficeSceneState;
+  studioState: StudioSharedState;
+  /** 团队主会话（接待层）id；office tab 的 3D 视图对话面板复用该会话。 */
+  receptionSessionId?: string | null;
+  /** 3D 视图对话面板是否允许发送消息（与画布视图同源）。 */
+  composerEnabled?: boolean;
+  classicWorkbench?: boolean;
+  /** 全屏浮层打开时为 false，避免 office tab 与全屏同时挂载两份对话流。 */
+  chatEnabled?: boolean;
+  onOpenSession?: (sessionId: string) => void;
   onSelectTeam: (id: string) => void;
   onSelectAgent: (id: string) => void;
   onOpenFullscreen: () => void;
@@ -91,6 +105,8 @@ export interface MiddleTabRenderArgs {
   onCancelHandoff: (handoffId: string) => void;
   onUseTemplate?: (templateId: string) => void;
   handoffs: Map<string, HandoffEntry>;
+  /** 当前选中会话作用域内的实时 handoff 快照（任务 / 产物 / 评审 tab 的失败摘要用）。 */
+  scopedHandoffs?: readonly HandoffEntry[];
   gatewayUrl: string | null;
   accessToken: string | null;
   activeWorkspaceName: string | undefined;
@@ -113,6 +129,10 @@ export interface MiddleTabRenderArgs {
   };
   /** Save handler for the 'files' tab inline editor. */
   onSaveFile?: (path: string) => Promise<void>;
+  /** 文件变更 / 源代码 tab 的作用域（owner / shared）。 */
+  changeScope: TeamChangeScope;
+  /** 文件变更 tab 的外部刷新信号（见 useTeamReviewRevision）。 */
+  changeRevision: number;
 }
 
 export function renderMiddleTabContent(args: MiddleTabRenderArgs): ReactNode {
@@ -122,7 +142,12 @@ export function renderMiddleTabContent(args: MiddleTabRenderArgs): ReactNode {
     selectedTeamId,
     selectedTeam,
     focusHandoffId,
-    officeSceneState,
+    studioState,
+    receptionSessionId,
+    composerEnabled,
+    classicWorkbench,
+    chatEnabled,
+    onOpenSession,
     onSelectTeam,
     onSelectAgent,
     onOpenFullscreen,
@@ -134,6 +159,7 @@ export function renderMiddleTabContent(args: MiddleTabRenderArgs): ReactNode {
     onCancelHandoff,
     onUseTemplate,
     handoffs,
+    scopedHandoffs,
     gatewayUrl,
     accessToken,
     activeWorkspaceName,
@@ -141,6 +167,8 @@ export function renderMiddleTabContent(args: MiddleTabRenderArgs): ReactNode {
     teamWorkspaceId,
     fileEditor,
     onSaveFile,
+    changeScope,
+    changeRevision,
   } = args;
 
   const runtimeSelectedSessionId =
@@ -153,6 +181,7 @@ export function renderMiddleTabContent(args: MiddleTabRenderArgs): ReactNode {
     case 'office':
       return (
         <div
+          className="team-office-tab"
           style={{
             flex: 1,
             minHeight: 0,
@@ -166,7 +195,12 @@ export function renderMiddleTabContent(args: MiddleTabRenderArgs): ReactNode {
             runtimeStatus={selectedTeam?.status ?? null}
             selectedSessionTitle={selectedTeam?.title ?? null}
             onSelectAgent={onSelectAgent}
-            state={officeSceneState}
+            studioState={studioState}
+            receptionSessionId={receptionSessionId ?? null}
+            composerEnabled={composerEnabled ?? false}
+            classicWorkbench={classicWorkbench ?? false}
+            chatEnabled={chatEnabled ?? true}
+            onOpenSession={onOpenSession}
           />
           <button
             type="button"
@@ -268,6 +302,7 @@ export function renderMiddleTabContent(args: MiddleTabRenderArgs): ReactNode {
           onClearFocus={onClearFocusedHandoff}
           selectedTeamId={selectedTeamId}
           handoffs={handoffs}
+          scopedHandoffs={scopedHandoffs}
           onCancelHandoff={onCancelHandoff}
         />
       );
@@ -275,7 +310,7 @@ export function renderMiddleTabContent(args: MiddleTabRenderArgs): ReactNode {
     // ─── C-2. 任务看板 ─────────────────────────────────────────────
     // 完整任务列表：待办 / 进行中 / 待评审三列看板，展示所有已完成与未完成任务。
     case 'taskboard':
-      return <TasksTab selectedTeam={selectedTeam} />;
+      return <TasksTab selectedTeam={selectedTeam} failedHandoffs={scopedHandoffs} />;
 
     case 'review':
       if (selectedSharedSession) {
@@ -287,6 +322,7 @@ export function renderMiddleTabContent(args: MiddleTabRenderArgs): ReactNode {
           onClearFocus={onClearFocusedHandoff}
           selectedTeam={selectedTeam}
           selectedTeamId={runtimeSelectedSessionId ?? ''}
+          scopedHandoffs={scopedHandoffs}
         />
       );
 
@@ -357,6 +393,7 @@ export function renderMiddleTabContent(args: MiddleTabRenderArgs): ReactNode {
         <TabContainer
           title="初始化"
           subtitle="团队对当前会话项目的前置认知：结构 / 记忆 / 架构理解 / 各层工具绑定"
+          maxWidth={1080}
         >
           <TeamInitSummaryPanel sessionId={runtimeSelectedSessionId} variant="full" />
         </TabContainer>
@@ -400,9 +437,29 @@ export function renderMiddleTabContent(args: MiddleTabRenderArgs): ReactNode {
         />
       );
 
+    case 'file-changes':
+      return (
+        <TeamFileChangesTab
+          gatewayUrl={gatewayUrl}
+          token={accessToken}
+          scope={changeScope}
+          revision={changeRevision}
+        />
+      );
+
+    case 'source-control':
+      return (
+        <TeamSourceControlTab gatewayUrl={gatewayUrl} token={accessToken} scope={changeScope} />
+      );
+
     case 'conversation':
       // 「对话」tab 由 TeamPageV2 直接处理（messagesOverride 走 TeamConversationView 分支）。
       // 这里返回 null 仅用于 TS 穷尽检查，正常路径不会进入。
+      return null;
+
+    case 'workflow-canvas':
+      // 「画布」主 tab 由 TeamPageMiddleArea 直接装配（需要 handoff / 会话 / 任务看板
+      // 等 runtime 数据，且右侧要内嵌 TeamConversationView），这里仅用于穷尽检查。
       return null;
 
     default: {

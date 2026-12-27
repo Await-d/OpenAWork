@@ -8,6 +8,11 @@ import type {
 } from '@openAwork/web-client';
 import { useTeamRuntimeReferenceViewData } from '../../data/team-runtime-reference-data.js';
 import {
+  buildTeamTabFailureItems,
+  mergeTeamTabFailureHandoffs,
+  type TeamTabFailureItem,
+} from '../../data/team-tab-failure.js';
+import {
   resolveMatchedSharedSessionDetail,
   resolveMatchedSharedSummary,
 } from '../../data/team-runtime-shared-context.js';
@@ -41,6 +46,7 @@ import { DispatchPackageView } from './DispatchPackageView.js';
 import { ReviewReportView } from './ReviewReportView.js';
 import { SessionTreeView } from './SessionTreeView.js';
 import { RunningHandoffCancelList } from './RunningHandoffCancelList.js';
+import { TeamTabFailureSummary } from './TeamTabFailureSummary.js';
 import { useTeamArtifactData } from './use-team-artifact-data.js';
 import { ArtifactPreview } from './ArtifactPreview.js';
 import {
@@ -161,12 +167,17 @@ const SHARED_SOURCE_BADGE_STYLE: CSSProperties = {
 
 type WizardStep = 'spec_draft' | 'clarifying' | 'plan_ready' | 'tasks_ready';
 
+/** 未传入实时 scoped handoff 快照时的稳定空引用。 */
+const EMPTY_SCOPED_HANDOFFS: readonly HandoffEntry[] = [];
+
 interface TeamArtifactSectionProps {
   focusHandoffId?: string | null;
   onClearFocus?: () => void;
   selectedTeamId: string;
   /** 全量 handoff（用于运行中任务取消列表）。 */
   handoffs?: Map<string, HandoffEntry>;
+  /** 当前会话作用域内的实时 handoff 快照（用于失败摘要，避免空态无信息）。 */
+  scopedHandoffs?: readonly HandoffEntry[];
   onCancelHandoff?: (handoffId: string) => void;
 }
 
@@ -473,6 +484,7 @@ export function TeamArtifactSection({
   onClearFocus,
   selectedTeamId,
   handoffs,
+  scopedHandoffs = EMPTY_SCOPED_HANDOFFS,
   onCancelHandoff,
 }: TeamArtifactSectionProps) {
   const nodes = useLayerStore((state) => state.nodes);
@@ -588,6 +600,21 @@ export function TeamArtifactSection({
     [combinedHandoffs, focusHandoffId, selectedSessionRoleLayer, selectedTeamId],
   );
 
+  // 失败摘要同时吃实时 store 快照与 REST 拉到的 handoff 链：规划阶段就失败时
+  // 没有任何产物，但 failed handoff 必须在这里可见，不能只剩「当前还没有可读产物」。
+  const failureHandoffs = useMemo(
+    () => mergeTeamTabFailureHandoffs(scopedHandoffs, combinedHandoffs),
+    [combinedHandoffs, scopedHandoffs],
+  );
+  const failureItemCount = useMemo(
+    () =>
+      buildTeamTabFailureItems({
+        handoffs: failureHandoffs,
+        taskFailedCount: selectedTeamRecord?.taskFailed ?? 0,
+      }).length,
+    [failureHandoffs, selectedTeamRecord?.taskFailed],
+  );
+
   const reviewSessionId = artifactContext.pm2ArtifactSessionId ?? selectedTeamId;
 
   const [wizardStep, setWizardStep] = useState<WizardStep>('spec_draft');
@@ -661,6 +688,12 @@ export function TeamArtifactSection({
         })),
     [artifactContext.pm1ArtifactSessionId, clarificationItems, supersededClarificationIds],
   );
+  // ClarificationsPanel 无数据时直接 return null；外层 TabSection 的标题仍会留下一个
+  // 空段落。提前算一遍同一过滤条件，空的时候给一行说明，避免看起来像渲染丢了。
+  const clarificationFilterSessionId = artifactContext.pm1ArtifactSessionId ?? selectedTeamId;
+  const hasVisibleClarifications = clarificationItems.some(
+    (item) => !clarificationFilterSessionId || item.sessionId === clarificationFilterSessionId,
+  );
   const retryFocusedHandoff = async (handoffId: string) => {
     // try/finally 下沉到模块级 `runRetryHandoffOnce`（见其注释）。
     await runRetryHandoffOnce({
@@ -673,6 +706,20 @@ export function TeamArtifactSection({
         });
       },
     });
+  };
+  const retrySummaryHandoff = async (item: TeamTabFailureItem) => {
+    if (!item.handoffId) {
+      return;
+    }
+    const sessionId = selectedTeamId || reviewSessionId || item.sessionId || null;
+    await runRuntimeAlertRemediation('handoff-failure', {
+      handoffId: item.handoffId,
+      ...(sessionId ? { sessionId } : {}),
+    });
+    selectedSessionHandoffs.refresh();
+    pm1SessionHandoffs.refresh();
+    pm2SessionHandoffs.refresh();
+    refreshArtifacts();
   };
   const constitutionWarnings = useMemo(() => {
     const pm1ResultWarnings = combinedHandoffs
@@ -931,6 +978,12 @@ export function TeamArtifactSection({
         ) : null}
         {artifactError ? <div style={ERROR_BANNER_STYLE}>{artifactError}</div> : null}
 
+        <TeamTabFailureSummary
+          handoffs={failureHandoffs}
+          taskFailedCount={selectedTeamRecord?.taskFailed ?? 0}
+          onRetryHandoff={retrySummaryHandoff}
+        />
+
         {disposition.action ? (
           <FailureFlowIndicator
             action={disposition.action}
@@ -986,9 +1039,10 @@ export function TeamArtifactSection({
 
         {selectedTeamId ? (
           <TabSection title="待澄清" hint="规划层解析 spec 时产生的澄清问题。">
-            <ClarificationsPanel
-              filterSessionId={artifactContext.pm1ArtifactSessionId ?? selectedTeamId}
-            />
+            {hasVisibleClarifications ? null : (
+              <div style={SHARED_EMPTY_NOTE_STYLE}>当前没有待澄清问题。</div>
+            )}
+            <ClarificationsPanel filterSessionId={clarificationFilterSessionId} />
           </TabSection>
         ) : null}
 
@@ -1064,9 +1118,13 @@ export function TeamArtifactSection({
           </>
         ) : (
           <EmptyState
-            emoji="🪵"
-            title="当前还没有可读产物"
-            description="这通常表示 handoff 仍在早期阶段，或当前聚焦节点还没进入规划 / 管控层的产物生成区。"
+            emoji={failureItemCount > 0 ? '⚠️' : '🪵'}
+            title={failureItemCount > 0 ? '任务失败，暂无可读产物' : '当前还没有可读产物'}
+            description={
+              failureItemCount > 0
+                ? '任务在执行过程中失败，还没有生成 spec / plan / tasks 等产物。先处理上方失败项，或回到对话区回复「继续」让团队按原任务目标续接。'
+                : '这通常表示 handoff 仍在早期阶段，或当前聚焦节点还没进入规划 / 管控层的产物生成区。'
+            }
             action={
               <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'center' }}>
                 <button

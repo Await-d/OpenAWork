@@ -27,7 +27,11 @@ import {
 import { getEffectiveReviewDisposition, type HandoffRecord } from '@openAwork/web-client';
 import type { AgentTeamsSidebarTeam } from '../../data/team-runtime-types.js';
 import { useTeamRuntimeReferenceViewData } from '../../data/team-runtime-reference-data.js';
-import { useLayerStore } from '../../../../../stores/team/team-events.js';
+import {
+  mergeTeamTabFailureHandoffs,
+  type TeamTabFailureItem,
+} from '../../data/team-tab-failure.js';
+import { useLayerStore, type HandoffEntry } from '../../../../../stores/team/team-events.js';
 import { useTeamTabState } from '../../../hooks/team-session-view-state-context.js';
 import { ReviewReportView, type ReviewVerdict } from './ReviewReportView.js';
 import { ReviewTab } from './ReviewTab.js';
@@ -36,6 +40,7 @@ import { useReviewDisposition } from '../../hooks/use-review-disposition.js';
 import { FailureFlowIndicator } from '../../shell/controls/FailureFlowIndicator.js';
 import { extractReviewReport, resolveTeamArtifactContext } from './team-artifact-context.js';
 import { useTeamArtifactData } from './use-team-artifact-data.js';
+import { TeamTabFailureSummary } from './TeamTabFailureSummary.js';
 
 type ReviewSegment = 'report' | 'queue';
 
@@ -76,7 +81,12 @@ export interface ReviewMergedTabProps {
   selectedTeam: AgentTeamsSidebarTeam | null;
   /** 当前选中的 team session id；为空时显示空态。 */
   selectedTeamId: string;
+  /** 当前会话作用域内的实时 handoff 快照（用于失败摘要，避免空态无信息）。 */
+  scopedHandoffs?: readonly HandoffEntry[];
 }
+
+/** 未传入实时 scoped handoff 快照时的稳定空引用。 */
+const EMPTY_SCOPED_HANDOFFS: readonly HandoffEntry[] = [];
 
 const FOCUS_CARD_STYLE: CSSProperties = {
   display: 'grid',
@@ -144,6 +154,7 @@ export function ReviewMergedTab({
   onClearFocus,
   selectedTeam,
   selectedTeamId,
+  scopedHandoffs = EMPTY_SCOPED_HANDOFFS,
 }: ReviewMergedTabProps) {
   const [segment, setSegment] = useTeamTabState<ReviewSegment>('review.segment', 'report');
   const [retryBusyHandoffId, setRetryBusyHandoffId] = useState<string | null>(null);
@@ -253,6 +264,10 @@ export function ReviewMergedTab({
   );
 
   const reviewSessionId = artifactContext.pm2ArtifactSessionId ?? selectedTeamId;
+  const failureHandoffs = useMemo(
+    () => mergeTeamTabFailureHandoffs(scopedHandoffs, combinedHandoffs),
+    [combinedHandoffs, scopedHandoffs],
+  );
   const review = useMemo(
     () => extractReviewReport(combinedHandoffs, focusHandoffId),
     [combinedHandoffs, focusHandoffId],
@@ -305,6 +320,20 @@ export function ReviewMergedTab({
         });
       },
     });
+  };
+  const retrySummaryHandoff = async (item: TeamTabFailureItem) => {
+    if (!item.handoffId) {
+      return;
+    }
+    const sessionId = selectedTeamId || reviewSessionId || item.sessionId || null;
+    await runRuntimeAlertRemediation('handoff-failure', {
+      handoffId: item.handoffId,
+      ...(sessionId ? { sessionId } : {}),
+    });
+    selectedSessionHandoffs.refresh();
+    pm1SessionHandoffs.refresh();
+    pm2SessionHandoffs.refresh();
+    refreshArtifacts();
   };
 
   return (
@@ -375,6 +404,11 @@ export function ReviewMergedTab({
           gap: 12,
         }}
       >
+        <TeamTabFailureSummary
+          handoffs={failureHandoffs}
+          taskFailedCount={selectedTeam?.taskFailed ?? 0}
+          onRetryHandoff={retrySummaryHandoff}
+        />
         {focusedHandoff ? (
           <div style={FOCUS_CARD_STYLE}>
             <strong style={{ color: 'var(--accent)', fontSize: 13 }}>

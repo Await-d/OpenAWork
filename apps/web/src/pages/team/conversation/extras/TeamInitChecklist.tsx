@@ -2,7 +2,8 @@
  * TeamInitChecklist · 团队会话「初始化阶段」清单 UI（增强版）
  *
  * 渲染在 reception 空态卡片内（团队已就位下方）。能力：
- *   - 顶部进度条 + 完成计数 + 项目类型徽章 + 「全部执行 / 跳过初始化」
+ *   - 顶部进度条 + 完成计数 + 项目类型徽章 + 「一键执行全部 / 跳过初始化」
+ *   - 「一键执行全部」走一次批量请求，失败步骤汇总原因展示，可单独重试
  *   - 每个步骤：状态图标（含 running 旋转）、AI 徽章、一句话说明、执行/跳过/重试
  *   - 完成步骤可展开「预览」：
  *       · 一级结构 → 目录 / 文件 chips
@@ -193,6 +194,22 @@ function renderStepResultSummary(step: TeamInitStep): string | null {
           ? ` · 检测到 ${(r['matchedSignals'] as string[]).slice(0, 4).join(' / ')}`
           : ''
       }`;
+    case 'init-git-repo':
+      if (r['alreadyRepo']) {
+        return r['nestedInRepo']
+          ? '已在上级 Git 仓库中 · 沿用现有仓库'
+          : '已检测到 Git 仓库 · 沿用现有仓库';
+      }
+      if (r['initialized']) {
+        return `已初始化 Git 仓库${
+          typeof r['branch'] === 'string' && r['branch'] ? ` · 分支 ${r['branch']}` : ''
+        }${
+          typeof r['initialCommit'] === 'string' && r['initialCommit']
+            ? ` · 初始提交 ${r['initialCommit']}`
+            : ''
+        }`;
+      }
+      return typeof r['reason'] === 'string' ? `未初始化（${r['reason']}）` : '未初始化';
     case 'read-project-level1':
       return `目录 ${r['directoryCount'] ?? 0} 个 · 文件 ${r['fileCount'] ?? 0} 个${
         typeof r['projectType'] === 'string' && r['projectType']
@@ -237,6 +254,8 @@ function stepHasPreview(step: TeamInitStep): boolean {
   switch (step.key) {
     case 'scan-shared-record':
       return true;
+    case 'init-git-repo':
+      return r['initialized'] === true || r['alreadyRepo'] === true;
     case 'read-project-level1':
       return (
         ((r['directories'] as string[]) ?? []).length > 0 ||
@@ -303,6 +322,48 @@ function renderStepPreview(step: TeamInitStep): ReactNode {
           </div>
           <PreviewSectionLabel>命中标识</PreviewSectionLabel>
           <ChipRow items={signals} emptyLabel="未命中项目标识文件" />
+        </div>
+      );
+    }
+    case 'init-git-repo': {
+      const alreadyRepo = r['alreadyRepo'] === true;
+      const repoRoot = typeof r['repoRoot'] === 'string' ? r['repoRoot'] : '';
+      const branch = typeof r['branch'] === 'string' ? r['branch'] : '';
+      const initialCommit = typeof r['initialCommit'] === 'string' ? r['initialCommit'] : '';
+      return (
+        <div>
+          <PreviewSectionLabel>仓库状态</PreviewSectionLabel>
+          <div style={{ color: 'var(--fg-strong)' }}>
+            {alreadyRepo
+              ? r['nestedInRepo']
+                ? '工作目录位于上级 Git 仓库中，沿用现有仓库（未做嵌套初始化）。'
+                : '检测到已有 Git 仓库，沿用现有仓库。'
+              : '已初始化 Git 仓库并创建首个基线提交。'}
+          </div>
+          {repoRoot ? (
+            <>
+              <PreviewSectionLabel>仓库根目录</PreviewSectionLabel>
+              <div style={{ fontFamily: 'monospace', wordBreak: 'break-all' }}>{repoRoot}</div>
+            </>
+          ) : null}
+          {branch ? (
+            <>
+              <PreviewSectionLabel>当前分支</PreviewSectionLabel>
+              <ChipRow items={[branch]} emptyLabel="（未知）" />
+            </>
+          ) : null}
+          {initialCommit ? (
+            <>
+              <PreviewSectionLabel>初始提交</PreviewSectionLabel>
+              <div style={{ fontFamily: 'monospace' }}>{initialCommit}</div>
+            </>
+          ) : null}
+          {r['gitignoreCreated'] === true ? (
+            <>
+              <PreviewSectionLabel>.gitignore</PreviewSectionLabel>
+              <div>已生成默认 .gitignore（不覆盖已有文件）。</div>
+            </>
+          ) : null}
         </div>
       );
     }
@@ -446,18 +507,21 @@ function renderStepPreview(step: TeamInitStep): ReactNode {
 function StepRow({
   step,
   pendingStepKey,
+  batchRunning,
   onConfirm,
   onSkip,
 }: {
   step: TeamInitStep;
   pendingStepKey: string | null;
+  /** 该步骤当前是否属于正在执行的批量/自动步骤（由 hook 精确给出）。 */
+  batchRunning: boolean;
   onConfirm: () => void;
   onSkip: () => void;
 }) {
   const [expanded, setExpanded] = useState(false);
   const meta = STATUS_META[step.status];
   const summary = renderStepResultSummary(step);
-  const isRunning = step.status === 'running' || pendingStepKey === step.key;
+  const isRunning = step.status === 'running' || pendingStepKey === step.key || batchRunning;
   const isBusy = pendingStepKey !== null;
   const showActions = step.status === 'proposed' || step.status === 'failed';
   const hasPreview = stepHasPreview(step);
@@ -585,7 +649,7 @@ import type { TeamInitChecklistState } from './use-team-init-checklist.js';
  * 展示体：纯受 props 驱动（不含 hook），供弹窗 / 内联两处复用同一份状态。
  */
 export function TeamInitChecklistBody({ checklist }: { checklist: TeamInitChecklistState }) {
-  const { teamInit, pendingStepKey, error, finished } = checklist;
+  const { teamInit, pendingStepKey, runningStepKeys, error, finished } = checklist;
 
   if (!teamInit || finished) {
     return null;
@@ -624,13 +688,15 @@ export function TeamInitChecklistBody({ checklist }: { checklist: TeamInitCheckl
             </span>
           </div>
           <div style={{ ...SUBTITLE_STYLE, marginTop: 4 }}>
-            团队会先了解项目再开始工作，每一步都由你确认后执行。也可以直接关闭并提需求，跳过准备。
+            只读分析会自动后台执行；工具绑定等写操作步骤由你确认后执行，也可一次批量执行或逐项跳过。
+            失败步骤会汇总原因，可单独重试。
           </div>
         </div>
         <div style={{ display: 'flex', gap: 8 }}>
           {hasPending ? (
             <button
               type="button"
+              title="一次批量执行全部待确认步骤"
               style={{
                 ...BTN_STYLE,
                 opacity: busy ? 0.5 : 1,
@@ -639,7 +705,7 @@ export function TeamInitChecklistBody({ checklist }: { checklist: TeamInitCheckl
               disabled={busy}
               onClick={() => void checklist.confirmAllPending()}
             >
-              {pendingStepKey === 'all' ? '执行中…' : '全部执行'}
+              {pendingStepKey === 'all' ? '批量执行中…' : '一键执行全部'}
             </button>
           ) : null}
           <button
@@ -697,6 +763,7 @@ export function TeamInitChecklistBody({ checklist }: { checklist: TeamInitCheckl
             key={step.key}
             step={step}
             pendingStepKey={pendingStepKey}
+            batchRunning={runningStepKeys.includes(step.key)}
             onConfirm={() => void checklist.confirmStep(step.key)}
             onSkip={() => void checklist.skipStep(step.key)}
           />

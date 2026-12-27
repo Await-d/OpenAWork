@@ -21,11 +21,11 @@ import { toast } from '../../common/feedback/ToastNotification.js';
 import { copyTextToClipboard } from '../file-tree/file-tree-actions.js';
 import { TitlebarHomeButton } from './TitlebarHomeButton.js';
 import { TeamTitlebarSummary } from '../shared/TeamTitlebarSummary.js';
+import { TeamTitlebarTabs } from './TeamTitlebarTabs.js';
 import { TitlebarTab } from './TitlebarTab.js';
 import { TitlebarTabOverflowMenu } from './TitlebarTabOverflowMenu.js';
 import { TitlebarTabContextMenu } from './TitlebarTabContextMenu.js';
 import { TitlebarToolsMenu } from './TitlebarToolsMenu.js';
-import { WorkbenchModeSwitch } from '../shared/WorkbenchModeSwitch.js';
 import { MEDIA } from '../../../styles/breakpoints.js';
 import { useMediaQuery } from '../../../styles/use-media-query.js';
 import { isTauriRuntime } from '../../../utils/gateway/desktop-gateway.js';
@@ -33,6 +33,7 @@ import {
   resolveWorkspaceDisplayName,
   subscribeWorkspaceAlias,
 } from '../../../utils/workspace-alias.js';
+import { resolveWorkspaceTone } from '../../../utils/workspace-tone.js';
 import { useTitlebarKeyboardShortcuts } from './useTitlebarKeyboardShortcuts.js';
 import { useTitlebarResponsiveState } from './useTitlebarResponsiveState.js';
 import { useHorizontalWheelScroll } from '../../../hooks/use-horizontal-wheel-scroll.js';
@@ -106,6 +107,13 @@ export function TitlebarTabStrip({ theme, onToggleTheme }: TitlebarTabStripProps
       ? resolveWorkspaceDisplayName(selectedWorkspacePath, selectedSshConnectionId)
       : '',
   );
+  // 工作区别名变更时重算标签上的工作区展示名：`tabWorkspaces` 的 memo 只依赖
+  // sessions / tabs，不订阅别名会一直停在旧名字，直到会话列表刷新。
+  const [workspaceAliasRevision, setWorkspaceAliasRevision] = useState(0);
+  useEffect(
+    () => subscribeWorkspaceAlias(() => setWorkspaceAliasRevision((revision) => revision + 1)),
+    [],
+  );
 
   const { sessions, newSession, quickDeleteSession, isDeletingSession, isLoadingSessions } =
     useSessions();
@@ -124,7 +132,7 @@ export function TitlebarTabStrip({ theme, onToggleTheme }: TitlebarTabStripProps
   // 因此工作区键在这里解析。解析器按 sessions 建一次索引，避免逐 tab 重建。
   const tabWorkspaces = useMemo(() => {
     const resolveBinding = createSessionWorkspaceBindingResolver(sessions);
-    const result = new Map<string, { key: string; label: string }>();
+    const result = new Map<string, { key: string; label: string; isSsh: boolean }>();
     for (const tab of tabs) {
       const binding =
         tab.type === 'session' && tab.sessionId ? resolveBinding(tab.sessionId) : undefined;
@@ -136,10 +144,11 @@ export function TitlebarTabStrip({ theme, onToggleTheme }: TitlebarTabStripProps
       result.set(tab.id, {
         key: getWorkspaceGroupKey(workspacePath, sshConnectionId),
         label: resolveWorkspaceDisplayName(workspacePath, sshConnectionId),
+        isSsh: sshConnectionId !== null,
       });
     }
     return result;
-  }, [sessions, tabs]);
+  }, [sessions, tabs, workspaceAliasRevision]);
 
   // 渲染顺序：置顶工作区整组前置 + 按排序模式决定分区内顺序。
   // 只派生渲染视图，不动 tabs 数组（拖拽下标与持久化顺序都绑定在它上面）。
@@ -206,11 +215,34 @@ export function TitlebarTabStrip({ theme, onToggleTheme }: TitlebarTabStripProps
         readonly sessionStateStatus?: 'idle' | 'running' | 'paused';
         readonly lastTurnStatus?: 'completed' | 'cancelled' | 'error' | null;
         readonly pinned: boolean;
+        /**
+         * 标签的工作区标识数据：
+         * - `undefined`：会话列表尚未加载完成，先不渲染（避免闪一下「未绑定」）
+         * - `{ label: null }`：确认未绑定工作区
+         * - `{ label: string }`：工作区展示名（别名优先）
+         */
+        readonly workspace?: {
+          readonly label: string | null;
+          readonly tone: number | null;
+          readonly isSsh: boolean;
+        };
       }
     >();
     for (const { tab } of visibleOrderedTabs) {
       const session =
         tab.type === 'session' && tab.sessionId ? sessionsById.get(tab.sessionId) : undefined;
+      const resolvedWorkspace = tabWorkspaces.get(tab.id);
+      const workspacePending =
+        tab.type === 'session' && resolvedWorkspace === undefined && isLoadingSessions === true;
+      const workspace = workspacePending
+        ? undefined
+        : resolvedWorkspace
+          ? {
+              label: resolvedWorkspace.label,
+              tone: resolveWorkspaceTone(resolvedWorkspace.key),
+              isSsh: resolvedWorkspace.isSsh,
+            }
+          : { label: null, tone: null, isSsh: false };
       result.set(tab.id, {
         sessionIcon: session ? extractSessionIcon(session.metadata_json) : undefined,
         // 来源会话（渠道 / 定时任务）没有对话模式：不用假模式的字形冒充。
@@ -222,10 +254,11 @@ export function TitlebarTabStrip({ theme, onToggleTheme }: TitlebarTabStripProps
         // 侧栏红点的同一个来源：失败后 `state_status` 已回落到 idle，只能看这一列。
         lastTurnStatus: session?.last_turn_status,
         pinned: tab.type === 'session' && tab.sessionId ? isPinned(tab.sessionId) : false,
+        workspace,
       });
     }
     return result;
-  }, [isPinned, visibleOrderedTabs, sessionsById]);
+  }, [isLoadingSessions, isPinned, tabWorkspaces, visibleOrderedTabs, sessionsById]);
 
   const [dragFromIndex, setDragFromIndex] = useState<number | null>(null);
   const [tabMenu, setTabMenu] = useState<{ tabId: string; x: number; y: number } | null>(null);
@@ -254,16 +287,10 @@ export function TitlebarTabStrip({ theme, onToggleTheme }: TitlebarTabStripProps
 
   const currentSessionId = location.pathname.split('/chat/')[1]?.split('/')[0] ?? null;
   const isTeamRoute = location.pathname.startsWith('/team');
-  /**
-   * team 路由 + 窄视口下 FusionSidebar 被 `hideGlobalSidebar` 隐藏（team 页有自己
-   * 的侧栏），而标题栏的 ☰ 只在紧凑视口（≤640）出现。于是 641–1179 这一档既没有
-   * Rail、也没有 ☰ 抽屉，完全没有 chat/team 切换入口（手机横屏 / 小平板）。
-   *
-   * 紧凑视口（≤640）已由 ☰ 抽屉承接（`FusionMobileDrawerNav`），所以这里只补
-   * **非紧凑**的窄视口，不往 ≤640 的标题栏里再塞一份。
-   */
+  // team 路由 + 窄视口下 `FusionSidebar` 不再被隐藏（与 chat 同口径：Rail + Panel 常驻），
+  // 所以「对话 / 团队」切换由 Rail 顶部承担（`SidebarRailV2` 的 `WorkbenchModeSwitch`）——
+  // 标题栏不再需要单独补一份 `titlebar` 变体的模式切换。
   const isNarrowViewport = useMediaQuery(MEDIA.belowDesktop);
-  const showTitlebarModeSwitch = isTeamRoute && isNarrowViewport && !compactSidebarEntry;
 
   // 记录"正在被主动关闭"的会话 ID：closeTab 同步移除 tab 后，navigate 的路由变化
   // 要到下一轮渲染才提交，中间会有一次 currentSessionId 仍指向旧会话、但 tabs 里
@@ -636,13 +663,19 @@ export function TitlebarTabStrip({ theme, onToggleTheme }: TitlebarTabStripProps
   );
   const layoutControls = (
     <div className="titlebar-tab-strip__global-actions">
-      {showTitlebarModeSwitch ? <WorkbenchModeSwitch variant="titlebar" /> : null}
       <TitlebarToolsMenu theme={theme} onToggleTheme={onToggleTheme} />
     </div>
   );
 
   return (
-    <div role="group" aria-label="工作台顶部栏" className={className}>
+    <div
+      role="group"
+      aria-label="工作台顶部栏"
+      className={className}
+      // 大屏（≥1180）用 inline：色点 + 短名后缀；小屏（≤1179）用 stacked：双行副行。
+      // 顶栏高度与标签布局由样式表按该属性切换。
+      data-workspace-layout={isNarrowViewport ? 'stacked' : 'inline'}
+    >
       {teamTitlebarStacked ? (
         <>
           <div aria-label="全局工作台控制" className="titlebar-tab-strip__global-row">
@@ -650,7 +683,8 @@ export function TitlebarTabStrip({ theme, onToggleTheme }: TitlebarTabStripProps
             {layoutControls}
           </div>
           <div aria-label="Team 工作台上下文" className="titlebar-tab-strip__team-row">
-            <TeamTitlebarSummary pathname={location.pathname} />
+            <TeamTitlebarSummary pathname={location.pathname} fill={false} />
+            <TeamTitlebarTabs workspaceLayout={isNarrowViewport ? 'stacked' : 'inline'} />
           </div>
         </>
       ) : (
@@ -684,6 +718,10 @@ export function TitlebarTabStrip({ theme, onToggleTheme }: TitlebarTabStripProps
                     sessionStateStatus={visual?.sessionStateStatus}
                     lastTurnStatus={visual?.lastTurnStatus}
                     isPinned={visual?.pinned ?? false}
+                    workspaceLabel={visual?.workspace?.label}
+                    workspaceTone={visual?.workspace?.tone ?? null}
+                    workspaceIsSsh={visual?.workspace?.isSsh ?? false}
+                    workspaceLayout={isNarrowViewport ? 'stacked' : 'inline'}
                     menuOpen={tabMenu?.tabId === tab.id}
                     onSelect={handleClickTab}
                     onCloseTab={handleCloseTab}
@@ -696,7 +734,10 @@ export function TitlebarTabStrip({ theme, onToggleTheme }: TitlebarTabStripProps
               })}
             </div>
           ) : (
-            <TeamTitlebarSummary pathname={location.pathname} />
+            <>
+              <TeamTitlebarSummary pathname={location.pathname} fill={false} />
+              <TeamTitlebarTabs workspaceLayout={isNarrowViewport ? 'stacked' : 'inline'} />
+            </>
           )}
           {!isTeamRoute && tabListOverflowing ? (
             <TitlebarTabOverflowMenu

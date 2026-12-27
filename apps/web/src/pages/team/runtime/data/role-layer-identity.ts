@@ -102,19 +102,23 @@ const IDENTITY_BY_LAYER: Record<string, RoleLayerIdentity> = {
     label: '评审层',
     short: '评审',
     code: 'g',
-    color: 'var(--warning)',
+    // 用 chart-4（暖玫红）与 PM2 的紫色、执行层的薄荷绿区分；warning 在部分主题里
+    // 与 contrast 同色（紫色），放在评审层会和 PM2 撞色。
+    color: 'var(--chart-4)',
     icon: '🔍',
     initials: '评',
   },
 };
 
 const ROLE_LAYER_BY_AGENT_ID: Record<string, keyof typeof IDENTITY_BY_LAYER> = {
+  user: 'user',
   'interaction-agent': 'reception',
   interaction: 'reception',
   reception: 'reception',
   pm1: 'pm1',
   pm2: 'pm2',
   executor: 'executor',
+  tester: 'tester',
   reviewer: 'reviewer',
   librarian: 'reception',
   metis: 'reception',

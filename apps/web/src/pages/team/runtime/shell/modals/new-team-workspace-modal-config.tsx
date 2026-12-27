@@ -4,18 +4,30 @@ export const OVERLAY_STYLE: CSSProperties = {
   position: 'fixed',
   inset: 0,
   zIndex: 800,
-  display: 'grid',
-  placeItems: 'center',
+  // 与 ModalShell 同口径：flex 列 + 卡片 auto margin 居中。卡片高于视口时 auto margin
+  // 归零、卡片回到顶部可完整滚动（grid place-items center 会把顶部溢出裁掉且滚不到）。
+  display: 'flex',
+  flexDirection: 'column',
+  alignItems: 'center',
+  justifyContent: 'center',
   background: 'color-mix(in srgb, var(--bg-base) 76%, transparent)',
   backdropFilter: 'blur(4px)',
   padding: 'var(--spacing-4)',
+  // 与 ModalShell 同口径：遮罩可整体滚动（卡片高度上限之外再兜一层）。
+  overflowY: 'auto',
+  overscrollBehavior: 'contain',
 };
 
 export const MODAL_STYLE: CSSProperties = {
   position: 'relative',
   width: 'min(880px, calc(100vw - 32px))',
-  maxHeight: '92dvh',
+  // 内联样式只能写一个长度单位：用全平台可用的 vh。
+  // 原 92dvh 在不支持 dvh 的浏览器上整条声明失效 → 退回「没有高度上限」，卡片会溢出屏幕。
+  maxHeight: 'calc(100vh - 32px)',
+  marginTop: 'auto',
+  marginBottom: 'auto',
   overflowY: 'auto',
+  overscrollBehavior: 'contain',
   borderRadius: 'var(--radius-xl)',
   background: 'var(--bg-overlay)',
   border: '1px solid var(--border-default)',

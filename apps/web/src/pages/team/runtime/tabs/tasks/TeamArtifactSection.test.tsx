@@ -36,12 +36,13 @@ const sessionHandoffState = vi.hoisted(() => ({
       toRoleLayer: 'pm1' | 'pm2' | 'executor';
       toSessionId: string | null;
       payload: Record<string, unknown>;
-      state: 'completed' | 'running';
+      state: 'completed' | 'running' | 'failed';
       claimToken: string | null;
       claimedAt: string | null;
       startedAt: string | null;
       completedAt: string | null;
       failureReason: string | null;
+      recoverableFailure?: boolean;
       retryCount: number;
       createdAt: string;
       updatedAt: string;
@@ -58,6 +59,9 @@ const mockRuntimeReferenceData = vi.hoisted(() => ({
   runRuntimeAlertRemediation: vi.fn(async () => true),
   sharedSessionLoading: false,
   sharedSessions: [] as SharedSessionSummaryRecord[],
+}));
+const artifactState = vi.hoisted(() => ({
+  hasContent: true,
 }));
 
 vi.mock('../../../../../stores/team/team-events.js', () => ({
@@ -107,13 +111,15 @@ vi.mock('./use-team-artifact-data.js', () => ({
   useTeamArtifactData: () => ({
     artifactError: null,
     artifactLoading: false,
-    planArtifact: {
-      id: 'plan-1',
-      title: 'plan',
-      phase: 'plan',
-      content:
-        '| 宪法条目 | 状态 | 说明 |\n| --- | --- | --- |\n| 文件边界 | ⚠️ | 计划文件偏大 |\n| 测试覆盖 | ✅ | 已覆盖 |\n| 权限控制 | ❌ | 缺少权限校验 |',
-    },
+    planArtifact: artifactState.hasContent
+      ? {
+          id: 'plan-1',
+          title: 'plan',
+          phase: 'plan',
+          content:
+            '| 宪法条目 | 状态 | 说明 |\n| --- | --- | --- |\n| 文件边界 | ⚠️ | 计划文件偏大 |\n| 测试覆盖 | ✅ | 已覆盖 |\n| 权限控制 | ❌ | 缺少权限校验 |',
+        }
+      : null,
     refreshArtifacts: vi.fn(),
     reviewArtifact: null,
     specArtifact: null,
@@ -361,6 +367,7 @@ beforeEach(() => {
   mockRuntimeReferenceData.runRuntimeAlertRemediation.mockReset().mockResolvedValue(true);
   mockRuntimeReferenceData.sharedSessionLoading = false;
   mockRuntimeReferenceData.sharedSessions = [];
+  artifactState.hasContent = true;
   storeState.clarificationItems = [
     {
       id: 'clarification-1',
@@ -577,6 +584,41 @@ describe('TeamArtifactSection', () => {
           handoffId: 'handoff-pm2-failed',
           sessionId: 'session-pm2',
         },
+      );
+    });
+  });
+
+  it('规划阶段失败且没有产物时，空态展示失败原因和重试入口', async () => {
+    artifactState.hasContent = false;
+    storeState.clarificationItems = [];
+    storeState.nodes = new Map();
+    sessionHandoffState.bySessionId = new Map([
+      [
+        'session-reception',
+        [
+          {
+            ...createReceptionToPm1Handoff(),
+            id: 'handoff-failed',
+            state: 'failed',
+            failureReason: 'planning-generation-failed: 生成超时；需要用户介入',
+            recoverableFailure: true,
+          },
+        ],
+      ],
+    ]);
+
+    render(<TeamArtifactSection selectedTeamId="session-reception" />);
+
+    expect(screen.getByTestId('team-tab-failure-summary')).toBeTruthy();
+    expect(screen.getByText('生成超时')).toBeTruthy();
+    expect(screen.getByText('任务失败，暂无可读产物')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: '重试失败任务 handoff-failed' }));
+
+    await waitFor(() => {
+      expect(mockRuntimeReferenceData.runRuntimeAlertRemediation).toHaveBeenCalledWith(
+        'handoff-failure',
+        { handoffId: 'handoff-failed', sessionId: 'session-reception' },
       );
     });
   });

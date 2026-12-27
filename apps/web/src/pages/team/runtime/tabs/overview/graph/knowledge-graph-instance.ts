@@ -5,7 +5,7 @@
  */
 
 import type { Graph } from '@antv/g6';
-import type { GraphViewportSize } from './knowledge-graph-layout.js';
+import type { GraphViewportSize } from './knowledge-graph-layered-layout.js';
 
 export const CANVAS_ARIA_LABEL = '工作区知识图谱画布';
 

@@ -67,6 +67,8 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  useUIStateStore.getState().clearActiveSessionWorkspace();
+  useUIStateStore.getState().clearReadIdentity();
 });
 
 describe('OfficePreview — PDF 支持', () => {
@@ -99,6 +101,31 @@ describe('OfficePreview — PDF 支持', () => {
     // 以该 path 读取，且走本地身份（workspaceRoot）。
     expect(readFileBinary).toHaveBeenCalledWith('token-test', '/workspace/demo/report.pdf', {
       workspaceRoot: '/workspace/demo',
+      allowOutsideWorkspace: true,
+      fresh: true,
+    });
+  });
+
+  it('refreshToken 变化时重新读取二进制，且强制回源验证', async () => {
+    vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:openawork-pdf-preview');
+
+    const { rerender } = render(
+      <OfficePreview path="/workspace/demo/report.pdf" refreshToken={0} />,
+    );
+    await waitFor(() => {
+      expect(readFileBinary).toHaveBeenCalledTimes(1);
+    });
+
+    readFileBinary.mockClear();
+    rerender(<OfficePreview path="/workspace/demo/report.pdf" refreshToken={1} />);
+
+    await waitFor(() => {
+      expect(readFileBinary).toHaveBeenCalledTimes(1);
+    });
+    expect(readFileBinary).toHaveBeenCalledWith('token-test', '/workspace/demo/report.pdf', {
+      workspaceRoot: '/workspace/demo',
+      allowOutsideWorkspace: true,
+      fresh: true,
     });
   });
 
@@ -133,10 +160,43 @@ describe('OfficePreview — 既有行为不回归', () => {
     await waitFor(() => {
       expect(readFileBinary).toHaveBeenCalledWith('token-test', '/workspace/demo/notes.docx', {
         workspaceRoot: '/workspace/demo',
+        allowOutsideWorkspace: true,
+        fresh: true,
       });
     });
     // 未进入 PDF 路径：不会有 PdfPreview 的加载文案。
     expect(screen.queryByText('正在加载 PDF…')).toBeNull();
+  });
+
+  it('读取边界优先使用会话绑定的工作区，而不是侧栏选中值', async () => {
+    useUIStateStore.setState({
+      ...useUIStateStore.getState(),
+      selectedWorkspacePath: '/workspace/other-project',
+      fileTreeRootPath: '/workspace/other-project',
+      activeSessionWorkspace: {
+        sessionId: 'sess-bound',
+        path: '/workspace/demo',
+        sshConnectionId: null,
+        version: 1,
+      },
+      readIdentity: {
+        sessionId: 'sess-bound',
+        sshConnectionId: null,
+        workspaceRoot: '/workspace/demo',
+        remote: false,
+      },
+    });
+    vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:openawork-pdf-preview');
+
+    render(<OfficePreview path="/workspace/demo/report.pdf" />);
+
+    await waitFor(() => {
+      expect(readFileBinary).toHaveBeenCalledWith('token-test', '/workspace/demo/report.pdf', {
+        workspaceRoot: '/workspace/demo',
+        allowOutsideWorkspace: true,
+        fresh: true,
+      });
+    });
   });
 
   it('PPTX 等仍显示「不支持」提示（白名单未误放行）', () => {

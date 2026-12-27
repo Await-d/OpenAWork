@@ -5,7 +5,7 @@
  */
 
 import type { KnowledgeGraph } from '../../../data/build-knowledge-graph.js';
-import type { GraphViewportSize } from './knowledge-graph-layout.js';
+import type { GraphViewportSize } from './knowledge-graph-layered-layout.js';
 import type {
   GraphLayoutMetrics,
   KnowledgeGraphColorMode,

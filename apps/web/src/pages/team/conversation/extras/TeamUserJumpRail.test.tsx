@@ -37,4 +37,26 @@ describe('TeamUserJumpRail', () => {
     // 显示总数
     expect(screen.getByText('/3')).toBeTruthy();
   });
+
+  it('滚动区太窄、放不下内容列两侧轨道时不渲染，避免压在消息正文上', () => {
+    const region = document.createElement('div');
+    Object.defineProperty(region, 'clientWidth', { value: 900, configurable: true });
+    const ref = { current: region } as React.RefObject<HTMLDivElement | null>;
+    render(
+      <TeamUserJumpRail scrollRegionRef={ref} userCount={3} onPrev={vi.fn()} onNext={vi.fn()} />,
+    );
+
+    expect(screen.queryByLabelText('跳到上一条我的输入')).toBeNull();
+  });
+
+  it('滚动区足够宽时正常渲染轨道', () => {
+    const region = document.createElement('div');
+    Object.defineProperty(region, 'clientWidth', { value: 1100, configurable: true });
+    const ref = { current: region } as React.RefObject<HTMLDivElement | null>;
+    render(
+      <TeamUserJumpRail scrollRegionRef={ref} userCount={3} onPrev={vi.fn()} onNext={vi.fn()} />,
+    );
+
+    expect(screen.getByLabelText('跳到上一条我的输入')).toBeTruthy();
+  });
 });

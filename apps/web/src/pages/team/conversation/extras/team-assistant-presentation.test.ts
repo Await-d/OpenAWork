@@ -103,6 +103,50 @@ describe('buildTeamAssistantPresentation', () => {
     expect(result.stats.readLikeToolCount).toBe(1);
   });
 
+  it('团队内置指令的工具摘要使用层级语义，而不是裸英文工具名', () => {
+    const message: ChatMessage = {
+      id: 'm-team-tools',
+      role: 'assistant',
+      content: '已处理团队交互。',
+      parts: [
+        {
+          id: 't1',
+          type: 'tool',
+          toolCallId: 'reply-1',
+          toolName: 'reply_direct',
+          input: { text: '你好，这是直接回复' },
+          output: '已直接回复用户。',
+          status: 'completed',
+        },
+        {
+          id: 't2',
+          type: 'tool',
+          toolCallId: 'dispatch-1',
+          toolName: 'dispatch_package',
+          input: { taskId: 'T001', goal: '实现订单接口', role: 'executor' },
+          output: '{"handoffId":"h-1"}',
+          status: 'completed',
+        },
+        {
+          id: 't3',
+          type: 'tool',
+          toolCallId: 'artifact-1',
+          toolName: 'submit_artifact',
+          input: { phase: 'plan', title: '实施计划', content: '# 计划' },
+          output: '已提交 plan artifact',
+          status: 'completed',
+        },
+      ],
+    };
+
+    const result = buildTeamAssistantPresentation(message);
+    expect(result.toolSummaries).toEqual([
+      '直接回复 · 你好，这是直接回复',
+      '派发任务 · T001 · 实现订单接口',
+      '提交产物 · 实施计划',
+    ]);
+  });
+
   it('会清洗内联 thinking 标签，并折叠连续重复的思考片段', () => {
     const repeatedThinking =
       'Good, the tech selection report was written successfully. Now I need to write the roles and workflow spec.';

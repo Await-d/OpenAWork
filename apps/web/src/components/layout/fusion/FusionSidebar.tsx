@@ -64,6 +64,7 @@ import { WorkspacePathEditDialog } from '../workspace/WorkspacePathEditDialog.js
 import { migrateSessionWorkspaceToPath } from '../workspace/workspace-group-path-edit.js';
 import { requestSessionListRefresh } from '../../../utils/session/session-list-events.js';
 import { MEDIA } from '../../../styles/breakpoints.js';
+import { useMediaQuery } from '../../../styles/use-media-query.js';
 import '../sidebar/sidebar-interactions.css';
 
 export interface FusionSidebarProps {
@@ -288,14 +289,6 @@ function basename(path: string | null): string {
   return getPathBasename(path, 'OpenAWork');
 }
 
-function isCompactFusionSidebarViewport(): boolean {
-  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
-    return false;
-  }
-
-  return window.matchMedia(MEDIA.compactMobile).matches;
-}
-
 export function FusionSidebar({
   accessToken,
   gatewayUrl,
@@ -306,6 +299,7 @@ export function FusionSidebar({
 }: FusionSidebarProps) {
   const navigate = useNavigate();
   const location = useLocation();
+  const isTeamRoute = location.pathname.startsWith('/team');
 
   const leftSidebarOpen = useUIStateStore((state) => state.leftSidebarOpen);
   const setLeftSidebarOpen = useUIStateStore((state) => state.setLeftSidebarOpen);
@@ -333,7 +327,15 @@ export function FusionSidebar({
 
   const [teamSearch, setTeamSearch] = useState('');
   const [peekWorkspacePath, setPeekWorkspacePath] = useState<string | null>(null);
-  const [compactViewport, setCompactViewport] = useState(isCompactFusionSidebarViewport);
+  /**
+   * 紧凑视口（≤640，手机档）：`FusionSidebar` 在这一档不渲染 Rail/Panel，
+   * 只渲染 width:0 的壳 + portal 抽屉（入口是标题栏的 ☰）。
+   *
+   * 小平板（641–1179）**不**走 compact：与 chat 视图同口径，Rail + Panel 常驻。
+   * team 页自己的侧栏已移除、会话列表由全局侧栏承载 —— 此前 `hideGlobalSidebar`
+   * 把整个侧栏隐藏，导致小平板完全看不见会话列表（该隐藏逻辑已删除）。
+   */
+  const compactViewport = useMediaQuery(MEDIA.compactMobile);
   const sidebarPanelWidth = useUIStateStore((s) => s.sidebarPanelWidth);
   const setSidebarPanelWidth = useUIStateStore((s) => s.setSidebarPanelWidth);
   // 拖拽中的宽度只存在本地 state：拖拽实时生效，松手才写回 store 持久化。
@@ -577,8 +579,6 @@ export function FusionSidebar({
     deleteWorkspace: handleTeamWorkspaceDelete,
   } = useSidebarTeamActions();
 
-  const isTeamRoute = location.pathname.startsWith('/team');
-
   // ---- 面板头部的工作区身份 -------------------------------------------------
   // 口径必须与 ChatPage 的 effectiveWorkingDirectory 一致「会话优先、草稿回落」：
   // 已有会话时，权威来源是 useWorkspace 解析后写进 store 的 activeSessionWorkspace，
@@ -816,22 +816,6 @@ export function FusionSidebar({
         clearTimeout(peekCloseTimerRef.current);
         peekCloseTimerRef.current = null;
       }
-    };
-  }, []);
-
-  useEffect(() => {
-    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
-      return;
-    }
-
-    const viewportQuery = window.matchMedia(MEDIA.compactMobile);
-    const updateCompactViewport = () => setCompactViewport(viewportQuery.matches);
-
-    updateCompactViewport();
-    viewportQuery.addEventListener('change', updateCompactViewport);
-
-    return () => {
-      viewportQuery.removeEventListener('change', updateCompactViewport);
     };
   }, []);
 

@@ -32,6 +32,15 @@ describe('getRoleLayerIdentity', () => {
   it('user / tester 有独立身份', () => {
     expect(getRoleLayerIdentity('user').short).toBe('你');
     expect(getRoleLayerIdentity('tester').short).toBe('测试');
+    expect(getRoleLayerIdentityFromAgentId('user').short).toBe('你');
+    expect(getRoleLayerIdentityFromAgentId('tester').short).toBe('测试');
+  });
+
+  it('各层级主配色互不重复（评审层不再与 PM2 的紫色撞色）', () => {
+    const layers = ['reception', 'pm1', 'pm2', 'executor', 'tester', 'reviewer'];
+    const colors = layers.map((layer) => getRoleLayerIdentity(layer).color);
+    expect(new Set(colors).size).toBe(layers.length);
+    expect(getRoleLayerIdentity('reviewer').color).toBe('var(--chart-4)');
   });
 
   it('常见 team agentId 能反解到层级身份', () => {

@@ -200,11 +200,11 @@ export function useTeamRuntimeReferenceActions(input: TeamRuntimeReferenceAction
             id: session.id,
             title: session.title ?? (draft.title.trim() || null),
           });
-          const refreshed = await refresh();
+          // 创建后的刷新统一由外层（TeamPageV2.handleSubmitDraft）触发一次工作区快照刷新，
+          // 这里不再重复 await refresh()（否则会与快照刷新重复打两次接口）。
+          // createdSessionInfo 已把新会话乐观插入 effectiveSessions，列表与选中态不等待刷新。
           setLocalFeedback({
-            message: refreshed
-              ? '已创建团队会话'
-              : '已创建团队会话，但最新运行时快照暂未刷新，系统会自动重试。',
+            message: '已创建团队会话',
             tone: 'success',
           });
           return session.id;
@@ -217,7 +217,6 @@ export function useTeamRuntimeReferenceActions(input: TeamRuntimeReferenceAction
       accessToken,
       activeWorkspace,
       options.workspaces,
-      refresh,
       setCreatedSessionInfo,
       setLocalFeedback,
       setSessionActionBusy,

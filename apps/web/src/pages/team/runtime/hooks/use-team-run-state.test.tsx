@@ -203,6 +203,38 @@ describe('useTeamRunState', () => {
     expect(result.current.failedCount).toBe(1);
   });
 
+  it('仅有已确认处置的失败 handoff 时不计入失败且不落 failed', () => {
+    setConnection('connected');
+    setHandoffs([
+      entry({
+        id: 'a',
+        state: 'failed',
+        reviewDispositionHandled: true,
+        updatedAt: Date.now(),
+      }),
+    ]);
+    const { result } = renderHook(() => useTeamRunState());
+    expect(result.current.failedCount).toBe(0);
+    expect(result.current.totalCount).toBe(1);
+    expect(result.current.phase).toBe('completed');
+  });
+
+  it('已确认处置的失败不影响其余未处置失败的计数与 failed 态', () => {
+    setConnection('connected');
+    setHandoffs([
+      entry({
+        id: 'handled',
+        state: 'failed',
+        reviewDispositionHandled: true,
+        updatedAt: Date.now(),
+      }),
+      entry({ id: 'unhandled', state: 'failed', updatedAt: Date.now() }),
+    ]);
+    const { result } = renderHook(() => useTeamRunState());
+    expect(result.current.failedCount).toBe(1);
+    expect(result.current.phase).toBe('failed');
+  });
+
   it('全部完成 → completed', () => {
     setConnection('connected');
     setHandoffs([
@@ -232,5 +264,146 @@ describe('useTeamRunState', () => {
     setHandoffs([entry({ id: 'a', state: 'running', updatedAt: Date.now() })]);
     const { result } = renderHook(() => useTeamRunState());
     expect(result.current.phase).toBe('disconnected');
+  });
+
+  it('传入 rootSessionId 时只聚合该团队子树，不被其它团队带偏', () => {
+    setConnection('connected');
+    useLayerStore.setState({
+      nodes: new Map([
+        [
+          'root-a',
+          {
+            sessionId: 'root-a',
+            parentSessionId: null,
+            roleLayer: 'reception',
+            state: 'idle',
+            substate: null,
+          },
+        ],
+        [
+          'root-b',
+          {
+            sessionId: 'root-b',
+            parentSessionId: null,
+            roleLayer: 'reception',
+            state: 'idle',
+            substate: null,
+          },
+        ],
+      ]),
+    });
+    setHandoffs([
+      entry({
+        id: 'a-running',
+        state: 'running',
+        fromSessionId: 'root-a',
+        toSessionId: 'a-pm1',
+        updatedAt: Date.now(),
+      }),
+      entry({
+        id: 'b-failed',
+        state: 'failed',
+        fromSessionId: 'root-b',
+        toSessionId: 'b-pm1',
+        updatedAt: Date.now(),
+      }),
+    ]);
+
+    const { result } = renderHook(() => useTeamRunState({ rootSessionId: 'root-a' }));
+    expect(result.current.phase).toBe('working');
+    expect(result.current.activeCount).toBe(1);
+    expect(result.current.failedCount).toBe(0);
+  });
+
+  it('当前团队无 handoff 时不会把其它团队的运行态显示为自己', () => {
+    setConnection('connected');
+    useLayerStore.setState({
+      nodes: new Map([
+        [
+          'root-a',
+          {
+            sessionId: 'root-a',
+            parentSessionId: null,
+            roleLayer: 'reception',
+            state: 'idle',
+            substate: null,
+          },
+        ],
+        [
+          'root-b',
+          {
+            sessionId: 'root-b',
+            parentSessionId: null,
+            roleLayer: 'reception',
+            state: 'idle',
+            substate: null,
+          },
+        ],
+      ]),
+    });
+    setHandoffs([
+      entry({
+        id: 'b-running',
+        state: 'running',
+        fromSessionId: 'root-b',
+        toSessionId: 'b-pm1',
+        updatedAt: Date.now(),
+      }),
+    ]);
+
+    const { result } = renderHook(() => useTeamRunState({ rootSessionId: 'root-a' }));
+    expect(result.current.phase).toBe('idle');
+    expect(result.current.activeCount).toBe(0);
+    expect(result.current.totalCount).toBe(0);
+  });
+
+  it('暂停态同样按团队作用域聚合：当前团队暂停时不因其它团队运行而显示运行中', () => {
+    setConnection('connected');
+    useLayerStore.setState({
+      nodes: new Map([
+        [
+          'root-a',
+          {
+            sessionId: 'root-a',
+            parentSessionId: null,
+            roleLayer: 'reception',
+            state: 'idle',
+            substate: null,
+          },
+        ],
+        [
+          'root-b',
+          {
+            sessionId: 'root-b',
+            parentSessionId: null,
+            roleLayer: 'reception',
+            state: 'idle',
+            substate: null,
+          },
+        ],
+      ]),
+    });
+    setHandoffs([
+      entry({
+        id: 'a-paused',
+        state: 'running',
+        paused: true,
+        fromSessionId: 'root-a',
+        toSessionId: 'a-pm1',
+        updatedAt: Date.now(),
+      }),
+      entry({
+        id: 'b-running',
+        state: 'running',
+        fromSessionId: 'root-b',
+        toSessionId: 'b-pm1',
+        updatedAt: Date.now(),
+      }),
+    ]);
+
+    const { result } = renderHook(() => useTeamRunState({ rootSessionId: 'root-a' }));
+    expect(result.current.phase).toBe('paused');
+    expect(result.current.pausedCount).toBe(1);
+    expect(result.current.activeCount).toBe(0);
   });
 });

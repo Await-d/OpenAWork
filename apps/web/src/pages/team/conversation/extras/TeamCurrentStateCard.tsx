@@ -16,7 +16,6 @@ import { useState, type CSSProperties, type ReactNode } from 'react';
 import { TEAM_CONVERSATION_COLUMN_MAX_WIDTH } from '../team-conversation-column.js';
 import type {
   TeamCurrentState,
-  TeamCurrentStateStage,
   TeamCurrentStateTone,
   TeamStateStageStatus,
 } from './team-current-state.js';
@@ -27,6 +26,12 @@ export interface TeamCurrentStateCardProps {
   rightSlot?: ReactNode;
   /** 点击「回答澄清」：定位到澄清面板。 */
   onFocusPendingInteraction?: () => void;
+  /**
+   * 紧凑模式：只保留单行状态（kicker / 标题 / note / 澄清按钮 / rightSlot），
+   * 隐藏原因正文、下一步与阶段进度。工作流画布已接管失败/动态详情时使用，
+   * 避免顶部卡与底部画布重复讲同一件事、挤压对话区。
+   */
+  compact?: boolean;
 }
 
 interface ToneMeta {
@@ -65,32 +70,29 @@ const CARD_OUTER_STYLE: CSSProperties = {
   flexShrink: 0,
   // 与滚动区同一条水平内边距：卡片与消息列 / composer 共用 860px 居中轴，
   // 不再出现「顶部卡横跨整屏、对话列窄窄居中」的错位。
-  padding: '8px clamp(10px, 3vw, 32px) 0',
+  padding: '8px clamp(8px, 3vw, 32px) 0',
 };
 
+/**
+ * 卡片按「状态行 / 正文 / 阶段」三行纵向排布。
+ *
+ * 早期是左右两栏（正文 + 右侧阶段进度与视图切换），实测 860px 卡内正文只分到
+ * 479px，失败原因被迫折成三四行、整卡撑到 122px —— 首屏被顶部卡吃掉的正是这段。
+ * 改为纵向后正文独占整行宽度，阶段进度压到一行小字。
+ */
 const CARD_STYLE: CSSProperties = {
-  display: 'flex',
-  flexWrap: 'wrap',
-  alignItems: 'center',
-  justifyContent: 'space-between',
-  gap: 12,
+  display: 'grid',
+  gap: 4,
   width: '100%',
   maxWidth: TEAM_CONVERSATION_COLUMN_MAX_WIDTH,
   boxSizing: 'border-box',
-  padding: '10px 14px',
+  padding: '8px 12px',
   border: '1px solid',
   borderRadius: 12,
   fontSize: 12,
 };
 
-const COPY_STYLE: CSSProperties = {
-  display: 'grid',
-  gap: 4,
-  flex: '1 1 320px',
-  minWidth: 0,
-};
-
-const HEADLINE_ROW_STYLE: CSSProperties = {
+const STATUS_ROW_STYLE: CSSProperties = {
   display: 'flex',
   alignItems: 'center',
   gap: 8,
@@ -98,10 +100,16 @@ const HEADLINE_ROW_STYLE: CSSProperties = {
   minWidth: 0,
 };
 
+const COPY_STYLE: CSSProperties = {
+  display: 'grid',
+  gap: 4,
+  minWidth: 0,
+};
+
 const KICKER_STYLE: CSSProperties = {
   display: 'inline-flex',
   alignItems: 'center',
-  padding: '1px 7px',
+  padding: '0 8px',
   borderRadius: 999,
   fontSize: 10,
   fontWeight: 700,
@@ -111,7 +119,7 @@ const KICKER_STYLE: CSSProperties = {
 };
 
 const HEADLINE_STYLE: CSSProperties = {
-  fontSize: 12.5,
+  fontSize: 13,
   fontWeight: 700,
   color: 'var(--fg-strong)',
   lineHeight: 1.4,
@@ -132,7 +140,7 @@ const REASON_STYLE: CSSProperties = {
   wordBreak: 'break-word',
 };
 
-/** 默认最多展示两行，避免超长失败原因把顶部卡撑满整屏；可展开查看完整原因。 */
+/** 默认最多展示两行（所有状态一致），避免超长失败原因把顶部卡撑满整屏；可展开查看完整原因。 */
 const REASON_CLAMPED_STYLE: CSSProperties = {
   ...REASON_STYLE,
   display: '-webkit-box',
@@ -143,28 +151,34 @@ const REASON_CLAMPED_STYLE: CSSProperties = {
 
 const REASON_ROW_STYLE: CSSProperties = {
   display: 'flex',
-  flexDirection: 'column',
-  alignItems: 'flex-start',
-  gap: 2,
+  alignItems: 'baseline',
+  gap: 8,
   minWidth: 0,
 };
 
+const REASON_TEXT_WRAP_STYLE: CSSProperties = {
+  flex: '1 1 auto',
+  minWidth: 0,
+};
+
+/** 无内联 background：底色 / hover / active / focus 由 `team-v2-control` 共享类提供。 */
 const REASON_TOGGLE_STYLE: CSSProperties = {
   appearance: 'none',
   border: 'none',
-  background: 'transparent',
   padding: 0,
   color: 'var(--accent)',
   fontSize: 11,
   fontWeight: 600,
   lineHeight: 1.4,
   cursor: 'pointer',
+  flexShrink: 0,
 };
 
 const NEXT_STEP_STYLE: CSSProperties = {
-  fontSize: 11.5,
+  fontSize: 12,
   lineHeight: 1.5,
   color: 'var(--fg-muted)',
+  minWidth: 0,
 };
 
 const RIGHT_STYLE: CSSProperties = {
@@ -172,14 +186,30 @@ const RIGHT_STYLE: CSSProperties = {
   alignItems: 'center',
   justifyContent: 'flex-end',
   flexWrap: 'wrap',
-  gap: 12,
+  gap: 8,
+  marginLeft: 'auto',
   flexShrink: 0,
+  minWidth: 0,
+  maxWidth: '100%',
+};
+
+/** 顶部插槽组合（待处理 chip + 视图切换）：窄屏允许内部换行，避免 375px 溢出。 */
+const RIGHT_SLOT_STYLE: CSSProperties = {
+  display: 'flex',
+  alignItems: 'center',
+  justifyContent: 'flex-end',
+  flexWrap: 'wrap',
+  gap: 8,
+  minWidth: 0,
+  maxWidth: '100%',
 };
 
 const PROGRESS_STYLE: CSSProperties = {
-  display: 'grid',
-  gap: 4,
-  justifyItems: 'end',
+  display: 'flex',
+  alignItems: 'center',
+  gap: 8,
+  flexWrap: 'wrap',
+  minWidth: 0,
 };
 
 const PROGRESS_HEAD_STYLE: CSSProperties = {
@@ -194,53 +224,14 @@ const PROGRESS_HEAD_STYLE: CSSProperties = {
 
 const PROGRESS_TRACK_STYLE: CSSProperties = {
   display: 'flex',
-  gap: 3,
+  gap: 4,
 };
-
-const PROGRESS_STAGE_ROW_STYLE: CSSProperties = {
-  display: 'flex',
-  alignItems: 'center',
-  gap: 6,
-  flexWrap: 'wrap',
-  justifyContent: 'flex-end',
-};
-
-function StageChip({ stage }: { readonly stage: TeamCurrentStateStage }) {
-  const color = STAGE_STATUS_COLOR[stage.status];
-  return (
-    <span
-      data-stage-status={stage.status}
-      title={`${stage.label} · ${STAGE_STATUS_LABEL[stage.status]}`}
-      style={{
-        display: 'inline-flex',
-        alignItems: 'center',
-        gap: 3,
-        fontSize: 10,
-        fontWeight: 600,
-        color: stage.status === 'pending' ? 'var(--fg-muted)' : color,
-        opacity: stage.status === 'pending' ? 0.7 : 1,
-        whiteSpace: 'nowrap',
-      }}
-    >
-      <i
-        aria-hidden="true"
-        style={{
-          width: 6,
-          height: 6,
-          borderRadius: '50%',
-          background: color,
-          flexShrink: 0,
-        }}
-      />
-      {stage.short}
-    </span>
-  );
-}
 
 export function TeamCurrentStateCard({
   state,
   rightSlot,
   onFocusPendingInteraction,
+  compact = false,
 }: TeamCurrentStateCardProps): React.ReactElement {
   const [reasonExpanded, setReasonExpanded] = useState(false);
   const tone = TONE_META[state.tone];
@@ -253,6 +244,7 @@ export function TeamCurrentStateCard({
 
   const cardStyle: CSSProperties = {
     ...CARD_STYLE,
+    ...(compact ? { padding: '6px 12px' } : null),
     background: `color-mix(in srgb, ${color} 8%, var(--bg-overlay))`,
     borderColor: `color-mix(in srgb, ${color} 30%, transparent)`,
   };
@@ -265,10 +257,11 @@ export function TeamCurrentStateCard({
         aria-label="团队当前步骤与卡点"
         data-testid="team-current-state-card"
         data-tone={state.tone}
+        data-compact={compact ? 'true' : undefined}
         style={cardStyle}
       >
         <div style={COPY_STYLE}>
-          <div style={HEADLINE_ROW_STYLE}>
+          <div style={STATUS_ROW_STYLE}>
             <span
               style={{
                 ...KICKER_STYLE,
@@ -281,15 +274,80 @@ export function TeamCurrentStateCard({
             </span>
             <strong style={HEADLINE_STYLE}>{state.headline}</strong>
             {state.note ? <span style={NOTE_STYLE}>{state.note}</span> : null}
+
+            <div style={RIGHT_STYLE}>
+              {compact ? null : (
+                <div style={PROGRESS_STYLE}>
+                  <div style={PROGRESS_HEAD_STYLE}>
+                    <span>阶段</span>
+                    <strong
+                      style={{ color: 'var(--fg-strong)', fontVariantNumeric: 'tabular-nums' }}
+                    >
+                      {progressIndex} / {state.stageCount}
+                    </strong>
+                  </div>
+                  <div style={PROGRESS_TRACK_STYLE} aria-hidden="true">
+                    {state.stages.map((stage) => (
+                      <i
+                        key={stage.layer}
+                        data-stage-status={stage.status}
+                        title={`${stage.label} · ${STAGE_STATUS_LABEL[stage.status]}`}
+                        style={{
+                          width: 16,
+                          height: 4,
+                          borderRadius: 999,
+                          // 未开始段也必须看得见：`--border-default` 本身是 6% 透明度的
+                          // 描边色，拿它填 16×4 的色块几乎不可见，首屏只剩一条红线，
+                          // 看起来像误入的破折号而不是进度条。
+                          background:
+                            stage.status === 'pending'
+                              ? 'color-mix(in srgb, var(--fg-muted) 26%, transparent)'
+                              : STAGE_STATUS_COLOR[stage.status],
+                        }}
+                      />
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {state.pendingClarificationCount > 0 && onFocusPendingInteraction ? (
+                <button
+                  type="button"
+                  className="team-v2-control team-v2-control--transparent"
+                  onClick={onFocusPendingInteraction}
+                  style={{
+                    padding: '4px 8px',
+                    borderRadius: 999,
+                    border: `1px solid color-mix(in srgb, ${color} 40%, transparent)`,
+                    color,
+                    fontSize: 11,
+                    fontWeight: 700,
+                    cursor: 'pointer',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  回答澄清 {state.pendingClarificationCount}
+                </button>
+              ) : null}
+
+              {rightSlot ? <div style={RIGHT_SLOT_STYLE}>{rightSlot}</div> : null}
+            </div>
           </div>
-          {reason ? (
+
+          {!compact && reason ? (
             <div style={REASON_ROW_STYLE}>
-              <p style={reasonIsLong && !reasonExpanded ? REASON_CLAMPED_STYLE : REASON_STYLE}>
+              <p
+                style={{
+                  ...(reasonIsLong && !reasonExpanded ? REASON_CLAMPED_STYLE : REASON_STYLE),
+                  ...REASON_TEXT_WRAP_STYLE,
+                }}
+              >
                 {reason}
               </p>
               {reasonIsLong ? (
                 <button
                   type="button"
+                  className="team-v2-control team-v2-control--transparent"
                   style={REASON_TOGGLE_STYLE}
                   onClick={() => setReasonExpanded((expanded) => !expanded)}
                   aria-expanded={reasonExpanded}
@@ -299,63 +357,8 @@ export function TeamCurrentStateCard({
               ) : null}
             </div>
           ) : null}
-          {state.nextStep ? <div style={NEXT_STEP_STYLE}>下一步：{state.nextStep}</div> : null}
-        </div>
-
-        <div style={RIGHT_STYLE}>
-          <div style={PROGRESS_STYLE}>
-            <div style={PROGRESS_HEAD_STYLE}>
-              <span>阶段进度</span>
-              <strong style={{ color: 'var(--fg-strong)', fontVariantNumeric: 'tabular-nums' }}>
-                {progressIndex} / {state.stageCount}
-              </strong>
-            </div>
-            <div style={PROGRESS_TRACK_STYLE} aria-hidden="true">
-              {state.stages.map((stage) => (
-                <i
-                  key={stage.layer}
-                  data-stage-status={stage.status}
-                  style={{
-                    width: 20,
-                    height: 4,
-                    borderRadius: 999,
-                    background:
-                      stage.status === 'pending'
-                        ? 'color-mix(in srgb, var(--border-subtle) 70%, transparent)'
-                        : STAGE_STATUS_COLOR[stage.status],
-                  }}
-                />
-              ))}
-            </div>
-            <div style={PROGRESS_STAGE_ROW_STYLE}>
-              {state.stages.map((stage) => (
-                <StageChip key={stage.layer} stage={stage} />
-              ))}
-            </div>
-          </div>
-
-          {state.pendingClarificationCount > 0 && onFocusPendingInteraction ? (
-            <button
-              type="button"
-              onClick={onFocusPendingInteraction}
-              style={{
-                padding: '4px 10px',
-                borderRadius: 999,
-                border: `1px solid color-mix(in srgb, ${color} 40%, transparent)`,
-                background: `color-mix(in srgb, ${color} 12%, var(--bg-overlay))`,
-                color,
-                fontSize: 11,
-                fontWeight: 700,
-                cursor: 'pointer',
-                whiteSpace: 'nowrap',
-              }}
-            >
-              回答澄清 {state.pendingClarificationCount}
-            </button>
-          ) : null}
-
-          {rightSlot ? (
-            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>{rightSlot}</div>
+          {!compact && state.nextStep ? (
+            <div style={NEXT_STEP_STYLE}>下一步：{state.nextStep}</div>
           ) : null}
         </div>
       </section>

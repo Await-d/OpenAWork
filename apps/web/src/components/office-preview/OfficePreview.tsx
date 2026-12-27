@@ -18,7 +18,8 @@
 import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
 import { createWorkspaceClient } from '@openAwork/web-client';
 import { useAuthStore } from '../../stores/auth/auth.js';
-import { useUIStateStore, useWorkspaceReadIdentity } from '../../stores/ui/uiState.js';
+import { useWorkspaceReadIdentity } from '../../stores/ui/uiState.js';
+import { useActiveWorkspaceRoot } from '../../hooks/workspace/useActiveWorkspaceRoot.js';
 import { describeFileReadError } from '../../utils/file/file-too-large.js';
 import {
   buildPreviewReadAttempts,
@@ -63,13 +64,11 @@ interface OfficePreviewState {
   error?: string;
 }
 
-function useOfficeFile(path: string, enabled: boolean): OfficePreviewState {
+function useOfficeFile(path: string, enabled: boolean, refreshToken: number): OfficePreviewState {
   const [state, setState] = useState<OfficePreviewState>({ status: 'loading' });
   const token = useAuthStore((s) => s.accessToken);
   const gatewayUrl = useAuthStore((s) => s.gatewayUrl);
-  const selectedRoot = useUIStateStore((s) => s.selectedWorkspacePath);
-  const treeRoot = useUIStateStore((s) => s.fileTreeRootPath);
-  const workspaceRoot = selectedRoot ?? treeRoot ?? null;
+  const workspaceRoot = useActiveWorkspaceRoot();
   const identity = useWorkspaceReadIdentity();
 
   useEffect(() => {
@@ -84,9 +83,15 @@ function useOfficeFile(path: string, enabled: boolean): OfficePreviewState {
     }
     void (async () => {
       try {
-        const attempts = buildPreviewReadAttempts(workspaceRoot, identity);
+        const attempts = buildPreviewReadAttempts(workspaceRoot, identity, {
+          allowOutsideWorkspace: true,
+        });
         const data = await runWithReadIdentityFallback(attempts, (options) =>
-          createWorkspaceClient(gatewayUrl).readFileBinary(token, path, options),
+          createWorkspaceClient(gatewayUrl).readFileBinary(token, path, {
+            ...options,
+            // 二进制端点默认 max-age=30：不强制回源会拿到旧字节，刷新令牌也就失效。
+            fresh: true,
+          }),
         );
         if (cancelled) return;
         setState({ status: 'ready', buffer: data.buffer, contentType: data.contentType });
@@ -102,7 +107,7 @@ function useOfficeFile(path: string, enabled: boolean): OfficePreviewState {
     return () => {
       cancelled = true;
     };
-  }, [path, enabled, token, gatewayUrl, workspaceRoot, identity]);
+  }, [path, enabled, token, gatewayUrl, workspaceRoot, identity, refreshToken]);
 
   return state;
 }
@@ -251,10 +256,10 @@ function PdfPreviewRenderer({
   );
 }
 
-export function OfficePreview({ path }: { path: string }) {
+export function OfficePreview({ path, refreshToken = 0 }: { path: string; refreshToken?: number }) {
   const kind = getOfficeKindFromPath(path);
   const renderable = kind === 'docx' || kind === 'xlsx' || kind === 'pdf';
-  const fileState = useOfficeFile(path, renderable);
+  const fileState = useOfficeFile(path, renderable, refreshToken);
 
   if (!kind) return null;
 

@@ -191,7 +191,6 @@ export function TemplateListSidebar({
                   background: 'var(--bg-base)',
                   color: 'var(--fg-strong)',
                   fontSize: 11,
-                  outline: 'none',
                 }}
               />
               {search && (

@@ -13,8 +13,8 @@
  * 布局：
  *   - 顶部：层级数 / 实例数 / 消息数 指标 + 全部展开收起
  *   - 主体：层级轨道（左）+ 泳道（右）。一条泳道 = 一个层级，泳道内是该层的角色实例卡片
- *   - 稀疏层级（接待层 / 规划层，见 COMPACT_LANE_LAYERS）实例 ≤1 时并到同一行各占一半，
- *     避免墙面顶部出现两大片只放一张卡片的空白行
+ *   - 单实例层级两两并排（1|2、3|4），避免整行只放一张 448px 卡片、右半侧全空；
+ *     同层 ≥2 个实例的层级独占整行泳道，给并排的卡片留出横向空间
  *   - 卡片：身份头（实例名 + 层级 + 条数 + 状态 + 展开）+ 上游来源行 + 消息凹槽 + 终态/动作
  *
  * 卡片两态（固定卡宽 → 窄而高的长方形，泳道内自动折行并排）：
@@ -34,7 +34,7 @@
  *
  * 生命周期：实例结束 / 关闭后卡片**不消失**，而是切到终态展示态 ——
  *   - completed → ✓ 已完成 / failed → ✕ 已失败 / cancelled → ⊘ 已取消
- *   - 色点换成图标徽章、边框改虚线、底部加终态标识条（含结束时间），失败时补一行原因
+ *   - 色点换成图标徽章、底部加终态标识条（含结束时间），失败原因默认折两行、可展开全文
  *   - 两态仍可折叠/展开，用户随时能回看已关闭实例的完整对话
  *   - 唯一例外：当前会话正在本地流式输出时不判终态（用户可能刚给已结束的
  *     实例发了新消息），见 resolveTerminalStatus 注释
@@ -56,11 +56,13 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } 
 import type { ResolveInlinePermissionActionsFn } from '../../../../components/chat/session/ChatPageSections.js';
 import type { LayerMessages } from './team-layer-messages.js';
 import { readCardWallExpandedKeys, writeCardWallExpandedKeys } from './card-wall-expanded-state.js';
-import { COMPACT_LANE_LAYERS } from './team-multi-layer-card-wall-constants.js';
+import { TEAM_STATE_APPLIED_EVENT } from '../../../../utils/team/team-state-events.js';
 import { LayerLaneRow } from './team-multi-layer-card-wall-lane.js';
 import {
+  buildLaneRows,
   buildLanes,
   instanceKey,
+  resolveCardStatus,
   resolveTerminalStatus,
 } from './team-multi-layer-card-wall-model.js';
 import {
@@ -77,7 +79,7 @@ import {
   WALL_EMPTY_STYLE,
   WALL_STYLE,
 } from './team-multi-layer-card-wall-styles.js';
-import type { CardPendingPermission, LayerLane } from './team-multi-layer-card-wall-types.js';
+import type { CardPendingPermission } from './team-multi-layer-card-wall-types.js';
 
 export type { CardPendingPermission } from './team-multi-layer-card-wall-types.js';
 
@@ -122,20 +124,9 @@ export function TeamMultiLayerCardWall({
   onOpenSession,
 }: TeamMultiLayerCardWallProps): ReactElement {
   const lanes = useMemo(() => buildLanes(layers), [layers]);
-  // 稀疏层级（接待层 / 规划层）单独拎出来并排展示：它们各占一行时，一行里只有
-  // 一张 220px 的卡片，剩下的横向空间全空着，整面墙被拉得很长。
-  const { compactLanes, fullLanes } = useMemo(() => {
-    const compact: LayerLane[] = [];
-    const full: LayerLane[] = [];
-    for (const lane of lanes) {
-      if (COMPACT_LANE_LAYERS.has(lane.layer) && lane.instances.length <= 1) {
-        compact.push(lane);
-      } else {
-        full.push(lane);
-      }
-    }
-    return { compactLanes: compact, fullLanes: full };
-  }, [lanes]);
+  // 单实例层级两两并排成行（4 个层级 → 2×2），多实例层级独占整行。
+  // 编排在 buildLaneRows 里完成：既填满横向宽度，又保持层级深度的文档顺序。
+  const laneRows = useMemo(() => buildLaneRows(lanes), [lanes]);
   // 展开态从 localStorage 还原（按会话分键）——刷新一次就要把刚摆好的阅读态
   // 全部折回折叠态，等于让用户重做一遍。
   const [expandedKeys, setExpandedKeys] = useState<ReadonlySet<string>>(() =>
@@ -152,6 +143,14 @@ export function TeamMultiLayerCardWall({
     setExpandedKeys(readCardWallExpandedKeys(scopeKey));
   }, [scopeKey]);
 
+  // 工作台现场从后台回灌后重新读取当前会话的展开态。
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const handler = () => setExpandedKeys(readCardWallExpandedKeys(scopeKeyRef.current));
+    window.addEventListener(TEAM_STATE_APPLIED_EVENT, handler);
+    return () => window.removeEventListener(TEAM_STATE_APPLIED_EVENT, handler);
+  }, []);
+
   const instanceCount = useMemo(
     () => lanes.reduce((sum, lane) => sum + lane.instances.length, 0),
     [lanes],
@@ -166,6 +165,19 @@ export function TeamMultiLayerCardWall({
         (sum, lane) =>
           sum +
           lane.instances.filter((instance) => resolveTerminalStatus(instance) !== null).length,
+        0,
+      ),
+    [lanes],
+  );
+  const liveInstanceCount = useMemo(
+    () =>
+      lanes.reduce(
+        (sum, lane) =>
+          sum +
+          lane.instances.filter((instance) => {
+            const status = resolveCardStatus(instance);
+            return status === 'streaming' || status === 'running';
+          }).length,
         0,
       ),
     [lanes],
@@ -224,6 +236,18 @@ export function TeamMultiLayerCardWall({
           <span style={METRIC_PILL_STYLE}>{lanes.length} 个层级</span>
           <span style={METRIC_PILL_STYLE}>{instanceCount} 个角色</span>
           <span style={METRIC_PILL_STYLE}>{messageCount} 条消息</span>
+          {liveInstanceCount > 0 ? (
+            <span
+              style={{
+                ...METRIC_PILL_STYLE,
+                color: 'var(--accent)',
+                background: 'color-mix(in srgb, var(--accent) 12%, transparent)',
+                boxShadow: 'inset 0 0 0 1px color-mix(in srgb, var(--accent) 28%, transparent)',
+              }}
+            >
+              {liveInstanceCount} 个执行中
+            </span>
+          ) : null}
           {endedInstanceCount > 0 ? (
             <span style={METRIC_PILL_STYLE}>{endedInstanceCount} 个已结束</span>
           ) : null}
@@ -247,15 +271,32 @@ export function TeamMultiLayerCardWall({
             团队开始协作后，这里会为每个角色实例开一个独立的对话窗口。
           </div>
         ) : (
-          <>
-            {compactLanes.length > 0 ? (
-              <div style={COMPACT_ROW_STYLE}>
-                {compactLanes.map((lane, index) => (
+          laneRows.map((row, rowIndex) => {
+            // 轨道线只画到最后一个行组：并排单元格各自成列，跨列连线没有意义。
+            const isLastRow = rowIndex === laneRows.length - 1;
+            if (row.kind === 'full') {
+              return (
+                <LayerLaneRow
+                  key={row.key}
+                  lane={row.lane}
+                  isLast={isLastRow}
+                  activeLayer={activeLayer}
+                  expandedKeys={expandedKeys}
+                  onToggleExpanded={handleToggleExpanded}
+                  onLayerSelect={onLayerSelect}
+                  pendingPermissions={pendingPermissions}
+                  resolveInlinePermissionActions={resolveInlinePermissionActions}
+                  onOpenSession={onOpenSession}
+                />
+              );
+            }
+            return (
+              <div key={row.key} style={COMPACT_ROW_STYLE} data-lane-row="pair">
+                {row.lanes.map((lane) => (
                   <div key={lane.layer} style={COMPACT_CELL_STYLE} data-compact-lane="true">
                     <LayerLaneRow
                       lane={lane}
-                      // 并排行下方若还有整行泳道，轨道线要继续往下画。
-                      isLast={fullLanes.length === 0 && index === compactLanes.length - 1}
+                      isLast={isLastRow}
                       activeLayer={activeLayer}
                       expandedKeys={expandedKeys}
                       onToggleExpanded={handleToggleExpanded}
@@ -267,22 +308,8 @@ export function TeamMultiLayerCardWall({
                   </div>
                 ))}
               </div>
-            ) : null}
-            {fullLanes.map((lane, index) => (
-              <LayerLaneRow
-                key={lane.layer}
-                lane={lane}
-                isLast={index === fullLanes.length - 1}
-                activeLayer={activeLayer}
-                expandedKeys={expandedKeys}
-                onToggleExpanded={handleToggleExpanded}
-                onLayerSelect={onLayerSelect}
-                pendingPermissions={pendingPermissions}
-                resolveInlinePermissionActions={resolveInlinePermissionActions}
-                onOpenSession={onOpenSession}
-              />
-            ))}
-          </>
+            );
+          })
         )}
       </div>
     </div>
