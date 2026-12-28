@@ -26,23 +26,25 @@
   width: 100%;
 }
 
+/* 六个层级各用一枚独立的分类色（chart token 在各主题内互不重复），
+   避免运行中状态把所有节点统一染成同一种紫色。 */
 .team-wf-root [data-wf-layer='reception'] {
-  --team-wf-layer: var(--aux);
+  --team-wf-layer: var(--chart-1);
 }
 .team-wf-root [data-wf-layer='pm1'] {
-  --team-wf-layer: var(--accent);
+  --team-wf-layer: var(--chart-2);
 }
 .team-wf-root [data-wf-layer='pm2'] {
-  --team-wf-layer: var(--contrast);
+  --team-wf-layer: var(--chart-3);
 }
 .team-wf-root [data-wf-layer='executor'] {
-  --team-wf-layer: var(--success);
+  --team-wf-layer: var(--chart-5);
 }
 .team-wf-root [data-wf-layer='tester'] {
-  --team-wf-layer: var(--aux);
+  --team-wf-layer: var(--chart-8);
 }
 .team-wf-root [data-wf-layer='reviewer'] {
-  --team-wf-layer: var(--complement);
+  --team-wf-layer: var(--chart-4);
 }
 
 .team-wf-root [data-tone='info'] {
@@ -392,19 +394,19 @@
 }
 
 .team-wf-node[data-status='failed'] {
-  border-color: color-mix(in srgb, var(--complement) 40%, var(--border-default));
+  border-color: color-mix(in srgb, var(--team-wf-layer, var(--complement)) 55%, var(--complement));
   background: linear-gradient(
     180deg,
-    color-mix(in srgb, var(--complement) 6%, transparent),
-    color-mix(in srgb, var(--bg-raised) 88%, var(--complement) 6%)
+    color-mix(in srgb, var(--team-wf-layer, var(--complement)) 10%, transparent),
+    color-mix(in srgb, var(--bg-raised) 88%, var(--team-wf-layer, var(--complement)) 6%)
   );
 }
 
 .team-wf-node[data-status='running'] {
-  border-color: color-mix(in srgb, var(--aux) 50%, var(--border-default));
+  border-color: color-mix(in srgb, var(--team-wf-layer, var(--accent)) 55%, var(--border-default));
   background: linear-gradient(
     180deg,
-    color-mix(in srgb, var(--aux) 8%, var(--bg-raised)),
+    color-mix(in srgb, var(--team-wf-layer, var(--accent)) 10%, var(--bg-raised)),
     var(--bg-raised)
   );
 }
@@ -450,7 +452,7 @@
 }
 
 .team-wf-node[data-status='running'] .team-wf-node__icon {
-  background: var(--aux);
+  background: var(--team-wf-layer, var(--accent));
   animation: team-wf-pulse 1.4s ease-in-out infinite;
 }
 
@@ -536,13 +538,13 @@
 }
 
 .team-wf-node__devs[data-active='true'] {
-  border-color: var(--aux-border);
-  background: var(--aux-muted);
-  color: var(--aux);
+  border-color: color-mix(in srgb, var(--team-wf-layer, var(--accent)) 40%, transparent);
+  background: color-mix(in srgb, var(--team-wf-layer, var(--accent)) 14%, transparent);
+  color: var(--team-wf-layer, var(--accent));
 }
 
 .team-wf-node__devs[data-active='true'] i {
-  background: var(--aux);
+  background: var(--team-wf-layer, var(--accent));
   animation: team-wf-pulse 1.4s ease-in-out infinite;
 }
 
@@ -552,7 +554,7 @@
 }
 
 .team-wf-node[data-status='running'] .team-wf-node__meta {
-  color: var(--aux);
+  color: var(--team-wf-layer, var(--accent));
   font-weight: 700;
 }
 
@@ -575,7 +577,7 @@
   display: block;
   height: 100%;
   border-radius: inherit;
-  background: var(--aux);
+  background: var(--team-wf-layer, var(--accent));
   transition: width 160ms linear;
 }
 
@@ -584,12 +586,10 @@
 }
 
 .team-wf-node[data-status='done'] .team-wf-node__progress i {
-  background: var(--success);
   opacity: 0.65;
 }
 
 .team-wf-node[data-status='failed'] .team-wf-node__progress i {
-  background: var(--complement);
   opacity: 0.55;
 }
 

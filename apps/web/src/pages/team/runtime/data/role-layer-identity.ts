@@ -57,11 +57,13 @@ const USER_IDENTITY: RoleLayerIdentity = {
 
 const IDENTITY_BY_LAYER: Record<string, RoleLayerIdentity> = {
   user: USER_IDENTITY,
+  // 6 个层级各用一枚独立 chart token：chart-1..8 在每个主题内互不重复，
+  // 避免语义色（accent / aux / success / contrast）在某些主题里撞成同一色。
   reception: {
     label: '接待层',
     short: '接待',
     code: 'b',
-    color: 'var(--accent)',
+    color: 'var(--chart-1)',
     icon: '🛎️',
     initials: '待',
   },
@@ -69,7 +71,7 @@ const IDENTITY_BY_LAYER: Record<string, RoleLayerIdentity> = {
     label: '规划层',
     short: '规划',
     code: 'c',
-    color: 'var(--chart-7)',
+    color: 'var(--chart-2)',
     icon: '🗺️',
     initials: '划',
   },
@@ -77,7 +79,7 @@ const IDENTITY_BY_LAYER: Record<string, RoleLayerIdentity> = {
     label: '管控层',
     short: '管控',
     code: 'd',
-    color: 'var(--chart-5)',
+    color: 'var(--chart-3)',
     icon: '🎛️',
     initials: '控',
   },
@@ -85,7 +87,7 @@ const IDENTITY_BY_LAYER: Record<string, RoleLayerIdentity> = {
     label: '执行层',
     short: '执行',
     code: 'e',
-    color: 'var(--success)',
+    color: 'var(--chart-5)',
     icon: '⚡',
     initials: '行',
   },
@@ -94,7 +96,7 @@ const IDENTITY_BY_LAYER: Record<string, RoleLayerIdentity> = {
     label: '测试层',
     short: '测试',
     code: 'f',
-    color: 'var(--aux)',
+    color: 'var(--chart-8)',
     icon: '🧪',
     initials: '测',
   },
@@ -102,8 +104,6 @@ const IDENTITY_BY_LAYER: Record<string, RoleLayerIdentity> = {
     label: '评审层',
     short: '评审',
     code: 'g',
-    // 用 chart-4（暖玫红）与 PM2 的紫色、执行层的薄荷绿区分；warning 在部分主题里
-    // 与 contrast 同色（紫色），放在评审层会和 PM2 撞色。
     color: 'var(--chart-4)',
     icon: '🔍',
     initials: '评',

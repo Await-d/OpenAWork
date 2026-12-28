@@ -1,5 +1,6 @@
 import { createRef } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { HandoffEventRow } from './handoff-event-row.js';
 import { act, cleanup, fireEvent, render } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -293,6 +294,46 @@ describe('ChatMessageGroupList', () => {
     expect(markup).toContain('失败');
     expect(markup).toContain('T005 任务标题不符合「[文件/模块路径] 动作 - 预期结果」格式');
     expect(markup).toContain('data-handoff-state="failed"');
+  });
+
+  it('交接事件行按目标层配色，失败态仍用危险色', () => {
+    const executorMarkup = renderToStaticMarkup(
+      <HandoffEventRow
+        event={{
+          id: 'h-exec',
+          fromLabel: '管控层',
+          toLabel: '执行层',
+          toLayerColor: 'var(--chart-5)',
+          state: 'completed',
+          summary: '派发执行任务',
+          failureReason: null,
+        }}
+      />,
+    );
+    expect(executorMarkup).toContain(
+      'border-color:color-mix(in srgb, var(--chart-5) 24%, transparent)',
+    );
+    expect(executorMarkup).toContain(
+      'background:color-mix(in srgb, var(--chart-5) 6%, transparent)',
+    );
+    // 状态文案仍按状态着色，不丢失「已完成」语义
+    expect(executorMarkup).toContain('color:var(--success)');
+
+    const failedMarkup = renderToStaticMarkup(
+      <HandoffEventRow
+        event={{
+          id: 'h-fail',
+          fromLabel: '管控层',
+          toLabel: '评审层',
+          toLayerColor: 'var(--chart-4)',
+          state: 'failed',
+          summary: null,
+          failureReason: '生成超时',
+        }}
+      />,
+    );
+    expect(failedMarkup).toContain('var(--danger)');
+    expect(failedMarkup).toContain('失败');
   });
 
   it('子代理通知正文按 Markdown 渲染（加粗标记不再裸露）', () => {

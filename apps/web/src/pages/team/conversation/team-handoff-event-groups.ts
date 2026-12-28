@@ -53,6 +53,7 @@ export function buildTeamHandoffEventGroups(
           id: handoff.id,
           fromLabel: getRoleLayerIdentity(handoff.fromRoleLayer).label,
           toLabel: getRoleLayerIdentity(handoff.toRoleLayer).label,
+          toLayerColor: getRoleLayerIdentity(handoff.toRoleLayer).color,
           state: handoff.state,
           summary: friendlySummary,
           failureReason:

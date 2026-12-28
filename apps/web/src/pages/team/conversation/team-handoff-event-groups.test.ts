@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { HandoffEntry, LayerNode } from '../../../stores/team/team-events.js';
+import { getRoleLayerIdentity } from '../runtime/data/role-layer-identity.js';
 import {
   buildTeamHandoffEventGroups,
   DEFAULT_HANDOFF_EVENT_LIMIT,
@@ -69,6 +70,7 @@ describe('buildTeamHandoffEventGroups', () => {
       sessionId: 'root',
     });
     expect(group?.event.summary).toBe('实现文章保存事务化与失败整体回滚');
+    expect(group?.event.toLayerColor).toBe(getRoleLayerIdentity('executor').color);
   });
 
   it('失败 handoff 的人性化失败原因；无 startedAt 时 createdAt 回落 updatedAt', () => {

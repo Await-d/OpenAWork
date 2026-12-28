@@ -10,6 +10,8 @@ export interface ChatHandoffEvent {
   state: ChatHandoffEventState;
   summary: string | null;
   failureReason: string | null;
+  /** 目标层主配色（CSS 变量）；有值时整行按层级区分，失败仍保留危险色。 */
+  toLayerColor?: string | null;
 }
 
 const STATE_LABEL: Record<ChatHandoffEventState, string> = {
@@ -90,7 +92,8 @@ const DETAIL_STYLE: CSSProperties = {
 };
 
 export function HandoffEventRow({ event }: { event: ChatHandoffEvent }): ReactElement {
-  const color = STATE_COLOR[event.state] ?? 'var(--fg-muted)';
+  const statusColor = STATE_COLOR[event.state] ?? 'var(--fg-muted)';
+  const color = event.state === 'failed' ? statusColor : (event.toLayerColor ?? statusColor);
   const label = STATE_LABEL[event.state] ?? event.state;
   const detail =
     event.state === 'failed'
@@ -114,7 +117,7 @@ export function HandoffEventRow({ event }: { event: ChatHandoffEvent }): ReactEl
         <strong style={TITLE_STYLE}>
           {event.fromLabel} → {event.toLabel}
         </strong>
-        <span style={{ ...STATE_STYLE, color }}>{label}</span>
+        <span style={{ ...STATE_STYLE, color: statusColor }}>{label}</span>
         {detail ? (
           <span
             title={detail}

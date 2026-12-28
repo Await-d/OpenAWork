@@ -40,6 +40,10 @@ describe('getRoleLayerIdentity', () => {
     const layers = ['reception', 'pm1', 'pm2', 'executor', 'tester', 'reviewer'];
     const colors = layers.map((layer) => getRoleLayerIdentity(layer).color);
     expect(new Set(colors).size).toBe(layers.length);
+    // chart token 在各主题内互不重复，避免语义色在部分主题里撞成同色。
+    for (const color of colors) {
+      expect(color).toMatch(/^var\(--chart-\d+\)$/);
+    }
     expect(getRoleLayerIdentity('reviewer').color).toBe('var(--chart-4)');
   });
 
