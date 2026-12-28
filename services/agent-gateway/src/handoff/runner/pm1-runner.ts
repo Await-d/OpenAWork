@@ -693,6 +693,7 @@ async function runPm1(input: Parameters<HandoffTaskRunner>[0]): Promise<void> {
   const escalationRound =
     typeof payload?.['escalationRound'] === 'number' ? payload['escalationRound'] : 0;
   const reuseWorkspaceArtifacts = payload?.['reuseWorkspaceArtifacts'] === true;
+  const executionFastPath = payload?.['executionFastPath'] === true;
   const approvedPlan =
     typeof payload?.['approvedPlan'] === 'string' && payload['approvedPlan'].trim().length > 0
       ? payload['approvedPlan'].trim()
@@ -974,6 +975,9 @@ async function runPm1(input: Parameters<HandoffTaskRunner>[0]): Promise<void> {
       ].join('\n')
     : null;
 
+  // 本轮规划内记住已成功使用过的输出预算：spec 用过 16384 后，plan/tasks 与
+  // 格式修正轮直接从这里起步，不再每次都从 8192 截断重试。
+  let planningOutputBudgetFloor = 8192;
   const callLlm = async (systemPrompt: string, userMessage: string): Promise<string> => {
     input.signal.throwIfAborted();
     let systemWithExtras = systemPrompt;
@@ -990,36 +994,44 @@ async function runPm1(input: Parameters<HandoffTaskRunner>[0]): Promise<void> {
       instructionPrefix,
       prompt: systemWithExtras,
     });
-    return requestPlanningCompletion({
-      apiBaseUrl: llmConfig.apiBaseUrl,
-      apiKey: llmConfig.apiKey,
-      model: llmConfig.model,
-      ...(llmConfig.providerType ? { providerType: llmConfig.providerType } : {}),
-      ...(llmConfig.upstreamProtocol ? { upstreamProtocol: llmConfig.upstreamProtocol } : {}),
-      ...(llmConfig.openaiFastMode === true ? { openaiFastMode: true } : {}),
-      system: systemWithKnowledge,
-      prompt: userMessage,
-      ...(inputParts?.length ? { inputParts } : {}),
-      temperature: 0.3,
-      signal: input.signal,
-      usageContext: {
-        userId: input.handoff.userId,
-        sessionId: input.toSessionId,
-        layer: 'pm1',
-        ...(typeof llmConfig.inputPricePerMillion === 'number'
-          ? { inputPricePerMillion: llmConfig.inputPricePerMillion }
-          : {}),
-        ...(typeof llmConfig.outputPricePerMillion === 'number'
-          ? { outputPricePerMillion: llmConfig.outputPricePerMillion }
-          : {}),
-        ...(typeof llmConfig.cacheReadPricePerMillion === 'number'
-          ? { cacheReadPricePerMillion: llmConfig.cacheReadPricePerMillion }
-          : {}),
-        ...(typeof llmConfig.cacheWritePricePerMillion === 'number'
-          ? { cacheWritePricePerMillion: llmConfig.cacheWritePricePerMillion }
-          : {}),
+    return requestPlanningCompletion(
+      {
+        apiBaseUrl: llmConfig.apiBaseUrl,
+        apiKey: llmConfig.apiKey,
+        model: llmConfig.model,
+        ...(llmConfig.providerType ? { providerType: llmConfig.providerType } : {}),
+        ...(llmConfig.upstreamProtocol ? { upstreamProtocol: llmConfig.upstreamProtocol } : {}),
+        ...(llmConfig.openaiFastMode === true ? { openaiFastMode: true } : {}),
+        system: systemWithKnowledge,
+        prompt: userMessage,
+        ...(inputParts?.length ? { inputParts } : {}),
+        temperature: 0.3,
+        signal: input.signal,
+        usageContext: {
+          userId: input.handoff.userId,
+          sessionId: input.toSessionId,
+          layer: 'pm1',
+          ...(typeof llmConfig.inputPricePerMillion === 'number'
+            ? { inputPricePerMillion: llmConfig.inputPricePerMillion }
+            : {}),
+          ...(typeof llmConfig.outputPricePerMillion === 'number'
+            ? { outputPricePerMillion: llmConfig.outputPricePerMillion }
+            : {}),
+          ...(typeof llmConfig.cacheReadPricePerMillion === 'number'
+            ? { cacheReadPricePerMillion: llmConfig.cacheReadPricePerMillion }
+            : {}),
+          ...(typeof llmConfig.cacheWritePricePerMillion === 'number'
+            ? { cacheWritePricePerMillion: llmConfig.cacheWritePricePerMillion }
+            : {}),
+        },
       },
-    });
+      {
+        minMaxOutputTokens: planningOutputBudgetFloor,
+        onBudgetSuccess: (maxOutputTokens) => {
+          planningOutputBudgetFloor = Math.max(planningOutputBudgetFloor, maxOutputTokens);
+        },
+      },
+    );
   };
 
   // 从实际工作目录收集有界只读证据，覆盖目录、项目约定与构建测试脚本。
@@ -1106,5 +1118,6 @@ async function runPm1(input: Parameters<HandoffTaskRunner>[0]): Promise<void> {
     ...(taskStatusSummary ? { taskStatusSummary } : {}),
     ...(projectContext ? { projectContext } : {}),
     ...(qualityFeedback ? { qualityFeedback } : {}),
+    ...(executionFastPath ? { executionFastPath: true } : {}),
   });
 }

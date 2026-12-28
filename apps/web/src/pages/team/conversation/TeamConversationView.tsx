@@ -141,6 +141,7 @@ import {
 import { TeamConversationViewTopBar } from './team-conversation-view-top-bar.js';
 import { TEAM_CONVERSATION_COLUMN_MAX_WIDTH } from './team-conversation-column.js';
 import { ClarificationsPanel } from '../runtime/tabs/tasks/ClarificationsPanel.js';
+import { notifySessionExternalActivity } from './session-external-activity.js';
 
 export interface TeamConversationViewProps {
   /** 要渲染的 team session id。 */
@@ -232,6 +233,12 @@ export interface TeamConversationViewProps {
    */
   snapshotPolling?: boolean;
   /**
+   * 是否由本实例写入全局工作区读取身份（readIdentity）。
+   * 用于在主对话内部再挂载只读子对话的嵌入实例：全局读取身份必须始终由
+   * 主会话拥有，否则子会话挂载/卸载会把主会话身份覆盖成子会话或直接清空。
+   */
+  manageReadIdentity?: boolean;
+  /**
    * 多层级消息派生结果回调（画布视图用）：把当前会话树（主会话 + 子会话）
    * 的 `LayerMessages[]` 上报给外层，供画布层级卡片展示各层真实消息；
    * 仅在内容签名变化时触发，不传时零副作用。
@@ -299,6 +306,7 @@ export function TeamConversationView({
   hideViewModeToggle = false,
   conversationRunStateActions,
   snapshotPolling = true,
+  manageReadIdentity = true,
   onLayerMessagesChange,
 }: TeamConversationViewProps) {
   const token = useAuthStore((s) => s.accessToken);
@@ -466,6 +474,7 @@ export function TeamConversationView({
   const setReadIdentity = useUIStateStore((s) => s.setReadIdentity);
   const clearReadIdentity = useUIStateStore((s) => s.clearReadIdentity);
   useEffect(() => {
+    if (!manageReadIdentity) return;
     setReadIdentity({
       sessionId,
       sshConnectionId: mentionSshConnectionId,
@@ -474,14 +483,20 @@ export function TeamConversationView({
       workspaceRoot: mentionWorkspaceDirectory,
       remote: Boolean(mentionSshConnectionId),
     });
-  }, [sessionId, mentionSshConnectionId, mentionWorkspaceDirectory, setReadIdentity]);
+  }, [
+    sessionId,
+    mentionSshConnectionId,
+    mentionWorkspaceDirectory,
+    manageReadIdentity,
+    setReadIdentity,
+  ]);
 
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    if (!manageReadIdentity) return undefined;
+    return () => {
       clearReadIdentity();
-    },
-    [clearReadIdentity],
-  );
+    };
+  }, [clearReadIdentity, manageReadIdentity]);
 
   // Multi-select state（共享 atom）。
   const multiSelect = useMessageMultiSelect();
@@ -947,6 +962,13 @@ export function TeamConversationView({
     selectedDetailSessionId && activeChildSessionIds.includes(selectedDetailSessionId)
       ? selectedDetailSessionId
       : (activeChildSessionIds[0] ?? null);
+  useEffect(() => {
+    if (!detailSessionId) return;
+    // 左侧详情是只读嵌入视图（snapshotPolling=false）：主视图收到子会话活动
+    // （消息增量 / 节点状态变化）时通知它按节流节奏刷新，而不是再开一份定时轮询。
+    notifySessionExternalActivity(detailSessionId);
+  }, [detailSessionId, layerNodes, state.childSessions]);
+
   const activeChildStream = showActiveChildStream ? (
     <TeamActiveChildStream
       childSessions={state.childSessions}
@@ -962,7 +984,10 @@ export function TeamConversationView({
       <ClarificationsPanel sessionScope={clarificationScope} pendingOnly />
     ) : null;
   const canUseLeftRail = !readOnly && !compact && !soloMode;
-  const showLeftRail = canUseLeftRail && leftRailWidth > 0;
+  const hasLeftRailContent = Boolean(
+    fixedAfterMessages || activeChildStream || detailSessionId || clarificationPanel,
+  );
+  const showLeftRail = canUseLeftRail && leftRailWidth > 0 && hasLeftRailContent;
   const leftRail = showLeftRail ? (
     <>
       {fixedAfterMessages}
@@ -980,6 +1005,8 @@ export function TeamConversationView({
             readOnly
             soloMode
             topBar={null}
+            snapshotPolling={false}
+            manageReadIdentity={false}
           />
         </div>
       ) : null}

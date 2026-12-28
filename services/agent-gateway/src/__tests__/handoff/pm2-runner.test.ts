@@ -621,7 +621,13 @@ describe('createPm2Runner', () => {
       try {
         for (const [phase, content] of [
           ['spec', buildValidSpec()],
-          ['plan', buildValidPlan()],
+          [
+            'plan',
+            buildValidPlan().replace(
+              '| 并行流 (parallel_streams) | 0 |',
+              `| 并行流 (parallel_streams) | ${count} |`,
+            ),
+          ],
           [
             'tasks',
             buildValidTasks(

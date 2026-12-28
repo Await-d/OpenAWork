@@ -135,6 +135,34 @@ export function shouldAdoptWorkspaceArtifactsForIntent(
   return options.resume === true ? true : isTaskExecutionCommandIntent(userIntent);
 }
 
+const DIRECT_EXECUTION_QUESTION_PATTERN =
+  /[?？]|为什么|为何|怎么|如何|是否|能不能|可不可以|\bhow\b|\bwhy\b/i;
+const DIRECT_EXECUTION_DEV_PATTERN =
+  /(讨论|方案|设计|分析|排查|脚本|重构|优化|修复|编写|开发|新增|添加|改造|升级|实现.*(功能|接口|页面|模块))/i;
+const DIRECT_EXECUTION_OPERATION_PATTERNS: readonly RegExp[] = [
+  /\b(?:docker|docker-compose|compose)\b.*\b(?:up|build|start|stop|restart|down|deploy)\b/i,
+  /(?:本地|本机|docker|容器|compose).{0,12}(?:部署|启动|运行|重启|拉起|起服务)/i,
+  /(?:部署|启动|运行|重启|拉起|起服务).{0,12}(?:本地|本机|docker|容器|compose)/i,
+  /^(?:请|帮我|帮忙)?(?:部署|启动|运行|重启|重新部署|重新启动)(?:一下)?(?:这个|当前|本地|本机)?(?:项目|服务|应用|站点|容器)?$/i,
+];
+
+/**
+ * 是否为「直接执行型操作」需求（本地部署 / 启动 / 重启 / compose up 等）。
+ *
+ * 命中后 PM1 走轻量直达路径：用确定性模板生成合规的 spec/plan/tasks，
+ * 跳过三段 LLM 规划，直接交给 PM2 → executor 执行。
+ *
+ * 规则刻意保守：排除提问 / 讨论 / 研发改造类需求，避免把
+ * 「为什么没部署」「实现部署脚本」误判成执行命令。
+ */
+export function isDirectExecutionOperationIntent(userIntent: string): boolean {
+  const trimmed = userIntent.trim();
+  if (trimmed.length === 0) return false;
+  if (DIRECT_EXECUTION_QUESTION_PATTERN.test(trimmed)) return false;
+  if (DIRECT_EXECUTION_DEV_PATTERN.test(trimmed)) return false;
+  return DIRECT_EXECUTION_OPERATION_PATTERNS.some((pattern) => pattern.test(trimmed));
+}
+
 const LIGHT_PATTERNS: readonly RoutePattern[] = [
   [
     /^(请(?:帮我)?|帮我)?(了解|熟悉|概览|查看|看一下|看看|阅读|读一下|浏览|查阅|查询|检索|搜索|查一下|找一下|解释|解释一下|介绍|介绍一下|说明|说明一下|什么是|为何|为什么|怎么|如何|对比|比较|区别|分析|评估)(?=.{2,})/i,

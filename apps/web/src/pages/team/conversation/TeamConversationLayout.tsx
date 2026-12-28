@@ -405,6 +405,9 @@ const LEFT_RAIL_STYLE: CSSProperties = {
   // 不用 overflow 裁剪：工作流画布浮层从画布向下展开，需要盖过侧栏边界；
   // 待澄清面板自身在侧栏内限高滚动（见 TeamConversationView）。
   overflow: 'visible',
+  // 容器本身不拦截指针；只有真实渲染出的侧栏内容接收事件，避免空侧栏
+  // 覆盖左侧留白后吞掉滚轮 / 点击。
+  pointerEvents: 'none',
   boxSizing: 'border-box',
 };
 

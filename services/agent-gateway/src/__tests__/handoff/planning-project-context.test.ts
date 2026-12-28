@@ -89,6 +89,20 @@ describe('规划项目证据', () => {
     }
   });
 
+  it('单个 .agentdocs 文件超过字节上限时明确标记已截断', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'planning-agentdocs-file-limit-'));
+    try {
+      await mkdir(join(root, '.agentdocs'), { recursive: true });
+      await writeFile(join(root, '.agentdocs', 'index.md'), `index-prefix ${'x'.repeat(7000)}`);
+      const context = await collectAgentdocsPlanningContext(root);
+      expect(context).toContain('index-prefix');
+      expect(context).toContain('已截断');
+      expect(context.length).toBeLessThan(7000);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('调查阶段失败时保留已采集的项目目录/配置证据，只有没采集到才说目录不可读', () => {
     const collected = '项目根目录：/home/await/project/blog\ncrates/\nCargo.toml';
     const preserved = formatPlanningProjectInvestigationFailure({

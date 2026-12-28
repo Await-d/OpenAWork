@@ -50,7 +50,9 @@ import type { InputImageContent } from '@openAwork/shared';
 import { buildUserInputContent } from '../../message/input-image-content.js';
 import {
   hasPlanChangeIntent,
+  isDirectExecutionOperationIntent,
   isResumeCommandIntent,
+  isTaskExecutionCommandIntent,
   routeByRules,
   routeByLlm,
   shouldAdoptWorkspaceArtifactsForIntent,
@@ -105,6 +107,12 @@ export const INTERACTION_AGENT_PROMPT_TEMPLATE = (
 - 默认替用户补全合理的默认假设，让团队能直接开工，不要把可自行判断的细节留成开放问题。
 - 对能从常识 / 行业惯例 / 项目上下文推断的点（技术选型、命名、范围边界等），直接在改写结果里写明「假设：……」，不要作为待澄清项抛回。
 - 只有当核心目标本身缺失或自相矛盾、无任何合理默认值时，才在改写结果里点出唯一一个真正需要用户确认的关键点。
+
+【保持原始目标（强约束）】
+- 保留用户原始需求中的动作词与最终目标（如部署 / 启动 / 构建 / 修复 / 删除等）；不得把「部署 / 运行」改写成补文档、补证据、写门禁脚本、做取证等旁支工作。
+- 「改写结果」的 In scope 必须包含直接完成用户原始动作的执行步骤与可观察结果（例如容器/服务实际运行、端口可访问、构建产物存在）；文档、证据归档、评审、校验只能作为附属验收项，不能替代核心目标。
+- 上下文中的工作区任务快照（.agentdocs/tasks.md）与对话历史只是背景材料：除非用户明确要求「继续 / 接着 / 恢复 / 执行现有任务」，或本次需求明确指向同一未完成事项，否则不得把历史任务清单写入 In scope，也不得写成「续接已有任务线」。
+- 用户给出明确的新执行目标时，按新目标独立规划，不复用历史任务线的范围与验收标准。
 
 用户意图：${intent}${contextBlock}
 
@@ -1189,8 +1197,12 @@ async function runReceptionOrchestrationBody(
       !approvedPlan &&
       shouldAdoptWorkspaceArtifactsForIntent(input.userIntent) &&
       workspacePlanningArtifactsReady(workspaceSnapshot);
+    // 只有明确要续接/执行现有任务时才把旧任务清单注入改写 prompt；
+    // 新执行目标（如「部署到本地 Docker」）不能被工作区历史任务线劫持。
+    const isContinuationIntent =
+      isTaskExecutionCommandIntent(input.userIntent) || isResumeCommandIntent(input.userIntent);
     const workspaceTaskContext =
-      workspaceSnapshot && !hasPlanChangeIntent(input.userIntent)
+      workspaceSnapshot && !hasPlanChangeIntent(input.userIntent) && isContinuationIntent
         ? formatWorkspaceTaskSnapshotForPrompt(workspaceSnapshot)
         : null;
     const contextParts = [
@@ -1272,6 +1284,10 @@ async function runReceptionOrchestrationBody(
     receptionSessionId: input.receptionSessionId,
     clientRequestId: streamClientRequestId,
   });
+  // 执行型操作（本地 docker 部署 / 启动 / 重启等）走轻量直达路径：
+  // PM1 用确定性模板生成最小合规产物并交给 PM2 派发，不再让需求卡在三段
+  // LLM 规划与格式校验上。方案审批后的落地仍走完整规划路径。
+  const executionFastPath = !approvedPlan && isDirectExecutionOperationIntent(input.userIntent);
   const handoff = createHandoff({
     userId: input.userId,
     fromSessionId: input.receptionSessionId,
@@ -1289,6 +1305,7 @@ async function runReceptionOrchestrationBody(
       // 方案审批通过后，把用户批准的方案原文一并交给 PM1，作为生成
       // spec / plan / tasks 的权威依据（避免改写摘要丢失方案细节）。
       ...(approvedPlan ? { approvedPlan } : {}),
+      ...(executionFastPath ? { executionFastPath: true } : {}),
       // T-18：本次编排深度随任务落库，任务面板与事后复盘都能看到「为什么走了完整流程」。
       ...(resolvedDepth ? { orchestrationDepth: resolvedDepth } : {}),
       ...(input.grillConfirmation ? { grillConfirmation: input.grillConfirmation } : {}),

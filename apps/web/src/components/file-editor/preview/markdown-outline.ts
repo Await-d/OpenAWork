@@ -1,7 +1,7 @@
 /**
  * 从 Markdown 原文中提取标题大纲。
  *
- * 只做行级解析：跳过 frontmatter 与围栏代码块（``` / ~~~），支持 ATX
+ * 只做行级解析：跳过 frontmatter、围栏代码块（``` / ~~~）与 HTML 注释/块，支持 ATX
  * （`# 标题`）与 Setext（`标题` + `===` / `---`）两种写法，标题文本会剥离
  * 常见的行内标记（链接、图片、强调、行内代码、HTML 标签）。
  *
@@ -68,11 +68,20 @@ const ATX_HEADING = /^ {0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*$/;
 const SETEXT_UNDERLINE = /^ {0,3}(=+|-+)[ \t]*$/;
 const THEMATIC_BREAK = /^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/;
 const SETEXT_BLOCK_MARKER = /^ {0,3}(>|[-+*]\s|\d+[.)]\s|\||<)/;
+const HTML_COMMENT_START = /^ {0,3}<!--/;
+const HTML_RAW_TAG_START = /^ {0,3}<(script|pre|style|textarea)(?:\s|>|$)/i;
+const HTML_BLOCK_TAG_START =
+  /^ {0,3}<\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?:\s|\/?>|$)/i;
+const HTML_COMPLETE_TAG_LINE =
+  /^ {0,3}(?:<[A-Za-z][A-Za-z0-9-]*(?:\s+[^<>]*?)?\/?>|<\/[A-Za-z][A-Za-z0-9-]*\s*>)[ \t]*$/;
 
 export function extractMarkdownHeadings(content: string): MarkdownOutlineHeading[] {
   const lines = content.replace(/\r\n?/g, '\n').split('\n');
   const headings: MarkdownOutlineHeading[] = [];
   let fence: { char: string; length: number } | null = null;
+  let inHtmlComment = false;
+  let inHtmlBlock = false;
+  let htmlRawEndTag: string | null = null;
 
   for (let i = findFrontmatterEnd(lines); i < lines.length; i++) {
     const line = lines[i] ?? '';
@@ -90,6 +99,34 @@ export function extractMarkdownHeadings(content: string): MarkdownOutlineHeading
       }
     }
     if (fence !== null) continue;
+
+    if (inHtmlComment) {
+      if (line.includes('-->')) inHtmlComment = false;
+      continue;
+    }
+    if (htmlRawEndTag) {
+      if (line.toLowerCase().includes(htmlRawEndTag)) htmlRawEndTag = null;
+      continue;
+    }
+    if (inHtmlBlock) {
+      if (line.trim() === '') inHtmlBlock = false;
+      continue;
+    }
+    if (HTML_COMMENT_START.test(line)) {
+      if (!line.includes('-->', line.indexOf('<!--') + 4)) inHtmlComment = true;
+      continue;
+    }
+    const rawTagMatch = HTML_RAW_TAG_START.exec(line);
+    if (rawTagMatch) {
+      const tag = (rawTagMatch[1] ?? '').toLowerCase();
+      const closing = `</${tag}>`;
+      if (!line.toLowerCase().includes(closing)) htmlRawEndTag = closing;
+      continue;
+    }
+    if (HTML_BLOCK_TAG_START.test(line) || HTML_COMPLETE_TAG_LINE.test(line)) {
+      inHtmlBlock = true;
+      continue;
+    }
 
     const atx = ATX_HEADING.exec(line);
     if (atx) {

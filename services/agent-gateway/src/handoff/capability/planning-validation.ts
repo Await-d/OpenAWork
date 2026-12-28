@@ -323,6 +323,43 @@ export function formatTaskGraphConcurrencyFeedback(tasks: readonly ParsedTaskLin
   ].join('');
 }
 
+function taskValidationPaths(task: ParsedTaskLine): string[] {
+  return task.ownedPaths.length > 0 ? task.ownedPaths : extractComparablePathsFromText(task.title);
+}
+
+function findSharedFileTaskOffenders(
+  tasks: readonly ParsedTaskLine[],
+): Array<{ taskId: string; shared: string[] }> {
+  const sharedByTaskId = new Map<string, string[]>();
+  for (const task of tasks) {
+    const shared = findSharedWorkspacePaths(taskValidationPaths(task));
+    if (shared.length > 0) {
+      sharedByTaskId.set(task.taskId, shared);
+    }
+  }
+  if (sharedByTaskId.size === 0) return [];
+  const offenderIds = new Set<string>();
+  for (const task of tasks) {
+    if (task.parallel && sharedByTaskId.has(task.taskId)) {
+      offenderIds.add(task.taskId);
+    }
+  }
+  // 真实派发图里未标 [P] 的任务也可能与其他任务同批就绪（例如收口任务漏写并行依赖）。
+  // 共享文件一旦与其它任务同批执行就会产生并发写入冲突，因此按批次再检查一次。
+  const stats = analyzeTaskGraphConcurrency(tasks);
+  for (const batch of stats.batches) {
+    if (batch.length < 2) continue;
+    for (const taskId of batch) {
+      if (sharedByTaskId.has(taskId)) {
+        offenderIds.add(taskId);
+      }
+    }
+  }
+  return tasks
+    .filter((task) => offenderIds.has(task.taskId))
+    .map((task) => ({ taskId: task.taskId, shared: sharedByTaskId.get(task.taskId) ?? [] }));
+}
+
 /** 根据校验失败规则生成任务清单的具体诊断（供 PM1 修复提示 / PM2 退回反馈复用）。 */
 export function describeTasksValidationFailure(
   content: string,
@@ -342,18 +379,12 @@ export function describeTasksValidationFailure(
     }
   }
   if (failed.includes('共享文件仅由收口任务负责')) {
-    const offenders = tasks
-      .filter((task) => task.parallel)
-      .map((task) => {
-        const paths =
-          task.ownedPaths.length > 0 ? task.ownedPaths : extractComparablePathsFromText(task.title);
-        const shared = findSharedWorkspacePaths(paths);
-        return shared.length > 0 ? `${task.taskId}（${shared.join('、')}）` : null;
-      })
-      .filter((entry): entry is string => entry !== null);
+    const offenders = findSharedFileTaskOffenders(tasks).map(
+      (entry) => `${entry.taskId}（${entry.shared.join('、')}）`,
+    );
     if (offenders.length > 0) {
       details.push(
-        `共享文件被 [P] 并行任务占用：${offenders.join('；')}；请移交最后的非并行集成收口任务统一修改`,
+        `共享文件被并行任务占用或与其它任务同批执行：${offenders.join('；')}；请移交最后的非并行集成收口任务统一修改，并让该任务显式依赖全部前置任务、单独成批执行`,
       );
     }
   }
@@ -390,12 +421,21 @@ export function checkPlanTaskParallelAlignment(input: {
   tasksContent: string;
 }): string | null {
   const declared = parsePlanParallelStreams(input.planContent);
-  if (declared === null || declared <= 0) return null;
+  if (declared === null) return null;
   const stats = analyzeTaskGraphConcurrency(parseAllTasks(input.tasksContent));
   if (stats.taskCount < 4) return null;
+  if (declared <= 0) {
+    return `tasks 与 plan 并行度不一致：plan 声明 parallel_streams=${declared}，但 ${stats.taskCount} 个任务要求至少 ${stats.requiredReadyBatch} 个任务同批就绪（tasks 当前最大同批就绪 ${stats.maxReadyBatch} 个）`;
+  }
   const required = Math.min(4, declared);
-  if (stats.maxReadyBatch >= required) return null;
-  return `tasks 与 plan 并行度不一致：plan 声明 parallel_streams=${declared}，但 tasks 最大同批就绪仅 ${stats.maxReadyBatch} 个（要求至少 ${required} 个）`;
+  if (stats.maxReadyBatch < required) {
+    return `tasks 与 plan 并行度不一致：plan 声明 parallel_streams=${declared}，但 tasks 最大同批就绪仅 ${stats.maxReadyBatch} 个（要求至少 ${required} 个）`;
+  }
+  const actual = Math.min(4, stats.maxReadyBatch);
+  if (declared < actual) {
+    return `tasks 与 plan 并行度不一致：plan 声明 parallel_streams=${declared}，但 tasks 最大同批就绪 ${stats.maxReadyBatch} 个（不得低报实际并行批次）`;
+  }
+  return null;
 }
 
 export const TASKS_VALIDATION_RULES: ValidationRule[] = [
@@ -488,18 +528,7 @@ export const TASKS_VALIDATION_RULES: ValidationRule[] = [
   },
   {
     name: '共享文件仅由收口任务负责',
-    check: (c) => {
-      const tasks = parseAllTasks(c);
-      return !tasks.some(
-        (task) =>
-          task.parallel &&
-          findSharedWorkspacePaths(
-            task.ownedPaths.length > 0
-              ? task.ownedPaths
-              : extractComparablePathsFromText(task.title),
-          ).length > 0,
-      );
-    },
+    check: (c) => findSharedFileTaskOffenders(parseAllTasks(c)).length === 0,
   },
   {
     name: '任务包含检查点',

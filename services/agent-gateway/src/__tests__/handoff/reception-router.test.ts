@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   hasPlanChangeIntent,
+  isDirectExecutionOperationIntent,
   isTaskExecutionCommandIntent,
   routeByRules,
   routeByLlm,
@@ -688,5 +689,29 @@ describe('reception-router — grill（高影响意图先拷问）', () => {
   it('grill 判定先于显式 orchestrate 模式', () => {
     const result = routeByRules('implement and refactor the entire system architecture');
     expect(result?.decision).toBe('grill');
+  });
+});
+
+describe('reception-router — 直接执行型操作识别', () => {
+  it.each([
+    '本地docker部署',
+    'docker部署',
+    '本地 docker 部署',
+    'docker compose up -d',
+    '重启服务',
+    '帮我部署这个项目到本地',
+  ])('直接执行操作 %j 判为 true', (intent) => {
+    expect(isDirectExecutionOperationIntent(intent)).toBe(true);
+  });
+
+  it.each([
+    '为什么我还在docker中没有看到部署的',
+    '实现部署脚本',
+    '讨论一下部署方案',
+    '修复部署流程中的 bug',
+    'docker 容器为什么没有启动？',
+    '优化一下部署配置',
+  ])('提问 / 研发改造 %j 判为 false', (intent) => {
+    expect(isDirectExecutionOperationIntent(intent)).toBe(false);
   });
 });

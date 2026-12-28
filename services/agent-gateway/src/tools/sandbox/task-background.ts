@@ -28,6 +28,7 @@ import {
   stopAnyInFlightStreamRequestForSession,
   stopInFlightStreamRequest,
 } from '../../routes/stream-cancellation.js';
+import { clearRequestArtifacts } from '../../routes/stream-persistence.js';
 import { publishSessionRunEvent } from '../../session/session-run-events.js';
 import { parseSessionMetadataJson } from '../../session/session-workspace-metadata.js';
 import {
@@ -45,6 +46,11 @@ import { isTaskCreatedSessionMetadata } from '../../task/subagent-limits.js';
 import { withTaskGraphMutex } from '../../task/task-graph-mutex.js';
 import { tryResolveTaskPendingInteractionWithParent } from '../../task/task-parent-auto-decision.js';
 import { extractLatestChildSessionSummary } from '../../task/task-result-extraction.js';
+import {
+  applyDelegatedTaskThinkingFallbackStep,
+  buildDelegatedTaskThinkingFallbackSteps,
+  isUnsupportedReasoningEffortError,
+} from '../../task/task-thinking-effort.js';
 import {
   buildTaskUpdateEvent,
   clearTimedOutChildSessionAttemptArtifacts,
@@ -71,6 +77,29 @@ import {
   type TaskBackgroundRunResult,
 } from './session-context.js';
 import { findTaskBySessionId, readTaskCategory } from './task-reference.js';
+
+/**
+ * 子代理首条消息已产生「进展」的 RunEvent 类型。
+ *
+ * 用来区分「首条消息刚发出就被上游拒绝」与「已经产出正文 / 调用工具后才失败」：
+ * 只有前者允许做思考等级回退重试；后者重试会重复输出或重复执行工具。
+ */
+const CHILD_MESSAGE_PROGRESS_EVENT_TYPES: ReadonlySet<RunEvent['type']> = new Set([
+  'text_delta',
+  'thinking_start',
+  'thinking_delta',
+  'thinking_end',
+  'tool_call_delta',
+  'tool_search',
+  'tool_result',
+  'tool_progress',
+  'permission_asked',
+  'question_asked',
+  'task_update',
+  'session_child',
+  'compaction',
+  'usage',
+]);
 
 function mapTaskStatusToUpdateStatus(
   status: string,
@@ -592,11 +621,58 @@ export async function runChildTaskSessionInBackground(input: {
     const { runSessionInBackground } = await import('../../routes/stream-runtime.js');
     let finalResult: TaskBackgroundRunResult | null = null;
 
-    for (let attempt = 0; attempt <= firstResponseRetryMaxRetries; attempt += 1) {
+    // 「新建子代理的首条消息」判定：进入执行前子会话还没有任何消息。
+    // 续跑 / 注入的既有子代理已有历史消息，不参与思考等级回退。
+    const isNewChildFirstMessage =
+      isTaskCreatedSessionMetadata(getSessionMetadata(input.childSessionId)) &&
+      listSessionMessages({ sessionId: input.childSessionId, userId: input.userId }).length === 0;
+    const thinkingFallbackSteps = isNewChildFirstMessage
+      ? buildDelegatedTaskThinkingFallbackSteps(
+          typeof input.requestData.reasoningEffort === 'string'
+            ? input.requestData.reasoningEffort
+            : undefined,
+        )
+      : [];
+    let thinkingFallbackStepIndex = 0;
+    let attemptRequestData: Record<string, unknown> = { ...input.requestData };
+    let timeoutRetriesUsed = 0;
+
+    const tryThinkingFallbackRetry = (failure: {
+      errorText: string;
+      sawAssistantProgress: boolean;
+    }): boolean => {
+      if (
+        !isNewChildFirstMessage ||
+        failure.sawAssistantProgress ||
+        requestClientRequestId === undefined ||
+        thinkingFallbackStepIndex >= thinkingFallbackSteps.length ||
+        !isUnsupportedReasoningEffortError(failure.errorText)
+      ) {
+        return false;
+      }
+      const step = thinkingFallbackSteps[thinkingFallbackStepIndex];
+      if (!step) return false;
+      thinkingFallbackStepIndex += 1;
+      clearRequestArtifacts({
+        clientRequestId: requestClientRequestId,
+        sessionId: input.childSessionId,
+        userId: input.userId,
+      });
+      attemptRequestData = applyDelegatedTaskThinkingFallbackStep(attemptRequestData, step);
+      logGatewayWarn(
+        `[task] 子代理首条消息因思考等级不支持报错，回退后重试（childSessionId=${input.childSessionId}，` +
+          `effort=${step.reasoningEffort ?? 'disabled'}，thinkingEnabled=${String(step.thinkingEnabled)}）：` +
+          `${failure.errorText.slice(0, 300)}`,
+      );
+      return true;
+    };
+
+    while (true) {
       if (!isCurrentDispatch() || getTaskJob(input.childSessionId)?.status !== 'running') return;
       let pendingInteraction = false;
       let firstActivityReceived = false;
       let firstActivityTimedOut = false;
+      let sawAssistantProgress = false;
       const firstResponseTimer = setTimeout(() => {
         firstActivityTimedOut = true;
         const stream = { sessionId: input.childSessionId, userId: input.userId };
@@ -618,10 +694,13 @@ export async function runChildTaskSessionInBackground(input: {
       try {
         const result = await runSessionInBackground({
           onStarted: markFirstActivityReceived,
-          requestData: input.requestData,
+          requestData: attemptRequestData,
           sessionId: input.childSessionId,
           userId: input.userId,
           writeChunk: (chunk: RunEvent) => {
+            if (CHILD_MESSAGE_PROGRESS_EVENT_TYPES.has(chunk.type)) {
+              sawAssistantProgress = true;
+            }
             if (
               isChildSessionFirstResponseEvent(chunk, firstActivityTimedOut, firstActivityReceived)
             ) {
@@ -651,7 +730,8 @@ export async function runChildTaskSessionInBackground(input: {
             userId: input.userId,
           });
 
-          if (attempt < firstResponseRetryMaxRetries) {
+          if (timeoutRetriesUsed < firstResponseRetryMaxRetries) {
+            timeoutRetriesUsed += 1;
             continue;
           }
 
@@ -659,9 +739,22 @@ export async function runChildTaskSessionInBackground(input: {
             pendingInteraction: false,
             reason: 'timeout',
             statusCode: 504,
-            summary: `子代理在 ${firstResponseTimeoutMs}ms 内未启动或返回可见活动，已重试 ${attempt} 次后停止。`,
+            summary: `子代理在 ${firstResponseTimeoutMs}ms 内未启动或返回可见活动，已重试 ${timeoutRetriesUsed} 次后停止。`,
           };
           break;
+        }
+
+        const resultErrorText = [result.errorDetail, result.errorSummary]
+          .filter((value): value is string => typeof value === 'string' && value.length > 0)
+          .join('\n');
+        if (
+          result.stopReason === 'error' &&
+          tryThinkingFallbackRetry({
+            errorText: resultErrorText,
+            sawAssistantProgress,
+          })
+        ) {
+          continue;
         }
 
         const statusCode =
@@ -690,7 +783,8 @@ export async function runChildTaskSessionInBackground(input: {
             userId: input.userId,
           });
 
-          if (attempt < firstResponseRetryMaxRetries) {
+          if (timeoutRetriesUsed < firstResponseRetryMaxRetries) {
+            timeoutRetriesUsed += 1;
             continue;
           }
 
@@ -698,15 +792,25 @@ export async function runChildTaskSessionInBackground(input: {
             pendingInteraction: false,
             reason: 'timeout',
             statusCode: 504,
-            summary: `子代理在 ${firstResponseTimeoutMs}ms 内未启动或返回可见活动，已重试 ${attempt} 次后停止。`,
+            summary: `子代理在 ${firstResponseTimeoutMs}ms 内未启动或返回可见活动，已重试 ${timeoutRetriesUsed} 次后停止。`,
           };
           break;
+        }
+
+        const errorMessage = error instanceof Error ? error.message : String(error);
+        if (
+          tryThinkingFallbackRetry({
+            errorText: errorMessage,
+            sawAssistantProgress,
+          })
+        ) {
+          continue;
         }
 
         finalResult = {
           pendingInteraction: false,
           statusCode: 500,
-          summary: error instanceof Error ? error.message : String(error),
+          summary: errorMessage,
         };
         break;
       }

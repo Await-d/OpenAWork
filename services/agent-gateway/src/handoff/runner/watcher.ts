@@ -108,6 +108,22 @@ function readHandoffTaskTitle(payload: unknown): string {
   return '任务';
 }
 
+/**
+ * 判断被重新 claim 的 handoff 是否能沿用上次的执行会话。
+ *
+ * 仅当 `to_session_id` 仍指向同一用户的现存会话时复用；正常失败重试
+ * （retryFailedHandoff）会把 `to_session_id` 置空，因此不会命中。
+ */
+function resolveRecoveredHandoffSession(record: HandoffRecord): string | null {
+  if (!record.toSessionId) return null;
+  const row = sqliteGet<{ id: string; user_id: string }>(
+    `SELECT id, user_id FROM sessions WHERE id = ? LIMIT 1`,
+    [record.toSessionId],
+  );
+  if (!row || row.user_id !== record.userId) return null;
+  return row.id;
+}
+
 function readCompletedHandoffSummary(handoffId: string): string | null {
   const row = sqliteGet<{ result_json: string | null }>(
     `SELECT result_json FROM handoff_records WHERE id = ? LIMIT 1`,
@@ -656,15 +672,23 @@ export class HandoffWatcher {
             childMetadataJson,
             rosterManifest,
           );
-          const { sessionId: toSessionId } = findOrCreateTeamRoleSession({
-            userId: record.userId,
-            roleLayer: record.toRoleLayer,
-            teamParentSessionId: record.fromSessionId,
-            handoffState: 'running',
-            personaKey: assignedMember?.personaKey,
-            displayName: assignedMember?.displayName ?? assignedMember?.id,
-            ...(childMetadataJson ? { metadataJson: childMetadataJson } : {}),
-          });
+          // 崩溃/重启恢复后同一个 handoff 重新 claim：沿用上次已绑定的子会话，
+          // 保留该会话此前产出的阶段产物（例如 PM1 已完成的 spec/plan），避免新建
+          // 会话从头重跑。正常失败重试（retryFailedHandoff）会先清空 to_session_id，
+          // 仍走新建会话路径。
+          const recoveredSessionId = resolveRecoveredHandoffSession(record);
+          const { sessionId: toSessionId } =
+            recoveredSessionId !== null
+              ? { sessionId: recoveredSessionId }
+              : findOrCreateTeamRoleSession({
+                  userId: record.userId,
+                  roleLayer: record.toRoleLayer,
+                  teamParentSessionId: record.fromSessionId,
+                  handoffState: 'running',
+                  personaKey: assignedMember?.personaKey,
+                  displayName: assignedMember?.displayName ?? assignedMember?.id,
+                  ...(childMetadataJson ? { metadataJson: childMetadataJson } : {}),
+                });
 
           const startOk = startHandoff({
             handoffId: record.id,
@@ -1520,25 +1544,39 @@ export class HandoffWatcher {
                     /* ignore */
                   }
                 }
-                // 如果 result_json 为空（PM1 在写 result_json 之前就失败了），
-                // 从 artifacts 表直接读 spec/plan/tasks artifact id
-                if (!resultJson) {
-                  const specRow = sqliteGet<{ id: string }>(
-                    `SELECT id FROM artifacts WHERE session_id = ? AND phase = 'spec' ORDER BY updated_at DESC LIMIT 1`,
-                    [input.toSessionId],
-                  );
-                  const planRow = sqliteGet<{ id: string }>(
-                    `SELECT id FROM artifacts WHERE session_id = ? AND phase = 'plan' ORDER BY updated_at DESC LIMIT 1`,
-                    [input.toSessionId],
-                  );
-                  const tasksRow = sqliteGet<{ id: string }>(
-                    `SELECT id FROM artifacts WHERE session_id = ? AND phase = 'tasks' ORDER BY updated_at DESC LIMIT 1`,
-                    [input.toSessionId],
-                  );
+                // 如果 result_json 为空，或只有阶段续跑用的 partialArtifacts（PM1 在写
+                // 最终 result_json 之前就失败了），从 artifacts 表补齐缺失的产物 ID。
+                const missingSpec = !resultJson || typeof resultJson['specArtifactId'] !== 'string';
+                const missingPlan = !resultJson || typeof resultJson['planArtifactId'] !== 'string';
+                const missingTasks =
+                  !resultJson || typeof resultJson['tasksArtifactId'] !== 'string';
+                if (missingSpec || missingPlan || missingTasks) {
+                  if (missingSpec) {
+                    const specRow = sqliteGet<{ id: string }>(
+                      `SELECT id FROM artifacts WHERE session_id = ? AND phase = 'spec' ORDER BY updated_at DESC LIMIT 1`,
+                      [input.toSessionId],
+                    );
+                    resultJson = { ...(resultJson ?? {}) };
+                    if (specRow?.id) resultJson['specArtifactId'] = specRow.id;
+                  }
+                  if (missingPlan) {
+                    const planRow = sqliteGet<{ id: string }>(
+                      `SELECT id FROM artifacts WHERE session_id = ? AND phase = 'plan' ORDER BY updated_at DESC LIMIT 1`,
+                      [input.toSessionId],
+                    );
+                    resultJson = { ...(resultJson ?? {}) };
+                    if (planRow?.id) resultJson['planArtifactId'] = planRow.id;
+                  }
+                  if (missingTasks) {
+                    const tasksRow = sqliteGet<{ id: string }>(
+                      `SELECT id FROM artifacts WHERE session_id = ? AND phase = 'tasks' ORDER BY updated_at DESC LIMIT 1`,
+                      [input.toSessionId],
+                    );
+                    resultJson = { ...(resultJson ?? {}) };
+                    if (tasksRow?.id) resultJson['tasksArtifactId'] = tasksRow.id;
+                  }
                   resultJson = {
-                    ...(specRow?.id ? { specArtifactId: specRow.id } : {}),
-                    ...(planRow?.id ? { planArtifactId: planRow.id } : {}),
-                    ...(tasksRow?.id ? { tasksArtifactId: tasksRow.id } : {}),
+                    ...(resultJson ?? {}),
                     degraded: true,
                     degradationReason: reason,
                   };

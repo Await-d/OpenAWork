@@ -1575,6 +1575,12 @@
 
 /* ── 宽屏左侧运行侧栏（工作流画布 / 实时执行流 / 待澄清）────────────── */
 /* 侧栏只占消息列左侧留白；画布卡片撑满侧栏，节点在窄侧栏里自动折行。 */
+.team-conversation-left-rail {
+  pointer-events: none;
+}
+.team-conversation-left-rail > * {
+  pointer-events: auto;
+}
 .team-conversation-left-rail .team-wf-root {
   width: 100%;
   max-width: none;

@@ -8,7 +8,7 @@
  *   - 成功路径下不易在单元测试覆盖（需要 mock LLM HTTP），但可以验证基础守卫
  */
 
-import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import type { HandleStreamResult } from '../../routes/stream-types.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1101,6 +1101,110 @@ describe('orchestrateReceptionInput', () => {
     expect(rewritePrompt).toContain('workspace-knowledge:reception');
     expect(rewritePrompt).toContain('接待层改写模型必须使用的工作区知识。');
     expect(rewritePrompt).not.toContain('PM1 专用知识不应进入接待层改写模型。');
+  }, 10_000);
+
+  it('直接执行型需求（本地 docker 部署）在 handoff payload 标记 executionFastPath', async () => {
+    process.env['AI_API_BASE_URL'] = 'https://example.test/v1';
+    process.env['AI_API_KEY'] = 'sk-test';
+    process.env['AI_DEFAULT_MODEL'] = 'gpt-test';
+
+    const result = await orchestrator.orchestrateReceptionInput({
+      userId: USER_ID,
+      receptionSessionId: SESSION_ID,
+      userIntent: '本地docker部署',
+      teamWorkspaceId: TEAM_WORKSPACE_ID,
+      persistUserMessage: false,
+      persistAckMessage: false,
+      autoRunInit: false,
+    });
+
+    expect(result.triggered).toBe(true);
+    const handoffs = listHandoffsFor(SESSION_ID);
+    expect(handoffs).toHaveLength(1);
+    const payload = readHandoffPayload(handoffs[0]!.id);
+    expect(payload['executionFastPath']).toBe(true);
+  }, 10_000);
+
+  it('新执行目标的意图改写不注入工作区旧任务线，避免被历史任务清单劫持', async () => {
+    process.env['AI_API_BASE_URL'] = 'https://example.test/v1';
+    process.env['AI_API_KEY'] = 'sk-test';
+    process.env['AI_DEFAULT_MODEL'] = 'gpt-test';
+
+    const root = mkdtempSync(join(tmpdir(), 'openawork-orch-old-line-'));
+    workspaceRoots.push(root);
+    const docsDir = join(root, '.agentdocs');
+    mkdirSync(docsDir, { recursive: true });
+    writeFileSync(
+      join(docsDir, 'tasks.md'),
+      [
+        '# 任务清单',
+        '- [ ] T001 [KIND:build] [SURFACE:backend] [scripts/deploy-gate.sh] 补齐旧任务线门禁脚本 - 通过',
+        '- [ ] T002 [KIND:verify] [SURFACE:workflow] [docs/verification/x.md] 归档旧任务线证据 - 通过',
+      ].join('\n'),
+    );
+    dbModule.sqliteRun(`UPDATE sessions SET metadata_json = ? WHERE id = ?`, [
+      JSON.stringify({ teamWorkspaceId: TEAM_WORKSPACE_ID, workingDirectory: root }),
+      SESSION_ID,
+    ]);
+
+    const result = await orchestrator.orchestrateReceptionInput({
+      userId: USER_ID,
+      receptionSessionId: SESSION_ID,
+      userIntent: '部署到本地 Docker',
+      teamWorkspaceId: TEAM_WORKSPACE_ID,
+      persistUserMessage: false,
+      persistAckMessage: false,
+      autoRunInit: false,
+    });
+
+    expect(result.triggered).toBe(true);
+    const prompts = llmCompletion.mock.calls.map((call) => call[0].prompt);
+    const rewritePrompt = prompts.find((prompt) => prompt.includes('团队协作交互代理'));
+    expect(rewritePrompt).toBeTruthy();
+    expect(rewritePrompt).not.toContain('工作区任务自动识别结果');
+    expect(rewritePrompt).not.toContain('补齐旧任务线门禁脚本');
+    expect(rewritePrompt).toContain('保持原始目标（强约束）');
+    expect(rewritePrompt).toContain('不得把「部署 / 运行」改写成补文档');
+    expect(rewritePrompt).toContain('不复用历史任务线的范围与验收标准');
+  }, 10_000);
+
+  it('明确执行现有任务时仍把工作区任务快照注入改写 prompt', async () => {
+    process.env['AI_API_BASE_URL'] = 'https://example.test/v1';
+    process.env['AI_API_KEY'] = 'sk-test';
+    process.env['AI_DEFAULT_MODEL'] = 'gpt-test';
+
+    const root = mkdtempSync(join(tmpdir(), 'openawork-orch-resume-line-'));
+    workspaceRoots.push(root);
+    const docsDir = join(root, '.agentdocs');
+    mkdirSync(docsDir, { recursive: true });
+    writeFileSync(
+      join(docsDir, 'tasks.md'),
+      [
+        '# 任务清单',
+        '- [ ] T001 [KIND:build] [SURFACE:backend] [scripts/deploy-gate.sh] 补齐旧任务线门禁脚本 - 通过',
+      ].join('\n'),
+    );
+    dbModule.sqliteRun(`UPDATE sessions SET metadata_json = ? WHERE id = ?`, [
+      JSON.stringify({ teamWorkspaceId: TEAM_WORKSPACE_ID, workingDirectory: root }),
+      SESSION_ID,
+    ]);
+
+    const result = await orchestrator.orchestrateReceptionInput({
+      userId: USER_ID,
+      receptionSessionId: SESSION_ID,
+      userIntent: '执行任务清单',
+      teamWorkspaceId: TEAM_WORKSPACE_ID,
+      persistUserMessage: false,
+      persistAckMessage: false,
+      autoRunInit: false,
+    });
+
+    expect(result.triggered).toBe(true);
+    const prompts = llmCompletion.mock.calls.map((call) => call[0].prompt);
+    const rewritePrompt = prompts.find((prompt) => prompt.includes('团队协作交互代理'));
+    expect(rewritePrompt).toBeTruthy();
+    expect(rewritePrompt).toContain('工作区任务自动识别结果');
+    expect(rewritePrompt).toContain('补齐旧任务线门禁脚本');
   }, 10_000);
 
   it('意图改写 prompt 注入主对话历史，并排除本轮输入', async () => {

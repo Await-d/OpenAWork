@@ -138,6 +138,25 @@ describe('requestWorkflowLlmCompletion — wall-clock timeout', () => {
     );
     expect(mocks.runUpstreamGenerate).toHaveBeenCalledTimes(3);
   });
+
+  it('记住已成功的输出预算档位，后续调用从该档位起步并回传成功预算', async () => {
+    const { requestPlanningCompletion } =
+      await import('../../handoff/runner/planning-completion.js');
+    mocks.runUpstreamGenerate.mockReturnValueOnce(
+      Effect.succeed({ text: '完整规划', finishReason: 'stop', outputTokens: 100 }),
+    );
+    const used: number[] = [];
+    await expect(
+      requestPlanningCompletion(BASE_INPUT, {
+        minMaxOutputTokens: 16384,
+        onBudgetSuccess: (tokens) => used.push(tokens),
+      }),
+    ).resolves.toBe('完整规划');
+    expect(mocks.runUpstreamGenerate.mock.calls.map(([arg]) => arg.maxOutputTokens)).toEqual([
+      16384,
+    ]);
+    expect(used).toEqual([16384]);
+  });
   beforeEach(() => {
     mocks.runUpstreamGenerate.mockReset();
   });

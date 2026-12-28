@@ -1103,6 +1103,46 @@ describe('HandoffWatcher.recoveryTick', () => {
     expect(re?.retryCount).toBe(1);
   });
 
+  it('回收后重新 claim 沿用上次已绑定的子会话，保留阶段产物', async () => {
+    const watcher = new watcherModule.HandoffWatcher({
+      scheduler: new InProcessScheduler(),
+      heartbeatStaleAfterMs: 1,
+      maxRetry: 5,
+      taskRunner: async () => {},
+    });
+    const created = store.createHandoff({
+      userId: USER_ID,
+      fromSessionId: FROM_SESSION_ID,
+      fromRoleLayer: 'pm2',
+      toRoleLayer: 'executor',
+      payload: { goal: '恢复后沿用会话' },
+    });
+    store.claimHandoff({ handoffId: created.id, claimToken: 'tok-keep-session' });
+    seedSession('to-session-recovery-keep', USER_ID);
+    store.startHandoff({
+      handoffId: created.id,
+      claimToken: 'tok-keep-session',
+      toSessionId: 'to-session-recovery-keep',
+    });
+    await new Promise((r) => setTimeout(r, 5));
+
+    const recovered = await watcher.recoveryTick();
+    expect(recovered.recovered).toBe(1);
+    const re = store.getHandoff({ userId: USER_ID, handoffId: created.id });
+    expect(re?.state).toBe('pending');
+    expect(re?.toSessionId).toBe('to-session-recovery-keep');
+    dbModule.sqliteRun('UPDATE handoff_records SET available_at_ms = NULL WHERE id = ?', [
+      created.id,
+    ]);
+
+    await watcher.tickOnce();
+    const restarted = store.getHandoff({ userId: USER_ID, handoffId: created.id });
+    expect(restarted?.state).toBe('running');
+    expect(restarted?.toSessionId).toBe('to-session-recovery-keep');
+    // 等后台任务结算，避免残留事件泄漏到后续用例
+    await new Promise((r) => setTimeout(r, 30));
+  });
+
   it('中断达到重试上限时通知为失败而非完成', async () => {
     const watcher = new watcherModule.HandoffWatcher({
       scheduler: new InProcessScheduler(),

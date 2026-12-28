@@ -1,0 +1,196 @@
+/**
+ * 执行型需求轻量直达路径 + 规划阶段断点续用回归。
+ */
+
+process.env['DATABASE_URL'] = ':memory:';
+process.env['OPENAWORK_APP_VERSION'] = '0.0.0-test';
+
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import type * as DbModule from '../../infra/db.js';
+import type * as StoreModule from '../../handoff/store/handoff-store.js';
+import type * as ArtifactChainModule from '../../handoff/runner/artifact-chain.js';
+import { PlanningFailure } from '../../handoff/capability/planning-failure.js';
+import { buildExecutionFastPathArtifacts } from '../../handoff/runner/execution-fast-path-artifacts.js';
+import {
+  checkPlanTaskParallelAlignment,
+  validatePlanOutput,
+  validateSpecOutput,
+  validateTasksOutput,
+} from '../../handoff/capability/planning-validation.js';
+import { parseAllTasks, validateParsedTasks } from '../../handoff/capability/dispatch-package.js';
+
+let dbModule: typeof DbModule;
+let store: typeof StoreModule;
+let artifactChain: typeof ArtifactChainModule;
+
+const USER_ID = 'u-fast-path';
+const SESSION_ID = 's-fast-path-pm1';
+const FROM_SESSION_ID = 's-fast-path-reception';
+
+function seedUserAndSessions(): void {
+  dbModule.sqliteRun("INSERT INTO users (id, email, password_hash) VALUES (?, ?, 'x')", [
+    USER_ID,
+    'fast-path@example.com',
+  ]);
+  dbModule.sqliteRun(
+    `INSERT INTO sessions (id, user_id, title, metadata_json) VALUES (?, ?, 'reception', '{}')`,
+    [FROM_SESSION_ID, USER_ID],
+  );
+  dbModule.sqliteRun(
+    `INSERT INTO sessions (id, user_id, title, metadata_json, role_layer) VALUES (?, ?, 'pm1', '{}', 'pm1')`,
+    [SESSION_ID, USER_ID],
+  );
+}
+
+beforeAll(async () => {
+  dbModule = await import('../../infra/db.js');
+  await dbModule.migrate();
+  store = await import('../../handoff/store/handoff-store.js');
+  artifactChain = await import('../../handoff/runner/artifact-chain.js');
+});
+
+beforeEach(() => {
+  dbModule.sqliteRun('DELETE FROM handoff_records', []);
+  dbModule.sqliteRun('DELETE FROM artifacts', []);
+  dbModule.sqliteRun('DELETE FROM message_v2', []);
+  dbModule.sqliteRun('DELETE FROM users', []);
+  seedUserAndSessions();
+});
+
+afterAll(async () => {
+  await dbModule.closeDb();
+});
+
+describe('执行型需求轻量直达路径', () => {
+  it('确定性模板生成的 spec/plan/tasks 满足当前 Planning Contract', () => {
+    const bundle = buildExecutionFastPathArtifacts({
+      sourceIntent: '本地docker部署',
+      rewrittenIntent: '在本地用 docker compose 部署服务',
+    });
+    expect(validateSpecOutput(bundle.spec)).toEqual({ ok: true, failed: [] });
+    expect(validatePlanOutput(bundle.plan)).toEqual({ ok: true, failed: [] });
+    expect(validateTasksOutput(bundle.tasks)).toEqual({ ok: true, failed: [] });
+    const tasks = parseAllTasks(bundle.tasks);
+    expect(tasks).toHaveLength(1);
+    expect(validateParsedTasks(tasks)).toEqual([]);
+    expect(
+      checkPlanTaskParallelAlignment({ planContent: bundle.plan, tasksContent: bundle.tasks }),
+    ).toBeNull();
+  });
+
+  it('runArtifactChain(executionFastPath) 不调用规划 LLM 并产出可派发产物', async () => {
+    const handoff = store.createHandoff({
+      userId: USER_ID,
+      fromSessionId: FROM_SESSION_ID,
+      fromRoleLayer: 'reception',
+      toRoleLayer: 'pm1',
+      payload: { sourceIntent: '本地docker部署', executionFastPath: true },
+    });
+    const callLlm = vi.fn(async () => {
+      throw new Error('轻量路径不应调用规划 LLM');
+    });
+    const result = await artifactChain.runArtifactChain({
+      userId: USER_ID,
+      sessionId: SESSION_ID,
+      handoff,
+      sourceIntent: '本地docker部署',
+      rewrittenIntent: '在本地用 docker compose 部署服务',
+      teamWorkspaceId: null,
+      callLlm,
+      executionFastPath: true,
+    });
+    expect(callLlm).not.toHaveBeenCalled();
+
+    const specRow = dbModule.sqliteGet<{ content: string }>(
+      'SELECT content FROM artifacts WHERE id = ?',
+      [result.specArtifactId],
+    );
+    const planRow = dbModule.sqliteGet<{ content: string }>(
+      'SELECT content FROM artifacts WHERE id = ?',
+      [result.planArtifactId],
+    );
+    const tasksRow = dbModule.sqliteGet<{ content: string }>(
+      'SELECT content FROM artifacts WHERE id = ?',
+      [result.tasksArtifactId],
+    );
+    expect(validateSpecOutput(specRow?.content ?? '').ok).toBe(true);
+    expect(validatePlanOutput(planRow?.content ?? '').ok).toBe(true);
+    expect(validateTasksOutput(tasksRow?.content ?? '').ok).toBe(true);
+    const handoffRow = dbModule.sqliteGet<{ result_json: string | null }>(
+      'SELECT result_json FROM handoff_records WHERE id = ?',
+      [handoff.id],
+    );
+    const resultJson = JSON.parse(handoffRow?.result_json ?? '{}') as Record<string, unknown>;
+    expect(resultJson['fastPath']).toBe(true);
+    expect(resultJson['tasksArtifactId']).toBe(result.tasksArtifactId);
+  });
+
+  it('中断后重试同一 handoff 复用已完成的 spec/plan，只重试失败阶段', async () => {
+    const bundle = buildExecutionFastPathArtifacts({
+      sourceIntent: '本地docker部署',
+      rewrittenIntent: '在本地用 docker compose 部署服务',
+    });
+    const handoff = store.createHandoff({
+      userId: USER_ID,
+      fromSessionId: FROM_SESSION_ID,
+      fromRoleLayer: 'reception',
+      toRoleLayer: 'pm1',
+      payload: { sourceIntent: '本地docker部署' },
+    });
+
+    let firstRunCalls = 0;
+    await expect(
+      artifactChain.runArtifactChain({
+        userId: USER_ID,
+        sessionId: SESSION_ID,
+        handoff,
+        sourceIntent: '本地docker部署',
+        rewrittenIntent: '在本地用 docker compose 部署服务',
+        teamWorkspaceId: null,
+        callLlm: async () => {
+          firstRunCalls += 1;
+          if (firstRunCalls === 1) return bundle.spec;
+          throw new PlanningFailure('simulated interruption during plan');
+        },
+      }),
+    ).rejects.toThrow('simulated interruption');
+
+    const afterFailRow = dbModule.sqliteGet<{ result_json: string | null }>(
+      'SELECT result_json FROM handoff_records WHERE id = ?',
+      [handoff.id],
+    );
+    const partial = JSON.parse(afterFailRow?.result_json ?? '{}') as {
+      partialArtifacts?: { specArtifactId?: string };
+    };
+    const persistedSpecId = partial.partialArtifacts?.specArtifactId;
+    expect(persistedSpecId).toBeTruthy();
+
+    const reloaded = store.getHandoff({ userId: USER_ID, handoffId: handoff.id });
+    if (!reloaded) throw new Error('handoff should exist after interruption');
+    const secondRunCalls: string[] = [];
+    const result = await artifactChain.runArtifactChain({
+      userId: USER_ID,
+      sessionId: SESSION_ID,
+      handoff: reloaded,
+      sourceIntent: '本地docker部署',
+      rewrittenIntent: '在本地用 docker compose 部署服务',
+      teamWorkspaceId: null,
+      callLlm: async (systemPrompt) => {
+        if (systemPrompt.includes('## 实施计划')) {
+          secondRunCalls.push('plan');
+          return bundle.plan;
+        }
+        secondRunCalls.push('other');
+        return bundle.tasks;
+      },
+    });
+    expect(secondRunCalls).not.toContain('spec');
+    expect(secondRunCalls.filter((item) => item === 'other').length).toBeGreaterThan(0);
+    expect(result.specArtifactId).toBe(persistedSpecId);
+    const tasksRow = dbModule.sqliteGet<{ content: string }>(
+      'SELECT content FROM artifacts WHERE id = ?',
+      [result.tasksArtifactId],
+    );
+    expect(validateTasksOutput(tasksRow?.content ?? '').ok).toBe(true);
+  });
+});

@@ -86,20 +86,43 @@ function createAbortError(signal?: AbortSignal): Error {
   return error;
 }
 
+export const PLANNING_OUTPUT_TOKEN_BUDGETS = [8192, 16384, 32768] as const;
+
+export interface PlanningCompletionOptions {
+  /**
+   * 最低起始输出预算。调用方在一次规划任务内记住上一轮成功的预算，
+   * 避免格式修正 / 自审 / 后续阶段每次都从 8192 重新截断重试。
+   */
+  minMaxOutputTokens?: number;
+  /** 某档预算成功返回时回调，供调用方抬高后续调用的起始预算。 */
+  onBudgetSuccess?: (maxOutputTokens: number) => void;
+}
+
 /** One budget adjustment, shared by initial generation and document repair. */
-export async function requestPlanningCompletion(input: WorkflowLlmRequestConfig): Promise<string> {
-  const budgets = [8192, 16384, 32768] as const;
+export async function requestPlanningCompletion(
+  input: WorkflowLlmRequestConfig,
+  options: PlanningCompletionOptions = {},
+): Promise<string> {
+  const budgets = PLANNING_OUTPUT_TOKEN_BUDGETS;
+  const floor = options.minMaxOutputTokens ?? 0;
+  const startIndex = Math.max(
+    0,
+    budgets.findIndex((budget) => budget >= floor),
+  );
+  const effectiveStartIndex = startIndex === -1 ? budgets.length - 1 : startIndex;
   const timeoutMs = input.timeoutMs ?? resolvePlanningLlmTimeoutMs();
-  for (let index = 0; index < budgets.length; index += 1) {
+  for (let index = effectiveStartIndex; index < budgets.length; index += 1) {
     const maxOutputTokens = budgets[index]!;
     input.signal?.throwIfAborted();
     try {
-      return await requestWorkflowLlmCompletion({
+      const text = await requestWorkflowLlmCompletion({
         ...input,
         timeoutMs,
         maxOutputTokens,
         requireCompleteOutput: true,
       });
+      options.onBudgetSuccess?.(maxOutputTokens);
+      return text;
     } catch (error) {
       if (error instanceof WorkflowLlmTimeoutError) {
         throw toPlanningTimeoutFailure(error);

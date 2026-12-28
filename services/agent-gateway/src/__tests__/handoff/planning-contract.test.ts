@@ -273,6 +273,47 @@ describe('planning contract validators', () => {
     );
   });
 
+  it('共享文件收口任务漏写并行依赖时与并行任务同批执行会被拦截', () => {
+    const docs = [
+      '- [ ] T001 [DEPS:无] [KIND:build] [SURFACE:backend] [src/base.ts] 建立公共基础 - 可运行',
+      '- [ ] T002 [P] [DEPS:T001] [KIND:build] [SURFACE:backend] [src/a.ts] 实现模块甲 - 可用',
+      '- [ ] T003 [P] [DEPS:T001] [KIND:build] [SURFACE:backend] [src/b.ts] 实现模块乙 - 可用',
+      '- [ ] T004 [DEPS:T001] [KIND:build] [SURFACE:cross-cutting] [package.json] 集成收口 - 接线完成',
+    ];
+    const taskBlocks = docs.map((line, index) => {
+      const path = index === 3 ? 'package.json' : `src/${['base', 'a', 'b'][index] ?? 'x'}.ts`;
+      return [
+        line,
+        '**文件**：',
+        `- Modify: \`${path}\``,
+        '**验收**：fixture 可检查条件',
+        '**依赖**：无',
+        '**验证**：fixture 命令通过',
+      ].join('\n');
+    });
+    const missingBarrier = `# 任务清单：共享文件同批\n\n${taskBlocks.join('\n\n')}\n\n**检查点**：完成。`;
+    expect(analyzeTaskGraphConcurrency(parseAllTasks(missingBarrier)).batches).toEqual([
+      ['T001'],
+      ['T002', 'T003', 'T004'],
+    ]);
+    const result = validateTasksOutput(missingBarrier);
+    expect(result.failed).toContain('共享文件仅由收口任务负责');
+    expect(describeTasksValidationFailure(missingBarrier, result.failed)).toContain(
+      'T004（package.json）',
+    );
+
+    const withBarrier = missingBarrier.replace(
+      '- [ ] T004 [DEPS:T001] [KIND:build]',
+      '- [ ] T004 [DEPS:T001,T002,T003] [KIND:build]',
+    );
+    expect(validateTasksOutput(withBarrier).failed).not.toContain('共享文件仅由收口任务负责');
+    expect(analyzeTaskGraphConcurrency(parseAllTasks(withBarrier)).batches).toEqual([
+      ['T001'],
+      ['T002', 'T003'],
+      ['T004'],
+    ]);
+  });
+
   it('解析 plan.parallel_streams 并校验与 tasks 并行图一致', () => {
     const plan = `## 复杂度评估
 
@@ -305,6 +346,19 @@ describe('planning contract validators', () => {
     expect(
       checkPlanTaskParallelAlignment({ planContent: plan, tasksContent: parallelTasks }),
     ).toBeNull();
+
+    const zeroPlan = plan.replace('parallel_streams) | 3', 'parallel_streams) | 0');
+    expect(
+      checkPlanTaskParallelAlignment({ planContent: zeroPlan, tasksContent: parallelTasks }),
+    ).toContain('plan 声明 parallel_streams=0');
+    const onePlan = plan.replace('parallel_streams) | 3', 'parallel_streams) | 1');
+    expect(
+      checkPlanTaskParallelAlignment({ planContent: onePlan, tasksContent: parallelTasks }),
+    ).toContain('不得低报实际并行批次');
+    const lowPlan = plan.replace('parallel_streams) | 3', 'parallel_streams) | 2');
+    expect(
+      checkPlanTaskParallelAlignment({ planContent: lowPlan, tasksContent: parallelTasks }),
+    ).toContain('不得低报实际并行批次');
 
     const completeComplexityPlan = `## 复杂度评估
 

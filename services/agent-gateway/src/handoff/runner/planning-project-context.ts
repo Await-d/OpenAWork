@@ -9,7 +9,7 @@ async function readBoundedRegularFile(input: {
   root: string;
   path: string;
   maxBytes: number;
-}): Promise<{ rel: string; text: string } | null> {
+}): Promise<{ rel: string; text: string; truncated: boolean } | null> {
   try {
     const info = await lstat(input.path);
     if (!info.isFile() || info.isSymbolicLink()) return null;
@@ -18,9 +18,15 @@ async function readBoundedRegularFile(input: {
     if (!rel || rel.startsWith('..') || isAbsolute(rel)) return null;
     const file = await open(real, 'r');
     try {
-      const buffer = Buffer.alloc(input.maxBytes);
+      // 多读 1 字节用于判断文件是否超过单文件上限，避免静默截断。
+      const buffer = Buffer.alloc(input.maxBytes + 1);
       const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
-      return { rel: rel.replace(/\\/g, '/'), text: buffer.subarray(0, bytesRead).toString('utf8') };
+      const truncated = bytesRead > input.maxBytes;
+      return {
+        rel: rel.replace(/\\/g, '/'),
+        text: buffer.subarray(0, Math.min(bytesRead, input.maxBytes)).toString('utf8'),
+        truncated,
+      };
     } finally {
       await file.close();
     }
@@ -90,15 +96,17 @@ export async function collectAgentdocsPlanningContext(
 
   const sections: string[] = [];
   let usedChars = 0;
-  const appendSection = (rel: string, rawText: string): void => {
+  const appendSection = (rel: string, rawText: string, sourceTruncated = false): void => {
     const text = rawText.trim();
     if (!text) return;
     const remaining = maxChars - usedChars;
     if (remaining < 80) return;
-    const truncated = text.length > remaining - 80;
-    const content = truncated
+    const budgetTruncated = text.length > remaining - 80;
+    const content = budgetTruncated
       ? `${text.slice(0, Math.max(0, remaining - 100))}\n…（已截断）`
-      : text;
+      : sourceTruncated
+        ? `${text}\n…（文件超过单文件上限，已截断）`
+        : text;
     const block = `--- ${rel} ---\n${content}`;
     sections.push(block);
     usedChars += block.length + 2;
@@ -109,7 +117,7 @@ export async function collectAgentdocsPlanningContext(
       path: join(root, relPath),
       maxBytes: MAX_AGENTDOCS_FILE_BYTES,
     });
-    if (file) appendSection(file.rel, file.text);
+    if (file) appendSection(file.rel, file.text, file.truncated);
   };
 
   await appendFile('.agentdocs/local-rules.md');
@@ -123,7 +131,7 @@ export async function collectAgentdocsPlanningContext(
       path: candidate.path,
       maxBytes: MAX_AGENTDOCS_FILE_BYTES,
     });
-    if (file) appendSection(file.rel, file.text);
+    if (file) appendSection(file.rel, file.text, file.truncated);
   }
 
   if (sections.length === 0) return '';

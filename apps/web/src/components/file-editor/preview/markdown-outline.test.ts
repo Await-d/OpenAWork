@@ -71,6 +71,28 @@ describe('extractMarkdownHeadings', () => {
     expect(headings.map((heading) => heading.text)).toEqual(['重复', '重复']);
   });
 
+  it('忽略 HTML 注释与 HTML 块内的 # 行，不产生不存在的大纲项', () => {
+    const md = [
+      '# 真实标题',
+      '',
+      '<!--',
+      '# 注释里的假标题',
+      '-->',
+      '',
+      '<div>',
+      '# HTML 块里的假标题',
+      '</div>',
+      '',
+      '<span>行内标签</span>',
+      '## 行内标签后的标题',
+    ].join('\n');
+
+    expect(extractMarkdownHeadings(md)).toEqual([
+      { id: 'md-heading-0', depth: 1, text: '真实标题', line: 1 },
+      { id: 'md-heading-1', depth: 2, text: '行内标签后的标题', line: 12 },
+    ]);
+  });
+
   it('下划线强调只在边界处剥离，保留 snake_case', () => {
     const md = '# use_foo_bar and _em_ text';
 

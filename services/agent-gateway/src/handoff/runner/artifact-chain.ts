@@ -27,6 +27,11 @@
 import { randomUUID } from 'node:crypto';
 import { PlanningFailure } from '../capability/planning-failure.js';
 import { sqliteRun } from '../../infra/db.js';
+import {
+  loadReusableStageArtifact,
+  persistPartialArtifactProgress,
+  readPartialArtifactProgress,
+} from './partial-artifact-progress.js';
 import { publishTeamEvent } from '../bus/team-events-bus.js';
 import type { HandoffRecord, HandoffRoleLayer } from '../store/handoff-store.js';
 import { getTeamConstitution } from '../../team/team-constitution-store.js';
@@ -63,6 +68,7 @@ import { logGatewayWarn } from '../../infra/gateway-logger.js';
 import { buildAgentdocsOrchestratorPlanSystemPrompt } from '../../team-phase-c-content/agentdocs-orchestrator-contract.js';
 import { resolveAgentdocsOrchestratorSkillContent } from '../../skill/agentdocs-orchestrator.js';
 import { sleepWithAbortSignal } from './planning-completion.js';
+import { buildExecutionFastPathArtifacts } from './execution-fast-path-artifacts.js';
 import { createPlanningStageTracker, type PlanningStageTracker } from './planning-progress.js';
 import {
   PLAN_VALIDATION_RULES,
@@ -112,6 +118,11 @@ export interface ArtifactChainInput {
    * 在重新规划时针对性地修正。
    */
   qualityFeedback?: string | null;
+  /**
+   * 执行型需求轻量路径：命中时用确定性模板生成合规的 spec/plan/tasks，
+   * 不调用规划 LLM，直接交给 PM2 派发执行。
+   */
+  executionFastPath?: boolean;
 }
 
 export interface ArtifactChainResult {
@@ -308,7 +319,13 @@ function validateOutput(
  * 修正预算耗尽后停止本轮规划，禁止使用占位内容冒充成功产物。
  */
 function applyPatches(content: string, rules: ValidationRule[]): string {
-  throw new PlanningFailure(`规划校验失败：${validateOutput(content, rules).failed.join('、')}`);
+  const validation = validateOutput(content, rules);
+  const diagnostics =
+    rules === TASKS_VALIDATION_RULES
+      ? describeTasksValidationFailure(content, validation.failed)
+      : null;
+  const detail = diagnostics ? `（${diagnostics.slice(0, 400)}）` : '';
+  throw new PlanningFailure(`规划校验失败：${validation.failed.join('、')}${detail}`);
 }
 
 /**
@@ -752,7 +769,84 @@ export async function runArtifactChain(input: ArtifactChainInput): Promise<Artif
       userMessage,
     );
 
-  // ─── Step 1: 生成 spec ────────────────────────────────────────────────────
+  // ─── 执行型轻量路径：确定性模板 + 不调用规划 LLM ──────────────────────────
+  if (input.executionFastPath && !input.qualityFeedback) {
+    setC(SUBSTATES_C.DRAFTING_SPEC);
+    const bundle = buildExecutionFastPathArtifacts({
+      sourceIntent: input.sourceIntent,
+      rewrittenIntent: input.rewrittenIntent,
+    });
+    const specArtifactId = createArtifact({
+      userId: input.userId,
+      sessionId: input.sessionId,
+      type: 'markdown',
+      title: `spec: ${input.rewrittenIntent.slice(0, 60)}`,
+      content: bundle.spec,
+      phase: 'spec',
+      teamWorkspaceId: input.teamWorkspaceId,
+      parentArtifactId: null,
+      roleLayer: 'pm1',
+    });
+    setC(SUBSTATES_C.SPEC_READY);
+    setC(SUBSTATES_C.DRAFTING_PLAN);
+    const planArtifactId = createArtifact({
+      userId: input.userId,
+      sessionId: input.sessionId,
+      type: 'markdown',
+      title: `plan: ${input.rewrittenIntent.slice(0, 60)}`,
+      content: bundle.plan,
+      phase: 'plan',
+      teamWorkspaceId: input.teamWorkspaceId,
+      parentArtifactId: specArtifactId,
+      roleLayer: 'pm1',
+    });
+    setC(SUBSTATES_C.PLAN_READY);
+    setC(SUBSTATES_C.DRAFTING_TASKS);
+    const tasksArtifactId = createArtifact({
+      userId: input.userId,
+      sessionId: input.sessionId,
+      type: 'markdown',
+      title: `tasks: ${input.rewrittenIntent.slice(0, 60)}`,
+      content: bundle.tasks,
+      phase: 'tasks',
+      teamWorkspaceId: input.teamWorkspaceId,
+      parentArtifactId: planArtifactId,
+      roleLayer: 'pm1',
+    });
+    setC(SUBSTATES_C.TASKS_READY);
+    writeHandoffResult(input.handoff.id, {
+      fastPath: true,
+      specArtifactId,
+      planArtifactId,
+      tasksArtifactId,
+      clarifications: [],
+      clarificationAnswers: [],
+      constitutionWarnings: [],
+    });
+    safeAppendPm1Message({
+      sessionId: input.sessionId,
+      userId: input.userId,
+      role: 'assistant',
+      content: [
+        {
+          type: 'text',
+          text: '⚡ 识别为执行型操作，已走轻量直达路径生成最小规划产物，跳过三段 LLM 规划并直接交给 PM2 派发执行。',
+        },
+      ],
+      clientRequestId: `pm1:${input.handoff.id}:fast-path`,
+      agentId: 'cassandra',
+    });
+    setC(SUBSTATES_C.COMPLETED);
+    return {
+      specArtifactId,
+      planArtifactId,
+      tasksArtifactId,
+      clarifications: [],
+      constitutionWarnings: [],
+    };
+  }
+
+  // ─── Step 1: 生成 spec（中断重试时复用已落库的有效阶段产物） ──────────────
   setC(SUBSTATES_C.DRAFTING_SPEC);
   const projectContextBlock = input.projectContext
     ? `\n\n---\n\n**项目上下文**（请在规划时参考实际项目结构和技术栈）：\n${input.projectContext}`
@@ -760,40 +854,65 @@ export async function runArtifactChain(input: ArtifactChainInput): Promise<Artif
   const qualityFeedbackBlock = input.qualityFeedback
     ? `\n\n---\n\n⚠️ **质量评审反馈（上次规划被退回，请根据以下反馈修正）**：\n${input.qualityFeedback}`
     : '';
-  const specUserMessage = `用户意图：${input.rewrittenIntent}\n\n原始表述：${input.sourceIntent}${projectContextBlock}${qualityFeedbackBlock}`;
-  const specContent = await callLlmWithRetry(
-    input.callLlm,
-    SPEC_TEMPLATE_SYSTEM_INSTRUCTION,
-    specUserMessage,
-    SPEC_VALIDATION_RULES,
-    {
-      signal: input.signal,
-      tracker: createArtifactPlanningTracker(input, 'spec', '生成规格 Spec'),
-    },
-  );
-
-  // 持久化 spec 步骤的 LLM 对话到 message_v2
-  persistPm1LlmTurn({
+  const partialProgress = input.qualityFeedback
+    ? {}
+    : readPartialArtifactProgress(input.handoff.id);
+  const reusedSpec = loadReusableStageArtifact({
+    artifactId: partialProgress.specArtifactId,
     userId: input.userId,
-    sessionId: input.sessionId,
-    handoffId: input.handoff.id,
-    step: 'spec',
-    userMessage: specUserMessage,
-    assistantContent: specContent,
+    validate: (content) => validateSpecOutput(content).ok,
   });
+  let specContent: string;
+  let specArtifactId: string;
+  if (reusedSpec) {
+    specContent = reusedSpec.content;
+    specArtifactId = reusedSpec.id;
+    writeTeamArtifactWorkspaceFile({
+      sessionId: input.sessionId,
+      phase: 'spec',
+      content: specContent,
+    });
+    logGatewayWarn(
+      `[artifact-chain] 复用上次中断的 spec 产物（artifact=${specArtifactId.slice(0, 8)}），跳过重新生成`,
+    );
+    setC(SUBSTATES_C.SPEC_READY);
+  } else {
+    const specUserMessage = `用户意图：${input.rewrittenIntent}\n\n原始表述：${input.sourceIntent}${projectContextBlock}${qualityFeedbackBlock}`;
+    specContent = await callLlmWithRetry(
+      input.callLlm,
+      SPEC_TEMPLATE_SYSTEM_INSTRUCTION,
+      specUserMessage,
+      SPEC_VALIDATION_RULES,
+      {
+        signal: input.signal,
+        tracker: createArtifactPlanningTracker(input, 'spec', '生成规格 Spec'),
+      },
+    );
 
-  const specArtifactId = createArtifact({
-    userId: input.userId,
-    sessionId: input.sessionId,
-    type: 'markdown',
-    title: `spec: ${input.rewrittenIntent.slice(0, 60)}`,
-    content: specContent,
-    phase: 'spec',
-    teamWorkspaceId: input.teamWorkspaceId,
-    parentArtifactId: null,
-    roleLayer: 'pm1',
-  });
-  setC(SUBSTATES_C.SPEC_READY);
+    // 持久化 spec 步骤的 LLM 对话到 message_v2
+    persistPm1LlmTurn({
+      userId: input.userId,
+      sessionId: input.sessionId,
+      handoffId: input.handoff.id,
+      step: 'spec',
+      userMessage: specUserMessage,
+      assistantContent: specContent,
+    });
+
+    specArtifactId = createArtifact({
+      userId: input.userId,
+      sessionId: input.sessionId,
+      type: 'markdown',
+      title: `spec: ${input.rewrittenIntent.slice(0, 60)}`,
+      content: specContent,
+      phase: 'spec',
+      teamWorkspaceId: input.teamWorkspaceId,
+      parentArtifactId: null,
+      roleLayer: 'pm1',
+    });
+    persistPartialArtifactProgress(input.handoff.id, { specArtifactId });
+    setC(SUBSTATES_C.SPEC_READY);
+  }
 
   // ─── Step 2: grill 多轮澄清（frontier 引擎 + 确认门控，260914·T-12） ──────
   // 触发：spec 标记了 [NEEDS CLARIFICATION]，或**用户原始意图**命中高影响（R3）。
@@ -967,40 +1086,65 @@ export async function runArtifactChain(input: ArtifactChainInput): Promise<Artif
     clarificationBlock = `\n\n<clarifications>\n用户未在超时前回答 ${allClarifications.length} 个澄清问题。请使用最稳妥的默认假设（保守选择）继续生成 plan。\n</clarifications>`;
   }
 
-  const planUserMessage = `基于以下 spec 生成实施计划：\n\n${specContent}${constitutionBlock}${clarificationBlock}${projectContextBlock}`;
-  const planContent = await callLlmWithRetry(
-    callPlanLlm,
-    PLAN_SYSTEM_INSTRUCTION,
-    planUserMessage,
-    PLAN_VALIDATION_RULES,
-    {
-      signal: input.signal,
-      tracker: createArtifactPlanningTracker(input, 'plan', '生成方案 Plan'),
-    },
-  );
+  const reusedPlan =
+    reusedSpec && !input.qualityFeedback
+      ? loadReusableStageArtifact({
+          artifactId: partialProgress.planArtifactId,
+          userId: input.userId,
+          validate: (content) => validatePlanOutput(content).ok,
+        })
+      : null;
+  let planContent: string;
+  let planArtifactId: string;
+  if (reusedPlan) {
+    planContent = reusedPlan.content;
+    planArtifactId = reusedPlan.id;
+    writeTeamArtifactWorkspaceFile({
+      sessionId: input.sessionId,
+      phase: 'plan',
+      content: planContent,
+    });
+    logGatewayWarn(
+      `[artifact-chain] 复用上次中断的 plan 产物（artifact=${planArtifactId.slice(0, 8)}），跳过重新生成`,
+    );
+    setC(SUBSTATES_C.PLAN_READY);
+  } else {
+    const planUserMessage = `基于以下 spec 生成实施计划：\n\n${specContent}${constitutionBlock}${clarificationBlock}${projectContextBlock}`;
+    planContent = await callLlmWithRetry(
+      callPlanLlm,
+      PLAN_SYSTEM_INSTRUCTION,
+      planUserMessage,
+      PLAN_VALIDATION_RULES,
+      {
+        signal: input.signal,
+        tracker: createArtifactPlanningTracker(input, 'plan', '生成方案 Plan'),
+      },
+    );
 
-  // 持久化 plan 步骤的 LLM 对话到 message_v2
-  persistPm1LlmTurn({
-    userId: input.userId,
-    sessionId: input.sessionId,
-    handoffId: input.handoff.id,
-    step: 'plan',
-    userMessage: planUserMessage,
-    assistantContent: planContent,
-  });
+    // 持久化 plan 步骤的 LLM 对话到 message_v2
+    persistPm1LlmTurn({
+      userId: input.userId,
+      sessionId: input.sessionId,
+      handoffId: input.handoff.id,
+      step: 'plan',
+      userMessage: planUserMessage,
+      assistantContent: planContent,
+    });
 
-  const planArtifactId = createArtifact({
-    userId: input.userId,
-    sessionId: input.sessionId,
-    type: 'markdown',
-    title: `plan: ${input.rewrittenIntent.slice(0, 60)}`,
-    content: planContent,
-    phase: 'plan',
-    teamWorkspaceId: input.teamWorkspaceId,
-    parentArtifactId: specArtifactId,
-    roleLayer: 'pm1',
-  });
-  setC(SUBSTATES_C.PLAN_READY);
+    planArtifactId = createArtifact({
+      userId: input.userId,
+      sessionId: input.sessionId,
+      type: 'markdown',
+      title: `plan: ${input.rewrittenIntent.slice(0, 60)}`,
+      content: planContent,
+      phase: 'plan',
+      teamWorkspaceId: input.teamWorkspaceId,
+      parentArtifactId: specArtifactId,
+      roleLayer: 'pm1',
+    });
+    persistPartialArtifactProgress(input.handoff.id, { planArtifactId });
+    setC(SUBSTATES_C.PLAN_READY);
+  }
 
   // ─── Step 4: Constitution Check（软警告） ─────────────────────────────────
   const constitutionWarnings = parseConstitutionCheck(planContent);
@@ -1028,7 +1172,7 @@ export async function runArtifactChain(input: ArtifactChainInput): Promise<Artif
   const declaredParallelStreams = parsePlanParallelStreams(planContent);
   const planParallelismConstraint =
     declaredParallelStreams !== null && declaredParallelStreams > 0
-      ? `\n\n【并行度约束（来自 plan 复杂度评估）】plan 声明 parallel_streams=${declaredParallelStreams}；tasks 必须真正落实至少 ${Math.min(4, declaredParallelStreams)} 个任务同一批同时就绪的并行批次，同时满足任务数对应的并行度门槛（4–8 个任务 ≥2、9–12 ≥3、13 个及以上 ≥4），不得退化成 T001→T002→T003… 单链。`
+      ? `\n\n【并行度约束（来自 plan 复杂度评估）】plan 声明 parallel_streams=${declaredParallelStreams}；tasks 的最大同批就绪任务数必须与声明一致（声明 1–3 时精确一致；声明 4 及以上时至少 4 个），同时满足任务数对应的并行度门槛（4–8 个任务 ≥2、9–12 ≥3、13 个及以上 ≥4），不得低报或高报并行批次，也不得退化成 T001→T002→T003… 单链。`
       : '';
   const tasksUserMessage = `基于以下 plan 和 spec 生成任务清单：\n\nPlan:\n${planContent}\n\nSpec:\n${specContent}${projectContextBlock}${taskStatusBlock}${planParallelismConstraint}`;
   const tasksContent = await callLlmWithRetry(
