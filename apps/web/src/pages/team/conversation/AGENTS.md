@@ -88,10 +88,10 @@ team/conversation/
   **两半各自都要放得下一张同宽卡片才并排**，面板不够宽时自动折成上下两行 ——
   否则上半屏 280px、下半屏 560px 两种卡型会同时出现在一屏里。
   编排纯函数是 `team-multi-layer-card-wall-model.ts` 的 `buildLaneRows`（行组顺序即文档顺序）。
-- **卡片是「基准宽 + 等分剩余 + 上限」**：`CARD_WIDTH = 336` 是 flex-basis（不是硬宽度），
-  泳道内 flex-wrap 折行、剩余横向空间由卡片等分吸收，单卡上限 `CARD_MAX_WIDTH = 448`。
+- **卡片是「基准宽 + 等分剩余 + 上限」**：`CARD_WIDTH = 280` 是 flex-basis（不是硬宽度），
+  泳道内 flex-wrap 折行、剩余横向空间由卡片等分吸收，单卡上限 `CARD_MAX_WIDTH = 384`。
   不要再写死一个 px 宽度：窄面板会挤、宽面板会留大片空白。
-  但**高度**必须是定值（折叠态 `COLLAPSED_BODY_HEIGHT`）—— 高矮不齐会把墙面拉成参差的便签墙。
+  但**高度**必须是定值（折叠态 `COLLAPSED_BODY_HEIGHT = 28`）—— 高矮不齐会把墙面拉成参差的便签墙。
 - **折叠态只显示「最新一条消息的一行」**：走 `getTeamMessagePreviewText` 的纯文本预览
   （去 markdown 标记、归纳 JSON、单行省略），不渲染 markdown、不显示角色标签与时间戳 ——
   这些细节只在展开态出现。`COLLAPSED_BODY_HEIGHT` 就是这一行的高度，不要再加回去。

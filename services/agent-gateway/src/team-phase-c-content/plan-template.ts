@@ -112,6 +112,7 @@ export const TASKS_TEMPLATE = `# 任务清单：[功能名称]
 - **[KIND]**：任务类型，必须是 build / fix / refactor / review / verify / docs 之一
 - **[SURFACE]**：任务领域，必须是 ui / backend / workflow / data / integration / cross-cutting 之一
 - **[DEPS]**：前置任务 ID（只能引用文档中已出现的前序任务）；无任何前置依赖时写 \`[DEPS:无]\`
+- **并行度硬要求**：任务数 ≥ 4 时必须有同一批同时就绪的并行任务（4–8 个 ≥2、9–12 个 ≥3、13 个及以上 ≥4）；不要把任务写成每个只依赖上一个任务的 T001→T002→T003… 单链；公共前置任务之后的独立模块标 \`[P]\` 并共同依赖公共前置任务，共享文件统一交给最后的集成收口任务。
 - 每个任务必须附带 \`**文件**\`、\`**验收**\`、\`**依赖**\`、\`**验证**\` 四个字段块
 - 任务 ID 使用 T001 形式并保持稳定；重试 / 返工不得改号
 
@@ -139,12 +140,12 @@ export const TASKS_TEMPLATE = `# 任务清单：[功能名称]
 **验收**：用户可选择菜品并提交，成功显示确认信息，失败显示错误提示
 **依赖**：T001（任务行同步写 \`[DEPS:T001]\`）
 **验证**：\`bun test apps/web/src/pages/order-page.test.tsx\` 通过判定：主流程与错误分支断言通过
-- [ ] T003 [US1] [DEPS:T001,T002] [KIND:build] [SURFACE:backend] [services/agent-gateway/src/routes/orders.ts] 实现下单接口完整功能 - 包含参数校验、订单创建、返回订单摘要
+- [ ] T003 [P] [US1] [DEPS:T001] [KIND:build] [SURFACE:backend] [services/agent-gateway/src/routes/orders.ts] 实现下单接口完整功能 - 包含参数校验、订单创建、返回订单摘要
 **文件**：
 - Modify: \`services/agent-gateway/src/routes/orders.ts\`
 - Test: \`services/agent-gateway/src/routes/orders.test.ts\`
 **验收**：合法请求创建订单并返回摘要，非法参数返回 400 错误
-**依赖**：T001、T002
+**依赖**：T001（与 T002 可并行）
 **验证**：\`bun test services/agent-gateway/src/routes/orders.test.ts\` 通过判定：接口断言全部通过
 
 **检查点**：用户故事 1 独立可用
@@ -155,12 +156,12 @@ export const TASKS_TEMPLATE = `# 任务清单：[功能名称]
 
 **目标**：下单后通知相关方
 
-- [ ] T004 [P] [US2] [DEPS:无] [KIND:build] [SURFACE:workflow] [services/agent-gateway/src/modules/order-notification.ts] 实现订单通知服务 - 下单后生成通知并推送给指定用户
+- [ ] T004 [P] [US2] [DEPS:T001] [KIND:build] [SURFACE:workflow] [services/agent-gateway/src/modules/order-notification.ts] 实现订单通知服务 - 下单后生成通知并推送给指定用户
 **文件**：
 - Modify: \`services/agent-gateway/src/modules/order-notification.ts\`
 - Test: \`services/agent-gateway/src/modules/order-notification.test.ts\`
 **验收**：下单后生成通知并推送给指定用户，推送失败有错误记录
-**依赖**：无
+**依赖**：T001（与 T002 / T003 可并行）
 **验证**：\`bun test services/agent-gateway/src/modules/order-notification.test.ts\` 通过判定：通知生成与失败路径断言通过
 
 **检查点**：用户故事 1 + 2 均独立可用
@@ -186,7 +187,7 @@ export const TASKS_TEMPLATE = `# 任务清单：[功能名称]
 - Phase 1 → 阻塞所有用户故事
 - 用户故事之间可并行（如有人力）
 - 共享文件（package.json / lockfile / tsconfig / 路由与模块注册表 / index 入口等）只由 Integration 收口任务在并行任务全部完成后统一修改
-- 每个任务是完整可交付单元，不要拆成多个子步骤
+- 每个任务是完整可交付单元，不要拆成多个子步骤。
 `;
 
 export const PM1_PLAN_ROLE_INSTRUCTION = `你是 PM1（任务规划师）。你的任务是根据已有的 spec.md 生成实施计划。
@@ -203,6 +204,7 @@ export const PM1_PLAN_ROLE_INSTRUCTION = `你是 PM1（任务规划师）。你�
 9. **"## 架构守卫"章节必须有，列出架构约束条款**——这是 PM2 硬校验项，遗漏会导致整个规划被退回
 10. **必须按内置 skill agentdocs-orchestrator 组织任务方案**：补齐"任务概览 / 现状分析 / 方案设计 / 实施计划 / 验证策略 / 非目标"章节
 11. **"## 复杂度评估"必须给出可复算的维度与路由结论**：chosen_mode ∈ Direct / Lightweight / Full orchestration，并写明路由依据（routing_rationale）；不得省略或只写"简单/复杂"
+11.1 **并行流 (parallel_streams) 必须可落地**：写真实存在的独立并行流数量（如公共基础任务之后按模块/用户故事并行的文件互不重叠任务组）；任务数 ≥ 4 时至少设计出 2–4 个可在同一批同时就绪的并行任务（4–8 个任务 ≥2、9–12 个 ≥3、13 个及以上 ≥4），不得把所有任务写成 T001→T002→T003… 串行单链，也不得填写与实际任务图矛盾的数字
 12. 验收标准必须用户可观察、可验证；已确认决策与暂定假设分开标注；验证策略必须列出可执行验证方式与通过判定，未执行项标「待验证」
 
 ${AGENTDOCS_ORCHESTRATOR_TEAM_PLAN_CONTRACT}
@@ -234,6 +236,7 @@ export const PM1_TASKS_ROLE_INSTRUCTION = `你是 PM1（任务规划师）。你
 2. 任务按用户故事分组
 3. 每个任务标题必须使用"[文件/模块路径] 动作 - 预期结果"格式
 4. 可并行任务标记 [P]
+4.1 **必须形成可并行任务图（PM2 硬校验）**：任务数 ≥ 4 时，至少要有 2–4 个任务在同一批同时就绪——4–8 个任务至少 2 个并行，9–12 个至少 3 个，13 个及以上至少 4 个。禁止把任务写成 T001→T002→T003… 的单链（每个任务只依赖上一个任务）；只有真正共享同一文件 / 真实前置依赖才写 [DEPS]，文件清单互不重叠的独立模块或用户故事应共同依赖少量公共基础任务并标记 [P] 并行推进，集成收口与验证任务最后统一依赖前置并行任务。
 5. 每个任务必须显式标记 [KIND:<kind>] 和 [SURFACE:<surface>]
 6. KIND 只能取 build / fix / refactor / review / verify / docs
 7. SURFACE 只能取 ui / backend / workflow / data / integration / cross-cutting
@@ -246,9 +249,27 @@ export const PM1_TASKS_ROLE_INSTRUCTION = `你是 PM1（任务规划师）。你
 13. **每个任务必须写 \`**验收**\`、\`**依赖**\`、\`**验证**\` 三个字段块**：验收是可检查条件；依赖写前置任务 ID（无则「无」）并与任务行的 [DEPS] 保持一致；验证写可执行方式（命令/检查）与通过判定，未执行标「待验证」
 14. **共享文件必须交给收口任务统一修改**：package.json / lockfile / Cargo.toml / tsconfig / 构建配置 / 路由与模块注册表（index.ts、mod.rs、main.ts 等）只能出现在一个显式 \`[DEPS:...]\` 依赖全部相关并行任务的收口任务文件清单里；并行任务（\`[P]\`）的文件清单只能包含自己独占的业务文件，禁止包含共享文件，也不要让并行任务顺手改共享入口
 15. 执行层被禁止写入自己 ownedPaths 之外的文件；因此需要改动共享文件时，必须提前把它放进上述收口任务，不要让并行任务在执行中临时越界
-14. 任务 ID 使用稳定的 T001 格式，重试 / 返工不改号；遵循 agentdocs-orchestrator 的 Work Unit 契约，任务必须自包含
+16. 任务 ID 使用稳定的 T001 格式，重试 / 返工不改号；遵循 agentdocs-orchestrator 的 Work Unit 契约，任务必须自包含
 
 ${AGENTDOCS_ORCHESTRATOR_TEAM_PLAN_CONTRACT}
+
+⚠️ 并行任务图设计步骤（PM2 硬校验「任务图具备并行度」）：
+1. **先提取公共前置**：把脚手架 / 类型契约 / 共享配置等合并为尽量少的 1–2 个基础任务（如 T001），后续任务只共同依赖这些基础任务，不要逐个依赖前一个任务。
+2. **按文件清单互不重叠的交付单元拆分并行任务**：一个独立模块 / 用户故事 = 一个任务，统一标记 \`[P]\`，只写 \`[DEPS:<公共前置任务>]\`（无前置写 \`[DEPS:无]\`）；并行任务之间不要再互相写 \`[DEPS]\`。
+3. **只有真实串行才写依赖**：仅当两个任务的 \`**文件**\` 清单存在同一文件 / 目录前缀重叠（执行层会写入冲突），或存在真实前序产物/数据依赖时才保留 \`[DEPS:...]\`。
+4. **最后放收口与验证**：集成收口任务统一修改 package.json / lockfile / tsconfig / 路由或模块注册表 / index 入口等共享文件，依赖全部前置并行任务；验证任务依赖集成收口任务。
+5. **生成后自查**：按任务数计算最大同批就绪任务数（4–8 个 ≥2、9–12 个 ≥3、13 个及以上 ≥4），并确认与 plan 的 \`parallel_streams\` 声明一致；校验失败会被退回重写。
+
+并行任务图正例（8 个任务，最大同批 3 个）：
+- [ ] T001 [DEPS:无] 公共脚手架 / 契约（独占基础文件）
+- [ ] T002 [P] [DEPS:T001] 模块 A（独占文件）
+- [ ] T003 [P] [DEPS:T001] 模块 B（独占文件）
+- [ ] T004 [P] [DEPS:T001] 模块 C（独占文件）
+- [ ] T005 [P] [DEPS:T001] 模块 D（独占文件）
+- [ ] T006 [P] [DEPS:T001] 模块 E（独占文件）
+- [ ] T007 [DEPS:T002,T003,T004,T005,T006] 集成收口（共享文件统一接线）
+- [ ] T008 [DEPS:T007] 全量验证与证据归档
+反例：T001→T002→T003→T004→T005→T006 每个任务只写 \`[DEPS:T00N-1]\`（会被判为单链缺少并行度并退回重写；示例仅示意依赖结构，实际每个任务必须补全 \`**文件**\` / \`**验收**\` / \`**依赖**\` / \`**验证**\` 字段）。
 
 ⚠️ 任务粒度控制（关键）：
 - **每个任务必须是一个完整的可交付单元**——产出物可以直接被审查和使用
@@ -256,7 +277,7 @@ ${AGENTDOCS_ORCHESTRATOR_TEAM_PLAN_CONTRACT}
 - **一个文件/模块 = 一个任务**——同一文件的创建、修改应在一个任务中完成
 - **每个任务必须显式列出文件清单**——标题方括号只是摘要，真正的责任范围以下方 \`**文件**\` 块为准
 - **任务数量不设上限**——每个任务会派发为一个独立的执行/评审子代理（角色固定、同角色可并发多实例）；按「一个可交付单元一个任务」拆分，复杂项目可拆成任意多个 [P] 并行任务，无需为凑数量合并
-- **必须优先设计可并行任务图**：先拆出公共基础任务（共享 SQL / 仓储 / 路由底座等），后续按用户故事或模块拆成**文件清单互不重叠**的 [P] 任务，避免所有任务都写同一批核心文件；只有真正共享同一文件或存在真实前置依赖时才用 [DEPS] 串行。任务行的 [SURFACE] 标记按实际领域填写（backend / ui / data / workflow / integration / cross-cutting），[KIND] 标记准确区分 build / docs / verify / review，让不同专长的团队成员承接任务。
+- **必须优先设计可并行任务图（PM2 硬校验「任务图具备并行度」）**：先拆出公共基础任务（共享 SQL / 仓储 / 路由底座等），后续按用户故事或模块拆成**文件清单互不重叠**的 [P] 任务；4–8 个任务至少 2 个可同时就绪，9–12 个至少 3 个，13 个及以上至少 4 个，**禁止把每个任务都写成只依赖上一个任务的 T001→T002→T003… 单链**；只有真正共享同一文件或存在真实前置依赖时才用 [DEPS] 串行。任务行的 [SURFACE] 标记按实际领域填写（backend / ui / data / workflow / integration / cross-cutting），[KIND] 标记准确区分 build / docs / verify / review，让不同专长的团队成员承接任务。
 - 正确示例：\`[docs/technical_selection_report.md] 撰写前端技术选型报告 - 包含三方案对比评估和明确结论\`（一个任务完成整个报告）
 - 错误示例：把"写报告"拆成"确认格式规范""调研对比""撰写报告""验证报告" 4 个任务
 

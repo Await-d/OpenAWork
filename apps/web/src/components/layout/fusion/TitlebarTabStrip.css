@@ -12,35 +12,6 @@
   user-select: none;
 }
 
-.titlebar-tab-strip--stacked {
-  flex-direction: column;
-  gap: var(--spacing-1);
-  height: calc(var(--spacing-8) * 2 + var(--spacing-1));
-  min-height: calc(var(--spacing-8) * 2 + var(--spacing-1));
-  padding: var(--spacing-1) var(--spacing-2);
-}
-
-.titlebar-tab-strip__global-row,
-.titlebar-tab-strip__team-row {
-  display: flex;
-  align-items: center;
-  width: 100%;
-  min-width: 0;
-  flex-shrink: 0;
-}
-
-.titlebar-tab-strip__global-row {
-  justify-content: space-between;
-  gap: var(--spacing-2);
-  height: calc(var(--spacing-3) * 2 + var(--spacing-1));
-}
-
-.titlebar-tab-strip__team-row {
-  gap: var(--spacing-2);
-  /* 与标签 28px 高度对齐：Team 行现在也承载会话标签。 */
-  height: calc(var(--spacing-3) * 2 + var(--spacing-1));
-}
-
 .titlebar-tab-strip__global-actions {
   display: inline-flex;
   align-items: center;
@@ -352,20 +323,9 @@
   padding: 2px 4px 2px 9px;
 }
 
-.titlebar-tab-strip[data-workspace-layout='stacked']:not(.titlebar-tab-strip--stacked) {
+.titlebar-tab-strip[data-workspace-layout='stacked'] {
   height: calc(var(--spacing-4) + var(--spacing-5) + var(--spacing-2));
   min-height: calc(var(--spacing-4) + var(--spacing-5) + var(--spacing-2));
-}
-
-/* Team 路由 ≤640 的双层标题栏：第二行要容纳 34px 双行标签（原 24px 只够单行），
-   整体随之上移 10px（28 + 4 + 34 + 上下 8 = 74px）。 */
-.titlebar-tab-strip--stacked[data-workspace-layout='stacked'] {
-  height: calc(var(--spacing-8) * 2 + var(--spacing-2) + 2px);
-  min-height: calc(var(--spacing-8) * 2 + var(--spacing-2) + 2px);
-}
-
-.titlebar-tab-strip--stacked[data-workspace-layout='stacked'] .titlebar-tab-strip__team-row {
-  height: calc(var(--spacing-3) * 2 + var(--spacing-2) + 2px);
 }
 
 .titlebar-tab-strip__tab-body {

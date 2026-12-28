@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const mermaidMocks = vi.hoisted(() => ({
@@ -331,5 +331,66 @@ describe('FilePreviewPane Markdown 正文宽度', () => {
     });
 
     expect(column.style.maxWidth).toBe('max(72%, 420px)');
+  });
+});
+
+describe('FilePreviewPane Markdown 大纲', () => {
+  const OUTLINE_MD = ['# 规格说明', '', '## 背景', '', '正文', '', '### 细节', '', '## 验收'].join(
+    '\n',
+  );
+
+  it('识别标题生成大纲，标题节点挂上对应 id', async () => {
+    render(<FilePreviewPane path="/workspace/demo/spec.md" content={OUTLINE_MD} />);
+
+    const nav = await screen.findByRole('navigation', { name: '大纲导航' });
+    const items = within(nav).getAllByRole('button');
+    expect(items.map((item) => item.textContent)).toEqual(['规格说明', '背景', '细节', '验收']);
+
+    const heading = screen.getByRole('heading', { name: '背景' });
+    expect(heading.getAttribute('data-heading-id')).toBe('md-heading-1');
+  });
+
+  it('点击大纲项滚动到对应标题并标记当前项', async () => {
+    render(<FilePreviewPane path="/workspace/demo/spec.md" content={OUTLINE_MD} />);
+
+    const nav = await screen.findByRole('navigation', { name: '大纲导航' });
+    const container = document.querySelector('.oaw-markdown-preview-scroll') as HTMLElement;
+    const targetHeading = screen.getByRole('heading', { name: '验收' });
+
+    let scrollTop = 0;
+    Object.defineProperty(container, 'scrollTop', {
+      configurable: true,
+      get: () => scrollTop,
+      set: (value: number) => {
+        scrollTop = value;
+      },
+    });
+    container.getBoundingClientRect = () => ({ top: 100 }) as unknown as DOMRect;
+    targetHeading.getBoundingClientRect = () => ({ top: 500 }) as unknown as DOMRect;
+
+    const item = within(nav).getByRole('button', { name: '验收' });
+    fireEvent.click(item);
+
+    expect(scrollTop).toBe(384);
+    expect(item.getAttribute('aria-current')).toBe('location');
+  });
+
+  it('忽略围栏代码块里的 # 行，不把它们列进大纲', async () => {
+    const content = ['# 标题', '```', '# 注释', '```', '## 小节'].join('\n');
+    render(<FilePreviewPane path="/workspace/demo/code.md" content={content} />);
+
+    const nav = await screen.findByRole('navigation', { name: '大纲导航' });
+    expect(
+      within(nav)
+        .getAllByRole('button')
+        .map((item) => item.textContent),
+    ).toEqual(['标题', '小节']);
+  });
+
+  it('只有一个标题时不渲染大纲侧栏', async () => {
+    render(<FilePreviewPane path="/workspace/demo/single.md" content={'# 唯一标题\n\n正文'} />);
+
+    await screen.findByRole('heading', { name: '唯一标题' });
+    expect(screen.queryByRole('navigation', { name: '大纲导航' })).toBeNull();
   });
 });

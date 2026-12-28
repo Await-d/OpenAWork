@@ -40,7 +40,7 @@
   align-items: flex-start;
   justify-content: space-between;
   gap: var(--spacing-2);
-  padding: var(--spacing-3) var(--spacing-3) var(--spacing-2);
+  padding: 10px 12px 8px;
   border-bottom: 1px solid var(--border-subtle);
   flex-shrink: 0;
 }
@@ -70,7 +70,6 @@
 .team-wf-overlay__icon[data-status='done'] {
   color: var(--success);
   background: color-mix(in srgb, var(--success) 12%, transparent);
-  border-color: color-mix(in srgb, var(--success) 28%, transparent);
 }
 
 .team-wf-overlay__icon[data-status='failed'] {
@@ -127,7 +126,7 @@
 
 .team-wf-stats {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(96px, 1fr));
   gap: var(--spacing-1);
 }
 
@@ -136,10 +135,8 @@
   flex-direction: column;
   gap: 2px;
   min-width: 0;
-  padding: 6px 8px;
+  padding: 4px 6px;
   border-radius: var(--radius-md);
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-base);
 }
 
 .team-wf-stat__value {
@@ -181,10 +178,10 @@
 .team-wf-overlay__body {
   min-height: 0;
   overflow-y: auto;
-  padding: var(--spacing-3);
+  padding: 10px 12px;
   display: flex;
   flex-direction: column;
-  gap: var(--spacing-3);
+  gap: 10px;
   scrollbar-width: thin;
   scrollbar-color: var(--border-strong) transparent;
 }
@@ -207,11 +204,7 @@
 .team-wf-diag-group {
   display: flex;
   flex-direction: column;
-  gap: var(--spacing-1);
-  padding: var(--spacing-2);
-  border-radius: var(--radius-md);
-  border: 1px solid color-mix(in srgb, var(--complement) 25%, transparent);
-  background: color-mix(in srgb, var(--complement) 6%, var(--bg-base));
+  gap: 6px;
 }
 
 .team-wf-diag-group__head {
@@ -259,10 +252,9 @@
   display: flex;
   flex-direction: column;
   gap: 4px;
-  padding: 7px 8px;
+  padding: 6px 8px;
   border-radius: var(--radius-md);
-  border: 1px solid color-mix(in srgb, var(--complement) 18%, var(--border-subtle));
-  background: color-mix(in srgb, var(--bg-base) 76%, transparent);
+  background: color-mix(in srgb, var(--bg-base) 55%, transparent);
 }
 
 .team-wf-failure__head {
@@ -343,8 +335,7 @@
   align-items: center;
   padding: 1px 5px;
   border-radius: var(--radius-pill);
-  border: 1px solid var(--border-subtle);
-  background: color-mix(in srgb, var(--bg-overlay) 60%, transparent);
+  background: color-mix(in srgb, var(--bg-overlay) 70%, transparent);
   color: var(--fg-muted);
   font-size: 9px;
   font-weight: 600;
@@ -595,8 +586,7 @@
   gap: 3px;
   padding: 6px 8px;
   border-radius: var(--radius-md);
-  border: 1px solid var(--border-subtle);
-  background: color-mix(in srgb, var(--bg-base) 72%, transparent);
+  background: color-mix(in srgb, var(--bg-base) 55%, transparent);
 }
 
 .team-wf-handoff__top {
@@ -634,7 +624,6 @@
   flex-shrink: 0;
   padding: 1px 5px;
   border-radius: var(--radius-pill);
-  border: 1px solid var(--border-subtle);
   font-size: 9px;
   font-weight: 700;
   color: var(--fg-muted);
@@ -643,26 +632,22 @@
 .team-wf-handoff[data-state='running'] .team-wf-handoff__state,
 .team-wf-handoff[data-state='claimed'] .team-wf-handoff__state {
   color: var(--aux);
-  border-color: color-mix(in srgb, var(--aux) 28%, transparent);
   background: color-mix(in srgb, var(--aux) 10%, transparent);
 }
 
 .team-wf-handoff[data-state='completed'] .team-wf-handoff__state {
   color: var(--success);
-  border-color: color-mix(in srgb, var(--success) 28%, transparent);
   background: color-mix(in srgb, var(--success) 10%, transparent);
 }
 
 .team-wf-handoff[data-state='failed'] .team-wf-handoff__state {
   color: var(--complement);
-  border-color: color-mix(in srgb, var(--complement) 28%, transparent);
   background: color-mix(in srgb, var(--complement) 10%, transparent);
 }
 
 .team-wf-handoff[data-state='pending'] .team-wf-handoff__state,
 .team-wf-handoff[data-state='cancelled'] .team-wf-handoff__state {
   color: var(--contrast);
-  border-color: color-mix(in srgb, var(--contrast) 28%, transparent);
   background: color-mix(in srgb, var(--contrast) 8%, transparent);
 }
 
@@ -704,8 +689,7 @@
   gap: var(--spacing-2);
   padding: 6px 8px;
   border-radius: var(--radius-md);
-  border: 1px solid var(--border-subtle);
-  background: color-mix(in srgb, var(--bg-base) 72%, transparent);
+  background: color-mix(in srgb, var(--bg-base) 55%, transparent);
 }
 
 .team-wf-session__dot {
@@ -956,8 +940,7 @@
   gap: var(--spacing-1);
   padding: var(--spacing-2);
   border-radius: var(--radius-md);
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-base);
+  background: color-mix(in srgb, var(--bg-base) 55%, transparent);
 }
 
 .team-wf-timeline__meta {
@@ -1073,7 +1056,6 @@
 .team-wf-chip {
   padding: 1px 6px;
   border-radius: var(--radius-xs);
-  border: 1px solid var(--border-subtle);
   background: var(--bg-overlay);
   color: var(--fg-muted);
   font-size: 9.5px;

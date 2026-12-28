@@ -456,3 +456,59 @@ export function CancelHandoffButton({ handoffId, onCancel, disabled }: CancelHan
     </button>
   );
 }
+
+// ─── TeamRuntimeActionButton ────────────────────────────────────────────────
+
+const RUNTIME_ACTION_BTN_STYLE: CSSProperties = {
+  display: 'inline-flex',
+  alignItems: 'center',
+  minHeight: 22,
+  padding: '0 12px',
+  borderRadius: 'var(--team-status-btn-radius, 0)',
+  fontSize: 10,
+  fontWeight: 650,
+  flexShrink: 0,
+  whiteSpace: 'nowrap',
+  border: 'none',
+  cursor: 'pointer',
+};
+
+export interface TeamRuntimeActionButtonProps {
+  paused: boolean;
+  busy?: boolean;
+  onPauseAll?: () => void;
+  onResumeAll?: () => void;
+}
+
+/**
+ * 运行树暂停 / 恢复按钮（手机端状态横幅 / 导航行操作区复用）。
+ *
+ * 与 TeamStatusBar 的操作按钮共用 `team-v2-control team-status-action` 视觉类，
+ * 不依赖顶栏布局，可在任意容器里渲染。
+ */
+export function TeamRuntimeActionButton({
+  paused,
+  busy = false,
+  onPauseAll,
+  onResumeAll,
+}: TeamRuntimeActionButtonProps) {
+  const onClick = paused ? onResumeAll : onPauseAll;
+  if (!onClick) return null;
+  const label = paused ? (busy ? '恢复中…' : '恢复全部') : busy ? '暂停中…' : '暂停全部';
+  return (
+    <button
+      type="button"
+      className="team-v2-control team-status-action"
+      onClick={onClick}
+      disabled={busy}
+      style={{
+        ...RUNTIME_ACTION_BTN_STYLE,
+        cursor: busy ? 'not-allowed' : 'pointer',
+        opacity: busy ? 0.6 : 1,
+        color: paused ? 'var(--success)' : 'var(--accent)',
+      }}
+    >
+      {label}
+    </button>
+  );
+}

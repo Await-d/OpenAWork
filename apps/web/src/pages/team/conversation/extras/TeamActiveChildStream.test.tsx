@@ -3,7 +3,7 @@ import { cleanup, fireEvent, render, screen, within } from '@testing-library/rea
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ChatMessage } from '../../../../components/conversation-runtime/messages/support.js';
 import type { LayerNode } from '../../../../stores/team/team-events.js';
-import { TeamActiveChildStream } from './TeamActiveChildStream.js';
+import { TeamActiveChildStream, resolveActiveChildSessionIds } from './TeamActiveChildStream.js';
 
 function node(overrides: Partial<LayerNode>): LayerNode {
   return {
@@ -169,5 +169,53 @@ describe('TeamActiveChildStream', () => {
 
     fireEvent.click(screen.getByRole('button', { name: '完整会话' }));
     expect(onOpenSession).toHaveBeenCalledWith('child-2');
+  });
+
+  it('受控选中：selectedSessionId 决定当前选中项，点击切换回调 onSelectSession', () => {
+    const onSelectSession = vi.fn();
+    const layerNodes = new Map([
+      ['child-1', node({ sessionId: 'child-1', displayName: '后端开发者', updatedAt: 200 })],
+      [
+        'child-2',
+        node({
+          sessionId: 'child-2',
+          roleLayer: 'reviewer',
+          displayName: '安全评审员',
+          updatedAt: 100,
+        }),
+      ],
+    ]);
+    const childSessions = [
+      {
+        id: 'child-1',
+        role_layer: 'executor',
+        displayName: '后端开发者',
+        messages: [message({ id: 'streaming:child-1', content: '正在实现归档页接口' })],
+      },
+      {
+        id: 'child-2',
+        role_layer: 'reviewer',
+        displayName: '安全评审员',
+        messages: [message({ id: 'm-old-review', content: '审查权限模型' })],
+      },
+    ];
+
+    render(
+      <TeamActiveChildStream
+        visible
+        layerNodes={layerNodes}
+        childSessions={childSessions}
+        selectedSessionId="child-2"
+        onSelectSession={onSelectSession}
+      />,
+    );
+
+    expect(screen.getByTestId('team-active-child-stream').getAttribute('data-session-id')).toBe(
+      'child-2',
+    );
+    expect(resolveActiveChildSessionIds(childSessions, layerNodes)).toEqual(['child-1', 'child-2']);
+
+    fireEvent.click(screen.getByRole('button', { name: /执行层 · 后端开发者/ }));
+    expect(onSelectSession).toHaveBeenCalledWith('child-1');
   });
 });

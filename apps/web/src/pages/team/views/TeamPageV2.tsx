@@ -26,7 +26,8 @@
  *   - paused：状态栏标记 + 浮动恢复条（不再用单独大横幅）
  *
  * 响应式：
- *   - mobile <768：左侧会话栏抽屉化、右侧面板默认折叠；3D 入口与「暂停全部」保留在顶栏
+ *   - mobile <768：左侧会话栏抽屉化、右侧面板默认折叠；3D 入口保留，
+ *     运行控制（暂停全部）随对话状态横幅 / 导航行展示，不再独占一行
  *   - tablet 768-1023：左侧会话栏 200px，右侧覆盖式
  *   - desktop ≥1024：完整三栏
  *
@@ -65,6 +66,7 @@ import { TeamStatusBar } from '../runtime/shell/header/TeamStatusBar.js';
 import {
   PauseConfirmDialog,
   ResumeStaleDialog,
+  TeamRuntimeActionButton,
 } from '../runtime/shell/controls/PauseResumeControls.js';
 import { LayerConversationDrawer } from '../runtime/shell/session-view/LayerConversationDrawer.js';
 import { useTeamSessionListRuntimeState } from '../runtime/shell/sidebar/use-team-session-list-runtime-state.js';
@@ -1314,6 +1316,17 @@ export default function TeamPageV2() {
     toast(feedback.message, feedback.tone);
   }, [data.feedback]);
 
+  // 手机端运行控制：对话 tab 走状态横幅 rightSlot，其它 tab / classic 走导航行操作区。
+  // 桌面端仍由顶栏 TeamStatusBar 承载，避免重复渲染。
+  const mobileRuntimeAction = isMobile ? (
+    <TeamRuntimeActionButton
+      paused={effectiveMode === 'paused'}
+      busy={pauseResumeBusy}
+      onPauseAll={canManageSelectedRuntimeTree ? handlePauseAll : undefined}
+      onResumeAll={canManageSelectedRuntimeTree ? handleRequestResumeAll : undefined}
+    />
+  ) : undefined;
+
   return (
     <TeamRuntimeReferenceDataProvider value={data}>
       <TeamSessionViewStateProvider value={viewState}>
@@ -1391,6 +1404,9 @@ export default function TeamPageV2() {
               conversationMultiLayerMode={conversationMultiLayerMode}
               onConversationViewModeChange={handleConversationViewModeChange}
               onConversationMultiLayerModeChange={setConversationMultiLayerMode}
+              conversationRunStateActions={
+                isMobile && !isClassicWorkbench ? mobileRuntimeAction : undefined
+              }
               terminalPanel={
                 selectedTeamId ? (
                   <QuickTerminalPanel
@@ -1450,9 +1466,10 @@ export default function TeamPageV2() {
                       }
                       // classic：状态/操作按钮放最顶上下文行 trailing，避免第二行堆叠
                       // fusion/其它：保持 centerSlot 状态栏 + trailing 摘要
-                      // 移动端：不显示 leading/trailing，状态栏改为独立状态行（含「暂停全部」）
+                      // 移动端：不再让状态栏独占一行 —— 对话 tab 的暂停/恢复并入状态横幅
+                      // rightSlot，其它 tab 走导航行操作区；centerSlot 仅桌面 / 平板渲染。
                       centerSlot={
-                        !isClassicWorkbench || isMobile ? (
+                        !isMobile && !isClassicWorkbench ? (
                           <div
                             className="team-v2-control team-v2-control--transparent"
                             style={SUPERBAR_STATUS_TRIGGER_STYLE}
@@ -1484,11 +1501,20 @@ export default function TeamPageV2() {
                         // desktop（含 fusion）优先把「运行状态 + 操作」合并进
                         // 上下文行，与 leading/trailing 三栏同行，压缩顶部纵向占据；
                         // 宽度不足时由 TeamTabBar 内部按实测宽度自动降级。
-                        // tablet / mobile 窄屏直接强制独立状态行。
-                        isTablet || isMobile
+                        // tablet 窄屏直接强制独立状态行；mobile 已改走横幅/导航行操作区。
+                        isTablet
                       }
-                      // 移动端状态行已显示运行状态，隐藏 nav 行的重复胶囊，给 3D 入口腾位置
-                      hideRunStatePill={isClassicWorkbench || isMobile}
+                      // 对话 tab 的手机端状态由对话横幅承载，隐藏 nav 行重复胶囊；
+                      // 其它 tab 保留紧凑运行胶囊（无独立状态行后仍需可见运行态）。
+                      hideRunStatePill={
+                        isClassicWorkbench || (isMobile && middleTab === 'conversation')
+                      }
+                      // 手机端非对话 tab / classic 对话：暂停/恢复放在导航行运行胶囊之后。
+                      runStateActionsSlot={
+                        isMobile && (isClassicWorkbench || middleTab !== 'conversation')
+                          ? mobileRuntimeAction
+                          : undefined
+                      }
                       terminalControlsSlot={
                         selectedTeamId ? (
                           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>

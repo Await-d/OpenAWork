@@ -28,6 +28,9 @@ export interface AgentAnimation {
   armLeftZ: number;
   armRightX: number;
   armRightZ: number;
+  /** 行走步态：双腿绕髋关节前后摆动角（弧度），其余姿态为 0。 */
+  legLeftX: number;
+  legRightX: number;
 }
 
 export function computeAgentAnimation(
@@ -53,6 +56,8 @@ export function computeAgentAnimation(
       armLeftZ: 0,
       armRightX: -0.14 + Math.sin(typing + Math.PI) * 0.14,
       armRightZ: 0,
+      legLeftX: 0,
+      legRightX: 0,
     };
   }
   if (pose === 'discuss') {
@@ -70,13 +75,15 @@ export function computeAgentAnimation(
       armLeftZ: Math.sin(t * 1.6 * speed + phase) * 0.05,
       armRightX: Math.sin(gesture + 0.5) * 0.2,
       armRightZ: Math.sin(gesture) * 0.4,
+      legLeftX: 0,
+      legRightX: 0,
     };
   }
   if (pose === 'walk') {
-    // 行走：明显的步频弹跳、身体侧摆与双臂大幅前后交替摆动。
+    // 行走：明显的步频弹跳、身体侧摆、双臂前后交替摆动 + 双腿反向迈步。
     const swing = Math.sin(t * 7 * speed + phase);
     return {
-      bob: Math.abs(swing) * 0.11,
+      bob: Math.abs(swing) * 0.06,
       leanX: 0.08 + swing * 0.06,
       leanZ: Math.sin(t * 3.5 * speed + phase) * 0.2,
       headYaw: headTurn + Math.sin(t * 1.5 + phase) * 0.2,
@@ -87,6 +94,8 @@ export function computeAgentAnimation(
       armLeftZ: 0,
       armRightX: -swing * 0.75,
       armRightZ: 0,
+      legLeftX: -swing * 0.55,
+      legRightX: swing * 0.55,
     };
   }
   // 休息：明显呼吸起伏 + 后靠摇摆 + 歪头，双手捧杯保持稳定（不摆动肩关节）。
@@ -103,5 +112,7 @@ export function computeAgentAnimation(
     armLeftZ: 0,
     armRightX: 0,
     armRightZ: 0,
+    legLeftX: 0,
+    legRightX: 0,
   };
 }

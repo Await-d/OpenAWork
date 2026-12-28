@@ -54,6 +54,8 @@ export interface TeamConversationViewTopBarProps {
   onMultiLayerModeChange: (mode: MultiLayerViewMode) => void;
   onViewModeChange: (mode: ViewMode) => void;
   roleLayer: string | null;
+  /** 手机端状态横幅 / 子状态栏右侧的运行控制（如暂停全部 / 恢复全部）。 */
+  runStateActions?: ReactNode;
   sessionId: string;
   sessionStateStatus: SessionStateStatus | null;
   substate: string | null;
@@ -77,6 +79,7 @@ export function TeamConversationViewTopBar({
   onMultiLayerModeChange,
   onViewModeChange,
   roleLayer,
+  runStateActions,
   sessionId,
   sessionStateStatus,
   substate,
@@ -98,25 +101,26 @@ export function TeamConversationViewTopBar({
 
   const hasPendingInteraction = activePendingPermissionCount > 0 || clarificationPendingCount > 0;
   const showToggle = !compact && showViewModeToggle;
-  const rightSlot =
-    hasPendingInteraction || showToggle ? (
-      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-        <TeamPendingInteractionChip
-          pendingPermissionCount={activePendingPermissionCount}
-          pendingClarificationCount={clarificationPendingCount}
-          onClick={onFocusPendingInteraction}
+  const hasRightSlot = hasPendingInteraction || showToggle || Boolean(runStateActions);
+  const rightSlot = hasRightSlot ? (
+    <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+      <TeamPendingInteractionChip
+        pendingPermissionCount={activePendingPermissionCount}
+        pendingClarificationCount={clarificationPendingCount}
+        onClick={onFocusPendingInteraction}
+      />
+      {showToggle ? (
+        <TeamViewModeToggle
+          viewMode={viewMode}
+          multiLayerMode={multiLayerMode}
+          dualDisabled={dualDisabled}
+          onViewModeChange={onViewModeChange}
+          onMultiLayerModeChange={onMultiLayerModeChange}
         />
-        {showToggle ? (
-          <TeamViewModeToggle
-            viewMode={viewMode}
-            multiLayerMode={multiLayerMode}
-            dualDisabled={dualDisabled}
-            onViewModeChange={onViewModeChange}
-            onMultiLayerModeChange={onMultiLayerModeChange}
-          />
-        ) : null}
-      </div>
-    ) : null;
+      ) : null}
+      {runStateActions}
+    </div>
+  ) : null;
 
   if (topBar) {
     return topBar;
@@ -152,6 +156,17 @@ export function TeamConversationViewTopBar({
         sessionId={sessionId}
         rightSlot={rightSlot}
       />
+    );
+  }
+
+  if (!roleLayer) {
+    // 会话元数据尚未加载 / 无 roleLayer 时，子状态进度条不会渲染；
+    // 手机端仍需保留运行控制（暂停 / 恢复）入口。
+    if (!runStateActions) return null;
+    return (
+      <div style={ACTION_ONLY_TOP_ROW_STYLE} data-testid="team-top-bar-actions-only">
+        {rightSlot}
+      </div>
     );
   }
 

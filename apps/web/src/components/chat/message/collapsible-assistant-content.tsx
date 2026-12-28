@@ -1,5 +1,6 @@
 import { createContext, type ReactNode, useContext } from 'react';
 import { isSubagentResultSectionVisible } from '@openAwork/shared';
+import { useDisplayPreferencesStore } from '../../../stores/settings/display-preferences.js';
 import { FoldDisabledContext, MessageFoldContext } from '../markdown/fold-policy.js';
 import { MessageFoldShell, shouldFoldMessageContent } from './message-fold-shell.js';
 
@@ -41,6 +42,7 @@ export function CollapsibleAssistantContent({
 }) {
   const latestAssistantId = useContext(LatestAssistantMessageContext);
   const isLatest = messageId !== undefined && messageId === latestAssistantId;
+  const foldLongMessages = useDisplayPreferencesStore((s) => s.foldLongMessages);
   const isLong = shouldFoldMessageContent(content);
   const hasVisibleResults = isSubagentResultSectionVisible(content);
 
@@ -54,7 +56,7 @@ export function CollapsibleAssistantContent({
   // 折叠掉等于把答案藏起来：跳过整条折叠，让其完整展示。
   if (hasVisibleResults) return <>{children}</>;
 
-  if (!isLong) return <>{children}</>;
+  if (!foldLongMessages || !isLong) return <>{children}</>;
 
   return (
     <MessageFoldContext value={true}>

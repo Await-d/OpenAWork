@@ -168,7 +168,15 @@ services/agent-gateway/src/modules/order-store.ts
 
 ## 复杂度评估
 
-路由结论 (chosen_mode)：Lightweight；路由依据 (routing_rationale)：测试样本
+| 维度 | 评估 |
+|------|------|
+| 原子步骤数 (atomic_steps) | 2 |
+| 并行流 (parallel_streams) | 0 |
+| 需要持久化计划 (persistence_needed) | 否 |
+| 需要独立运行时 (runtime_needed) | 否 |
+| 执行器能力 (executor_capabilities) | 测试样本串行执行 |
+| 路由结论 (chosen_mode) | Lightweight |
+| 路由依据 (routing_rationale) | 测试样本 |
 
 | 维度 | 评估 |
 |------|------|

@@ -1,8 +1,6 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { withTaskGraphMutex } from '../task/task-graph-mutex.js';
 import { makeOrderedMessageId } from '../infra/ordered-id.js';
-import { promises as fsp } from 'node:fs';
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type {
   FileChangeGuaranteeLevel,
@@ -76,15 +74,9 @@ import {
   toPublicSessionResponse,
   validateImportedMessagesPayload,
 } from './session-route-helpers.js';
-import {
-  isPathWithinRoot,
-  isSamePath,
-  resolveWorkspaceEntryPath,
-  validateWorkspacePath,
-} from '../workspace/workspace-paths.js';
+import { validateWorkspacePath } from '../workspace/workspace-paths.js';
 import { invalidateUserWorkspaceAllowlist } from '../workspace/user-workspace-allowlist.js';
 import { warmWorkspaceFileIndexForSession } from '../workspace/workspace-file-index-invalidation.js';
-import { listWorkspaceReviewChangesWithAvailability } from '../workspace/workspace-review.js';
 import {
   extractSessionSshConnectionId,
   extractSessionWorkingDirectory,
@@ -152,7 +144,6 @@ import {
 } from '../session/session-file-changes-view.js';
 import {
   aggregateSessionFileDiffs,
-  getSessionFileDiffDetails,
   listRequestFileDiffs,
   listRequestFileDiffsWithText,
   listSessionFileDiffs,
@@ -189,7 +180,7 @@ import { publishSessionRolledBackEvent } from '../handoff/bus/team-events-bus.js
 import { countMessagesBySessionIds, countUserMessages } from '../message/message-store-v2.js';
 import { mergeRuntimeSafeSessionMessages } from '../session/runtime-safe-message-merge.js';
 import { buildWorkflowRuntimeState } from '../session/workflow-runtime-state.js';
-import { logGatewayError, logGatewayWarn } from '../infra/gateway-logger.js';
+import { logGatewayWarn } from '../infra/gateway-logger.js';
 import { resolveCreatedSessionModelConfig } from '../session/created-session-model-config.js';
 // 用户级 hooks 的 `SessionStart`。fire-and-forget——建会话的按钮不该等一条脚本跑完。
 import { dispatchSessionStartHook } from '../hooks/lifecycle-hooks.js';

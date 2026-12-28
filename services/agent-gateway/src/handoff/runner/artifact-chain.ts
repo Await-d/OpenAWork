@@ -68,6 +68,8 @@ import {
   PLAN_VALIDATION_RULES,
   SPEC_VALIDATION_RULES,
   TASKS_VALIDATION_RULES,
+  describeTasksValidationFailure,
+  parsePlanParallelStreams,
   validatePlanOutput,
   validateSpecOutput,
   validateTasksOutput,
@@ -462,6 +464,14 @@ async function callLlmWithRetry(
             ? '🔴 第二次输出仍格式不合格'
             : '🔴🔴 最后一次修正机会，格式仍不合格';
       const ruleHints: Record<string, string> = {
+        任务图具备并行度:
+          '任务数 ≥ 4 时必须形成可并行批次：4–8 个任务至少 2 个可同时就绪，9–12 个至少 3 个，13 个及以上至少 4 个；禁止把所有任务写成 T001→T002→T003… 的单链（每个任务只依赖上一个）。请只保留真实共享文件/契约前置依赖，把文件清单互不重叠的独立模块或用户故事拆成共同依赖前置基础任务的 [P] 并行任务，并把集成收口/验证任务放到最后统一依赖前面并行任务。',
+        复杂度评估字段完整:
+          '“## 复杂度评估”必须同时写出七个维度：atomic_steps（原子步骤数）、parallel_streams（并行流）、persistence_needed（需要持久化计划及原因）、runtime_needed（需要独立运行时及原因）、executor_capabilities（执行器能力）、chosen_mode（路由结论）、routing_rationale（路由依据）；缺一不可，且 parallel_streams 必须与后续并行任务设计一致。',
+        任务结构符合派发约定:
+          '每个任务必须：编号唯一且只能引用前面已出现的任务作为 [DEPS]（不能自依赖、前向依赖或引用未知 ID）；标题必须是“[文件/模块路径] 动作 - 预期结果”；不要把任务拆成“确认/调研/分析/评估/梳理/整理/规划”等步骤性子任务。',
+        共享文件仅由收口任务负责:
+          'package.json / lockfile / tsconfig / 构建配置 / 路由与模块注册表 / index 入口等共享文件只能交给最后的集成收口任务统一修改；[P] 并行任务的文件清单只能包含自己独占的业务文件，禁止在并行任务里写共享文件。',
         任务包含检查点:
           '每个用户故事 / Phase 收尾必须单独写一行 `**检查点**：...`（粗体标签 + 中文冒号）',
         任务包含验收与验证字段:
@@ -480,6 +490,10 @@ async function callLlmWithRetry(
       const concreteHints = validation.failed
         .map((name) => ruleHints[name])
         .filter((hint): hint is string => Boolean(hint));
+      const taskDiagnostics = describeTasksValidationFailure(currentContent, validation.failed);
+      if (taskDiagnostics) {
+        concreteHints.push(taskDiagnostics);
+      }
       const hintBlock =
         concreteHints.length > 0
           ? `\n\n具体修正要求：\n${concreteHints.map((hint, index) => `${index + 1}. ${hint}`).join('\n')}`
@@ -1011,7 +1025,12 @@ export async function runArtifactChain(input: ArtifactChainInput): Promise<Artif
   const taskStatusBlock = input.taskStatusSummary
     ? `\n\n---\n\n**上次任务完成状态（续接模式，请在任务清单中标注已完成项，重点规划未完成项）**：\n${input.taskStatusSummary}`
     : '';
-  const tasksUserMessage = `基于以下 plan 和 spec 生成任务清单：\n\nPlan:\n${planContent}\n\nSpec:\n${specContent}${taskStatusBlock}`;
+  const declaredParallelStreams = parsePlanParallelStreams(planContent);
+  const planParallelismConstraint =
+    declaredParallelStreams !== null && declaredParallelStreams > 0
+      ? `\n\n【并行度约束（来自 plan 复杂度评估）】plan 声明 parallel_streams=${declaredParallelStreams}；tasks 必须真正落实至少 ${Math.min(4, declaredParallelStreams)} 个任务同一批同时就绪的并行批次，同时满足任务数对应的并行度门槛（4–8 个任务 ≥2、9–12 ≥3、13 个及以上 ≥4），不得退化成 T001→T002→T003… 单链。`
+      : '';
+  const tasksUserMessage = `基于以下 plan 和 spec 生成任务清单：\n\nPlan:\n${planContent}\n\nSpec:\n${specContent}${projectContextBlock}${taskStatusBlock}${planParallelismConstraint}`;
   const tasksContent = await callLlmWithRetry(
     callPlanLlm,
     TASKS_SYSTEM_INSTRUCTION,

@@ -8,7 +8,11 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
-import { PauseConfirmDialog, ResumeStaleDialog } from './PauseResumeControls.js';
+import {
+  PauseConfirmDialog,
+  ResumeStaleDialog,
+  TeamRuntimeActionButton,
+} from './PauseResumeControls.js';
 
 afterEach(cleanup);
 
@@ -75,5 +79,29 @@ describe('ResumeStaleDialog', () => {
     expect(onResumeAll).toHaveBeenCalledTimes(1);
     fireEvent.click(screen.getByRole('button', { name: '稍后处理' }));
     expect(onDismiss).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('TeamRuntimeActionButton', () => {
+  it('未暂停时渲染「暂停全部」并触发 onPauseAll', () => {
+    const onPauseAll = vi.fn();
+    render(<TeamRuntimeActionButton paused={false} onPauseAll={onPauseAll} />);
+    fireEvent.click(screen.getByRole('button', { name: '暂停全部' }));
+    expect(onPauseAll).toHaveBeenCalledTimes(1);
+  });
+
+  it('已暂停时渲染「恢复全部」并触发 onResumeAll', () => {
+    const onResumeAll = vi.fn();
+    render(<TeamRuntimeActionButton paused onResumeAll={onResumeAll} />);
+    fireEvent.click(screen.getByRole('button', { name: '恢复全部' }));
+    expect(onResumeAll).toHaveBeenCalledTimes(1);
+  });
+
+  it('缺少对应回调时不渲染，busy 时禁用并显示进行中文案', () => {
+    const { rerender } = render(<TeamRuntimeActionButton paused={false} />);
+    expect(screen.queryByRole('button')).toBeNull();
+    rerender(<TeamRuntimeActionButton paused={false} busy onPauseAll={vi.fn()} />);
+    const button = screen.getByRole('button', { name: '暂停中…' }) as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
   });
 });

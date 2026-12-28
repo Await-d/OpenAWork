@@ -40,6 +40,7 @@ afterEach(() => {
   useDisplayPreferencesStore.setState({
     showReasoningBlock: true,
     executionTraceMode: 'collapse-after-answer',
+    foldLongMessages: false,
   });
 });
 
@@ -261,7 +262,8 @@ describe('renderChatMessageContentWithOptions', () => {
    * 把整页撑开。这条用例锁住渲染入口的分流——非 assistant 角色必须走折叠，而不是原样
    * 返回正文字符串。
    */
-  it('用户角色超长正文默认折叠，短正文不折叠', () => {
+  it('用户角色超长正文在开启折叠设置时默认折叠，短正文不折叠', () => {
+    useDisplayPreferencesStore.setState({ foldLongMessages: true });
     const longUserMessage: ChatMessage = {
       id: 'user-long',
       role: 'user',
@@ -512,6 +514,10 @@ describe('折叠执行过程', () => {
 });
 
 describe('思考内容的折叠提示只有一层', () => {
+  beforeEach(() => {
+    useDisplayPreferencesStore.setState({ foldLongMessages: true });
+  });
+
   /** 超过消息级折叠阈值（1500 字符），用于触发 CollapsibleAssistantContent。 */
   const longReasoningText = Array.from(
     { length: 80 },

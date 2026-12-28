@@ -102,6 +102,8 @@ export interface TeamPageMiddleAreaProps {
   readonly conversationMultiLayerMode?: MultiLayerViewMode;
   readonly onConversationViewModeChange?: (mode: ViewMode) => void;
   readonly onConversationMultiLayerModeChange?: (mode: MultiLayerViewMode) => void;
+  /** 手机端状态横幅 / 子状态栏右侧的运行控制（如暂停全部 / 恢复全部）。 */
+  readonly conversationRunStateActions?: ReactNode;
   /** 终端面板（QuickTerminalPanel）：叠在中栏底部，由 TeamPageV2 控制开关。 */
   readonly terminalPanel?: ReactNode;
   readonly topBar: ReactNode;
@@ -161,6 +163,7 @@ export function TeamPageMiddleArea({
   conversationMultiLayerMode,
   onConversationViewModeChange,
   onConversationMultiLayerModeChange,
+  conversationRunStateActions,
   terminalPanel,
   topBar,
   workspaceSuggestions,
@@ -375,6 +378,7 @@ export function TeamPageMiddleArea({
         onViewModeChange={onConversationViewModeChange}
         onMultiLayerModeChange={onConversationMultiLayerModeChange}
         hideViewModeToggle={conversationViewMode !== undefined}
+        conversationRunStateActions={conversationRunStateActions}
         beforeMessages={classicOpsChrome}
         afterMessages={conversationTailCards}
         fixedAfterMessages={conversationFixedTailCards}
@@ -529,6 +533,7 @@ export function TeamPageMiddleArea({
             onConversationViewModeChange={onConversationViewModeChange}
             onConversationMultiLayerModeChange={onConversationMultiLayerModeChange}
             hideConversationViewModeToggle={conversationViewMode !== undefined}
+            conversationRunStateActions={conversationRunStateActions}
             onOpenSession={onOpenSession}
             conversationBeforeMessages={
               // reception 内嵌路径也挂 classic 运营条；子 session 覆盖路径在 messagesOverride 内已注入

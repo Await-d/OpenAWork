@@ -222,11 +222,21 @@ export function readModelHistoryContext(messages: readonly MessageWithParts[]): 
   readonly latestUserMessageId: string | null;
   readonly failedRequestBaseIds: ReadonlySet<string>;
 } {
-  const failedRequestBaseIds = new Set<string>();
+  // 按 base 请求 id 记录该请求族「最后一条」assistant 消息是否 error：
+  // 只有终轮是 error 的请求才整请求失败。若 error 消息之后同一请求又产生了
+  // 新的 assistant 轮次（请求仍在继续，例如传输层错误被中途上报），不能把
+  // 整族中间轮与工具结果从模型上下文剔除——否则模型每轮只剩用户消息，
+  // 会重复第一次工具调用直到无限循环。
+  const lastAssistantIsErrorByBase = new Map<string, boolean>();
   for (const msg of messages) {
-    if (msg.info.role !== 'assistant' || msg.info.status !== 'error') continue;
+    if (msg.info.role !== 'assistant') continue;
     const base = toBaseRequestId(msg.info.clientRequestId);
-    if (base.length > 0) failedRequestBaseIds.add(base);
+    if (base.length === 0) continue;
+    lastAssistantIsErrorByBase.set(base, msg.info.status === 'error');
+  }
+  const failedRequestBaseIds = new Set<string>();
+  for (const [base, isError] of lastAssistantIsErrorByBase) {
+    if (isError) failedRequestBaseIds.add(base);
   }
   let latestUserMessageId: string | null = null;
   for (let index = messages.length - 1; index >= 0; index -= 1) {

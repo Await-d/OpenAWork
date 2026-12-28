@@ -14,7 +14,10 @@ import { logGatewayWarn } from '../infra/gateway-logger.js';
 import { isPathWithinRoot, resolveWorkspaceEntryPath } from '../workspace/workspace-paths.js';
 import { listWorkspaceReviewChangesWithAvailability } from '../workspace/workspace-review.js';
 import { buildFileDiff } from '../tools/file-diff-format.js';
-import { captureBeforeWriteBackup, readSessionFileBackupContent } from './session-file-backup-store.js';
+import {
+  captureBeforeWriteBackup,
+  readSessionFileBackupContent,
+} from './session-file-backup-store.js';
 import { deleteRequestFileDiffs } from './session-file-diff-store.js';
 
 export function toWorkspaceRelativeCandidate(rootPath: string, filePath: string): string {
@@ -26,7 +29,10 @@ export function toWorkspaceRelativeCandidate(rootPath: string, filePath: string)
   return filePath.replace(/^\//, '');
 }
 
-export async function buildWorkspaceReviewSummary(input: { filePaths: string[]; workspaceRoot: string }) {
+export async function buildWorkspaceReviewSummary(input: {
+  filePaths: string[];
+  workspaceRoot: string;
+}) {
   const review = await listWorkspaceReviewChangesWithAvailability(input.workspaceRoot);
   if (!review.available) {
     return {

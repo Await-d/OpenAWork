@@ -2,7 +2,6 @@ import { useEffect, useState } from 'react';
 import { MEDIA } from '../../../styles/breakpoints.js';
 
 const COMPACT_ACTION_LABEL_QUERY = MEDIA.narrowMobile;
-const STACKED_TEAM_TITLEBAR_QUERY = MEDIA.compactMobile;
 /**
  * 手机档（≤640px）与 `FusionSidebar` 的 `compactViewport` 同源。
  *
@@ -18,7 +17,6 @@ const COMPACT_SIDEBAR_ENTRY_QUERY = MEDIA.compactMobile;
 
 export interface TitlebarResponsiveState {
   readonly compactActionLabels: boolean;
-  readonly stackedTeamTitlebar: boolean;
   /** 手机档：标题栏需要承载会话侧栏抽屉的开关入口。 */
   readonly compactSidebarEntry: boolean;
 }
@@ -50,7 +48,6 @@ function useTitlebarMediaQuery(query: string): boolean {
 export function useTitlebarResponsiveState(): TitlebarResponsiveState {
   return {
     compactActionLabels: useTitlebarMediaQuery(COMPACT_ACTION_LABEL_QUERY),
-    stackedTeamTitlebar: useTitlebarMediaQuery(STACKED_TEAM_TITLEBAR_QUERY),
     compactSidebarEntry: useTitlebarMediaQuery(COMPACT_SIDEBAR_ENTRY_QUERY),
   };
 }

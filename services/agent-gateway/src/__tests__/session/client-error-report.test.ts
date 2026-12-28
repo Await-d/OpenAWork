@@ -1,161 +1,153 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { closeDb, connectDb, migrate, sqliteGet, sqliteRun } from '../../infra/db.js';
+import { appendSessionMessageV2 } from '../../message/message-v2-adapter.js';
+import { persistClientStreamErrorMessage } from '../../session/client-error-report.js';
 
-const mocks = vi.hoisted(() => ({
-  appendSessionMessageV2: vi.fn((input: { content: { text: string }[] }) => ({
-    id: 'msg-new',
-    ...input,
-  })),
-  getSessionMessageByRequestId: vi.fn(),
-}));
+const previousDatabasePath = process.env['OPENAWORK_DATABASE_PATH'];
 
-vi.mock('../../message/message-v2-adapter.js', () => ({
-  appendSessionMessageV2: mocks.appendSessionMessageV2,
-  getSessionMessageByRequestId: mocks.getSessionMessageByRequestId,
-}));
+const USER_ID = 'user-client-error-report';
+const SESSION_ID = 'session-client-error-report';
+const CLIENT_REQUEST_ID = 'req-client-error-report';
 
-import {
-  buildClientStreamErrorText,
-  clientStreamErrorReportSchema,
-  persistClientStreamErrorMessage,
-} from '../../session/client-error-report.js';
+function countAssistantRows(): number {
+  return (
+    sqliteGet<{ n: number }>(
+      "SELECT count(*) AS n FROM message_v2 WHERE session_id = ? AND role = 'assistant'",
+      [SESSION_ID],
+    )?.n ?? 0
+  );
+}
 
-const BASE_REPORT = {
-  clientRequestId: 'req-1',
-  code: 'SSE_ERROR',
-  message: 'SSE 连接异常。',
-};
+function countAssistantRowsByExactRequestId(clientRequestId: string): number {
+  return (
+    sqliteGet<{ n: number }>(
+      "SELECT count(*) AS n FROM message_v2 WHERE session_id = ? AND role = 'assistant' AND client_request_id = ?",
+      [SESSION_ID, clientRequestId],
+    )?.n ?? 0
+  );
+}
+
+beforeAll(async () => {
+  await closeDb();
+  process.env['OPENAWORK_DATABASE_PATH'] = ':memory:';
+  await connectDb();
+  await migrate();
+});
+
+afterAll(async () => {
+  await closeDb();
+  if (previousDatabasePath === undefined) delete process.env['OPENAWORK_DATABASE_PATH'];
+  else process.env['OPENAWORK_DATABASE_PATH'] = previousDatabasePath;
+});
 
 beforeEach(() => {
-  mocks.appendSessionMessageV2.mockClear();
-  mocks.getSessionMessageByRequestId.mockReset();
-  mocks.getSessionMessageByRequestId.mockReturnValue(null);
-});
-
-describe('buildClientStreamErrorText', () => {
-  it('正文格式与网关侧 buildErrorContent 一致，前端解析器可直接还原错误卡片', () => {
-    expect(buildClientStreamErrorText({ code: 'SSE_ERROR', message: 'SSE 连接异常。' })).toBe(
-      '[错误: SSE_ERROR] SSE 连接异常。',
-    );
-  });
-
-  it('技术详情追加在「技术详情：」之后', () => {
-    expect(
-      buildClientStreamErrorText({
-        code: 'WS_CLOSED',
-        message: 'WebSocket 连接已关闭。',
-        technicalDetail: '连接在流式传输过程中中断。',
-      }),
-    ).toBe('[错误: WS_CLOSED] WebSocket 连接已关闭。\n\n技术详情：连接在流式传输过程中中断。');
-  });
-
-  it('技术详情与摘要重复时不重复追加', () => {
-    expect(
-      buildClientStreamErrorText({
-        code: 'SSE_ERROR',
-        message: 'SSE 连接异常。',
-        technicalDetail: 'SSE 连接异常。',
-      }),
-    ).toBe('[错误: SSE_ERROR] SSE 连接异常。');
-  });
-
-  it('产出的正文能通过前端 looksLikeAssistantErrorContent 的前缀判定', () => {
-    const text = buildClientStreamErrorText({ code: 'WS_INVALID_PAYLOAD', message: '解析失败。' });
-    expect(/^\[错误:\s*[A-Za-z0-9_]+\]/.test(text)).toBe(true);
-  });
-});
-
-describe('clientStreamErrorReportSchema', () => {
-  it('拒绝无法通过前端前缀正则的错误码', () => {
-    expect(
-      clientStreamErrorReportSchema.safeParse({ ...BASE_REPORT, code: 'SSE-ERROR' }).success,
-    ).toBe(false);
-  });
-
-  it('拒绝超长正文与技术详情', () => {
-    expect(
-      clientStreamErrorReportSchema.safeParse({ ...BASE_REPORT, message: 'x'.repeat(2_001) })
-        .success,
-    ).toBe(false);
-    expect(
-      clientStreamErrorReportSchema.safeParse({
-        ...BASE_REPORT,
-        technicalDetail: 'x'.repeat(4_001),
-      }).success,
-    ).toBe(false);
-  });
+  sqliteRun('DELETE FROM part_v2', []);
+  sqliteRun('DELETE FROM message_v2', []);
+  sqliteRun('DELETE FROM sessions', []);
+  sqliteRun('DELETE FROM users', []);
+  sqliteRun('INSERT INTO users (id, email, password_hash) VALUES (?, ?, ?)', [
+    USER_ID,
+    'client-error-report@example.test',
+    'test',
+  ]);
+  sqliteRun(
+    'INSERT INTO sessions (id, user_id, title, metadata_json, state_status) VALUES (?, ?, ?, ?, ?)',
+    [SESSION_ID, USER_ID, 'client error report', '{}', 'running'],
+  );
 });
 
 describe('persistClientStreamErrorMessage', () => {
-  it('没有既有消息时落库 assistant + status=error，并带上 clientRequestId', () => {
-    const result = persistClientStreamErrorMessage({
-      sessionId: 'session-1',
-      userId: 'user-1',
-      report: { ...BASE_REPORT, technicalDetail: '连接在收到 SSE 响应前中断。' },
-    });
-
-    expect(result).toEqual({ outcome: 'persisted', messageId: 'msg-new' });
-    expect(mocks.appendSessionMessageV2).toHaveBeenCalledTimes(1);
-    expect(mocks.appendSessionMessageV2).toHaveBeenCalledWith(
-      expect.objectContaining({
-        clientRequestId: 'req-1',
-        content: [
-          {
-            type: 'text',
-            text: '[错误: SSE_ERROR] SSE 连接异常。\n\n技术详情：连接在收到 SSE 响应前中断。',
-          },
-        ],
-        role: 'assistant',
-        sessionId: 'session-1',
-        status: 'error',
-        userId: 'user-1',
-      }),
-    );
-  });
-
-  it('网关侧已落库失败时幂等丢弃，不写第二条', () => {
-    mocks.getSessionMessageByRequestId.mockReturnValue({
-      message: { id: 'msg-gateway' },
-      status: 'error',
-    });
-
-    const result = persistClientStreamErrorMessage({
-      sessionId: 'session-1',
-      userId: 'user-1',
-      report: BASE_REPORT,
-    });
-
-    expect(result).toEqual({ outcome: 'deduplicated', messageId: 'msg-gateway' });
-    expect(mocks.appendSessionMessageV2).not.toHaveBeenCalled();
-  });
-
-  it('该请求已成功完成时不把迟到的传输错误反写成失败', () => {
-    mocks.getSessionMessageByRequestId.mockReturnValue({
-      message: { id: 'msg-final' },
+  it('请求作用域已有中间轮 assistant 消息时跳过客户端错误上报', () => {
+    const intermediate = appendSessionMessageV2({
+      sessionId: SESSION_ID,
+      userId: USER_ID,
+      role: 'assistant',
+      content: [{ type: 'text', text: '正在读取文件' }],
+      clientRequestId: `${CLIENT_REQUEST_ID}:assistant:1`,
       status: 'final',
     });
 
     const result = persistClientStreamErrorMessage({
-      sessionId: 'session-1',
-      userId: 'user-1',
-      report: BASE_REPORT,
+      sessionId: SESSION_ID,
+      userId: USER_ID,
+      report: {
+        clientRequestId: CLIENT_REQUEST_ID,
+        code: 'SSE_ERROR',
+        message: 'SSE 连接异常。',
+        technicalDetail: '连接在收到 SSE 响应前中断。',
+      },
     });
 
-    expect(result).toEqual({ outcome: 'skipped_existing', messageId: 'msg-final' });
-    expect(mocks.appendSessionMessageV2).not.toHaveBeenCalled();
+    expect(result.outcome).toBe('skipped_existing');
+    expect(result.messageId).toBe(intermediate.id);
+    // 不得把正在运行的请求写成 base 请求的 error 终轮：否则
+    // `failedRequestBaseIds` 会把整族中间轮从模型上下文剔除并引发重复工具调用循环。
+    expect(countAssistantRowsByExactRequestId(CLIENT_REQUEST_ID)).toBe(0);
+    expect(countAssistantRows()).toBe(1);
   });
 
-  it('幂等准入按 role=assistant + clientRequestId 查询', () => {
-    persistClientStreamErrorMessage({
-      sessionId: 'session-1',
-      userId: 'user-1',
-      report: BASE_REPORT,
+  it('请求作用域没有 assistant 消息时仍写入 error 终轮', () => {
+    const result = persistClientStreamErrorMessage({
+      sessionId: SESSION_ID,
+      userId: USER_ID,
+      report: {
+        clientRequestId: CLIENT_REQUEST_ID,
+        code: 'SSE_ERROR',
+        message: 'SSE 连接异常。',
+      },
     });
 
-    expect(mocks.getSessionMessageByRequestId).toHaveBeenCalledWith({
-      clientRequestId: 'req-1',
-      role: 'assistant',
-      sessionId: 'session-1',
-      userId: 'user-1',
+    expect(result.outcome).toBe('persisted');
+    expect(countAssistantRowsByExactRequestId(CLIENT_REQUEST_ID)).toBe(1);
+  });
+
+  it('已有同一请求的 error 终轮时返回 deduplicated 且不重复写入', () => {
+    const first = persistClientStreamErrorMessage({
+      sessionId: SESSION_ID,
+      userId: USER_ID,
+      report: {
+        clientRequestId: CLIENT_REQUEST_ID,
+        code: 'SSE_ERROR',
+        message: 'SSE 连接异常。',
+      },
     });
+    const second = persistClientStreamErrorMessage({
+      sessionId: SESSION_ID,
+      userId: USER_ID,
+      report: {
+        clientRequestId: CLIENT_REQUEST_ID,
+        code: 'SSE_ERROR',
+        message: 'SSE 连接异常。',
+      },
+    });
+
+    expect(first.outcome).toBe('persisted');
+    expect(second.outcome).toBe('deduplicated');
+    expect(second.messageId).toBe(first.messageId);
+    expect(countAssistantRowsByExactRequestId(CLIENT_REQUEST_ID)).toBe(1);
+  });
+
+  it('已有同一请求的 final 终轮时返回 skipped_existing', () => {
+    appendSessionMessageV2({
+      sessionId: SESSION_ID,
+      userId: USER_ID,
+      role: 'assistant',
+      content: [{ type: 'text', text: '已完成' }],
+      clientRequestId: CLIENT_REQUEST_ID,
+      status: 'final',
+    });
+
+    const result = persistClientStreamErrorMessage({
+      sessionId: SESSION_ID,
+      userId: USER_ID,
+      report: {
+        clientRequestId: CLIENT_REQUEST_ID,
+        code: 'SSE_ERROR',
+        message: 'SSE 连接异常。',
+      },
+    });
+
+    expect(result.outcome).toBe('skipped_existing');
+    expect(countAssistantRowsByExactRequestId(CLIENT_REQUEST_ID)).toBe(1);
   });
 });

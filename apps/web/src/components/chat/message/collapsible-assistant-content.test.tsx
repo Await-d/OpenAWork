@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { cleanup, render, screen } from '@testing-library/react';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('mermaid', () => ({
   default: {
@@ -12,6 +12,7 @@ vi.mock('mermaid', () => ({
 }));
 
 import { CollapsibleAssistantContent } from './collapsible-assistant-content.js';
+import { useDisplayPreferencesStore } from '../../../stores/settings/display-preferences.js';
 import { parseSubagentResultBlocks } from '@openAwork/shared';
 import type { SubagentResultSection } from '@openAwork/shared';
 
@@ -39,9 +40,29 @@ function buildSections(content: string): readonly SubagentResultSection[] {
   return parseSubagentResultBlocks(content);
 }
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  useDisplayPreferencesStore.setState({ foldLongMessages: false });
+});
+
+beforeEach(() => {
+  useDisplayPreferencesStore.setState({ foldLongMessages: true });
+});
 
 describe('CollapsibleAssistantContent 的子代理结果豁免', () => {
+  it('关闭折叠设置时，普通长文不做消息级折叠', () => {
+    useDisplayPreferencesStore.setState({ foldLongMessages: false });
+
+    render(
+      <CollapsibleAssistantContent content={LONG_FILLER} messageId="m-off">
+        <div>content-rendered</div>
+      </CollapsibleAssistantContent>,
+    );
+
+    expect(screen.queryByText(/展开全部 ·/)).toBeNull();
+    expect(screen.getByText('content-rendered')).toBeTruthy();
+  });
+
   it('带可见 <results> 结果节时不做消息级折叠（即使正文超长）', () => {
     const content = `${LONG_FILLER}\n\n${EXPLORE_RESULTS}`;
     const sections = buildSections(content);

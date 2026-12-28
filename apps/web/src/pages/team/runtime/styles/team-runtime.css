@@ -289,9 +289,9 @@
   backdrop-filter: none;
 }
 
-.team-v2-root[data-breakpoint='mobile'] .team-v2-pane--main {
-  padding-bottom: calc(72px + env(safe-area-inset-bottom));
-}
+/* 手机端主面板不再额外预留底部留白：team 页没有移动端底部导航条，
+   composer 的底距与安全区已由 ChatComposer.css 自行处理；
+   历史上为底栏预留的 72px 会在输入框下方留出一截死空白。 */
 
 .team-v2-root[data-breakpoint='mobile'] .team-v2-session-context-strip {
   grid-template-columns: minmax(0, 1fr);
@@ -1571,4 +1571,33 @@
       transform: none;
     }
   }
+}
+
+/* ── 宽屏左侧运行侧栏（工作流画布 / 实时执行流 / 待澄清）────────────── */
+/* 侧栏只占消息列左侧留白；画布卡片撑满侧栏，节点在窄侧栏里自动折行。 */
+.team-conversation-left-rail .team-wf-root {
+  width: 100%;
+  max-width: none;
+  margin: 0;
+  align-self: stretch;
+}
+.team-conversation-left-rail .team-wf-graph {
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  min-width: 0;
+}
+/* 画布位于侧栏顶部，向上没有展开空间：浮层改为向下展开，并解除按上方空间算出的限高。 */
+.team-conversation-left-rail .team-wf-overlay {
+  top: calc(100% + var(--spacing-2));
+  bottom: auto;
+  width: 100%;
+  max-height: min(440px, 56vh);
+}
+/* 左侧详情对话面板：占满侧栏剩余高度，内部由嵌套的只读会话视图滚动。 */
+.team-conversation-left-rail .team-left-rail-detail {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-radius: 10px;
 }

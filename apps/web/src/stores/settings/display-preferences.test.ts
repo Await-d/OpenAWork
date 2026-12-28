@@ -68,6 +68,14 @@ describe('useDisplayPreferencesStore', () => {
     expect(useDisplayPreferencesStore.getState().metaLineScope).toBe('latest');
   });
 
+  it('超长消息折叠默认关闭，可由设置显式开启', async () => {
+    const { useDisplayPreferencesStore } = await import('./display-preferences.js');
+
+    expect(useDisplayPreferencesStore.getState().foldLongMessages).toBe(false);
+    useDisplayPreferencesStore.getState().setFoldLongMessages(true);
+    expect(useDisplayPreferencesStore.getState().foldLongMessages).toBe(true);
+  });
+
   it('v8 状态升级到 v9 时不会重开用户显式关闭的 fileEdit', async () => {
     window.localStorage.setItem(
       STORAGE_KEY,

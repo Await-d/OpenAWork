@@ -806,13 +806,109 @@ export function validateParsedTasks(tasks: ParsedTaskLine[]): string[] {
   return issues;
 }
 
+export type DispatchTaskRole = 'executor' | 'reviewer';
+
+export interface TaskDependencyGraphNode {
+  taskId: string;
+  parallel: boolean;
+  deps?: readonly string[];
+  depsExplicit?: boolean;
+  ownedPaths: readonly string[];
+  role: DispatchTaskRole;
+}
+
+export interface TaskDependencyGraphEdge {
+  taskId: string;
+  dependsOn: string[];
+}
+
+export function resolveDispatchTaskProfile(
+  task: ParsedTaskLine,
+  context?: string | null,
+): TaskProfile {
+  return (
+    task.explicitProfile ??
+    inferTaskProfile({
+      title: task.title,
+      context: context ?? '',
+      story: task.story,
+    })
+  );
+}
+
+/**
+ * `KIND:review` 只有在纯只读审查时才派给 reviewer；如果任务声明了 Create/Modify
+ * 文件（典型是「盘点/形成基线文档」这类审计任务），reviewer 没有写工具，必须按
+ * executor 派发，否则 reviewer 会回报「无法评审（产物缺失）」并卡死下游依赖。
+ */
+export function resolveDispatchTaskRole(
+  task: ParsedTaskLine,
+  taskProfile: TaskProfile,
+): DispatchTaskRole {
+  const taskWritesFiles = task.fileEntries.some(
+    (entry) => entry.kind === 'create' || entry.kind === 'modify',
+  );
+  return taskProfile.kind === 'review' && !taskWritesFiles ? 'reviewer' : 'executor';
+}
+
+function pathsOverlapForDispatch(left: string, right: string): boolean {
+  const current = normalizeComparablePath(left).replace(/\/$/, '');
+  const previous = normalizeComparablePath(right).replace(/\/$/, '');
+  return (
+    current === previous || current.startsWith(`${previous}/`) || previous.startsWith(`${current}/`)
+  );
+}
+
+/**
+ * 计算 tasks 依赖图的声明边（与 `buildDispatchPackages` 实际派发规则同口径）。
+ *
+ * 规则：
+ *   - 显式 `[DEPS:...]` 原样保留；
+ *   - 缺少依赖标记且未标 `[P]` 的旧格式任务，依赖前一个非 `[P]` 任务（串行兜底）；
+ *   - 文件责任范围（含目录前缀）重叠的任务串行；
+ *   - reviewer 等待此前全部 executor（至少依赖关系上如此），避免只读评审与写入并行。
+ *
+ * 独立函数供 dispatch 与 planning contract 校验共用，避免校验看到的依赖图与真实
+ * 派发图不一致（例如校验以为可并行、实际因路径重叠被串行）。
+ */
+export function computeTaskDependencies(
+  nodes: readonly TaskDependencyGraphNode[],
+): TaskDependencyGraphEdge[] {
+  const edges: TaskDependencyGraphEdge[] = [];
+  const processed: TaskDependencyGraphNode[] = [];
+  let lastNonParallelTaskId: string | null = null;
+
+  for (const node of nodes) {
+    const dependsOn = new Set(node.deps ?? []);
+    if (node.deps === undefined && !node.parallel && !node.depsExplicit && lastNonParallelTaskId) {
+      dependsOn.add(lastNonParallelTaskId);
+    }
+    for (const prev of processed) {
+      const overlaps = node.ownedPaths.some((path) =>
+        prev.ownedPaths.some((previousPath) => pathsOverlapForDispatch(path, previousPath)),
+      );
+      if ((node.role === 'reviewer' && prev.role === 'executor') || overlaps) {
+        dependsOn.add(prev.taskId);
+      }
+    }
+    edges.push({ taskId: node.taskId, dependsOn: [...dependsOn] });
+    processed.push(node);
+    if (!node.parallel) {
+      lastNonParallelTaskId = node.taskId;
+    }
+  }
+
+  return edges;
+}
+
 /**
  * 根据解析出的任务列表，构建 dispatch_packages。
  *
  * 规则：
  *   - 标记 [P] 的任务 → role=executor，可并行
- *   - 未标记 [P] 的任务 → role=executor，串行（dependsOn 前一个）
- *   - 最后一个 phase 的任务如果是 review 相关 → role=reviewer
+ *   - 未标记 [P] 且无显式依赖的旧格式任务 → 串行兜底（依赖前一个非 [P] 任务）
+ *   - 显式 `[DEPS:T001,T002]` 优先；`[DEPS:无]` 不串行化
+ *   - 纯只读 review 任务 → role=reviewer
  */
 export function buildDispatchPackages(input: {
   tasks: ParsedTaskLine[];
@@ -840,61 +936,38 @@ export function buildDispatchPackages(input: {
   }
   const packages: DispatchPackage[] = [];
   const assignmentCounts = new Map<string, number>();
-  let lastNonParallelHandoffId: string | null = null;
 
   const cappedTasks =
     typeof input.maxPackages === 'number' && input.maxPackages > 0
       ? input.tasks.slice(0, input.maxPackages)
       : input.tasks;
 
-  for (const task of cappedTasks) {
-    const taskProfile =
-      task.explicitProfile ??
-      inferTaskProfile({
-        title: task.title,
-        context: input.context,
-        story: task.story,
-      });
-    const taskWritesFiles = task.fileEntries.some(
-      (entry) => entry.kind === 'create' || entry.kind === 'modify',
-    );
-    // `KIND:review` 只有在纯只读审查时才派给 reviewer；如果任务声明了 Create/Modify
-    // 文件（典型是「盘点/形成基线文档」这类审计任务），reviewer 没有写工具，必须按
-    // executor 派发，否则 reviewer 会回报「无法评审（产物缺失）」并卡死下游依赖。
-    const role: DispatchPackage['role'] =
-      taskProfile.kind === 'review' && !taskWritesFiles ? 'reviewer' : 'executor';
+  const preparedTasks = cappedTasks.map((task) => {
+    const taskProfile = resolveDispatchTaskProfile(task, input.context);
+    const role = resolveDispatchTaskRole(task, taskProfile);
+    const ownedPaths =
+      task.ownedPaths.length > 0 ? task.ownedPaths : extractComparablePathsFromText(task.title);
+    return { task, taskProfile, role, ownedPaths };
+  });
+  const dependencyEdges = computeTaskDependencies(
+    preparedTasks.map(({ task, role, ownedPaths }) => ({
+      taskId: task.taskId,
+      parallel: task.parallel,
+      ...(task.deps !== undefined ? { deps: task.deps } : {}),
+      ...(task.depsExplicit ? { depsExplicit: true } : {}),
+      ownedPaths,
+      role,
+    })),
+  );
+
+  for (let index = 0; index < preparedTasks.length; index += 1) {
+    const { task, taskProfile, role, ownedPaths } = preparedTasks[index]!;
     const toolsets: ToolsetCategory[] =
       role === 'reviewer'
         ? (input.reviewerToolsets ?? ['read', 'lsp', 'review'])
         : (input.executorToolsets ?? ['read', 'write', 'shell', 'lsp', 'test', 'desktop']);
+    const dependsOn = dependencyEdges[index]?.dependsOn ?? [];
 
-    const ownedPaths =
-      task.ownedPaths.length > 0 ? task.ownedPaths : extractComparablePathsFromText(task.title);
-    const dependsOn = new Set(task.deps ?? []);
-    if (
-      task.deps === undefined &&
-      !task.parallel &&
-      !task.depsExplicit &&
-      lastNonParallelHandoffId
-    ) {
-      dependsOn.add(lastNonParallelHandoffId);
-    }
-    for (const prev of packages) {
-      const overlaps = ownedPaths.some((path) =>
-        prev.ownedPaths.some((previousPath) => {
-          const current = normalizeComparablePath(path).replace(/\/$/, '');
-          const previous = normalizeComparablePath(previousPath).replace(/\/$/, '');
-          return (
-            current === previous ||
-            current.startsWith(`${previous}/`) ||
-            previous.startsWith(`${current}/`)
-          );
-        }),
-      );
-      if ((role === 'reviewer' && prev.role === 'executor') || overlaps) {
-        dependsOn.add(prev.taskMarkers.taskId);
-      }
-    }
     const assignedMember = resolveAssignedMember({
       context: input.context,
       goal: task.title,
@@ -930,10 +1003,6 @@ export function buildDispatchPackages(input: {
       dependsOn: [...dependsOn],
     };
     packages.push(pkg);
-
-    if (!task.parallel) {
-      lastNonParallelHandoffId = task.taskId;
-    }
   }
 
   appendParallelPeerContext(packages);

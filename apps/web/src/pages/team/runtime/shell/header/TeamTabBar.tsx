@@ -426,6 +426,8 @@ export interface TeamTabBarProps {
   trailingSlot?: ReactNode;
   /** 单行模式下，导航行尾部的终端入口（终端列表 / 快捷终端面板开关）。 */
   terminalControlsSlot?: ReactNode;
+  /** 单行模式下，导航行尾部的运行控制（如手机端暂停全部 / 恢复全部）。 */
+  runStateActionsSlot?: ReactNode;
   /** 当前选中的团队根会话 id：运行状态胶囊只聚合该会话子树，避免跨团队串台。 */
   selectedSessionId?: string | null;
 }
@@ -465,6 +467,7 @@ export function TeamTabBar({
   hideRunStatePill = false,
   trailingSlot,
   terminalControlsSlot,
+  runStateActionsSlot,
   selectedSessionId = null,
 }: TeamTabBarProps) {
   const subTabs: ReadonlyArray<SubTabDef> =
@@ -491,6 +494,7 @@ export function TeamTabBar({
         hideRunStatePill={hideRunStatePill}
         trailingSlot={trailingSlot}
         terminalControlsSlot={terminalControlsSlot}
+        runStateActionsSlot={runStateActionsSlot}
         selectedSessionId={selectedSessionId}
       />
     );
@@ -606,6 +610,7 @@ type SingleRowProps = Pick<
   | 'hideRunStatePill'
   | 'trailingSlot'
   | 'terminalControlsSlot'
+  | 'runStateActionsSlot'
   | 'selectedSessionId'
 >;
 
@@ -635,6 +640,7 @@ function SingleRowTabBar({
   hideRunStatePill = false,
   trailingSlot,
   terminalControlsSlot,
+  runStateActionsSlot,
   selectedSessionId = null,
 }: SingleRowProps) {
   // 上下文行是否需要让 centerSlot 降级为独立状态行。初值 false（先按合并渲染），
@@ -1018,6 +1024,7 @@ function SingleRowTabBar({
         <span ref={actionsRef} style={SINGLE_ACTIONS_STYLE}>
           {terminalControlsSlot}
           {hideRunStatePill ? null : <TeamRunStatePill sessionId={selectedSessionId} />}
+          {runStateActionsSlot}
           {showOffice ? (
             <button
               type="button"

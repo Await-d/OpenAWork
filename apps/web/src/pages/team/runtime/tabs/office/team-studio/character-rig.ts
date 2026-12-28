@@ -62,7 +62,7 @@ export function createCharacterRig(gl: WebGLRenderingContext): CharacterRig {
   const figureMeshes: Partial<Record<StudioSeatId, UploadedFigure>> = {};
   const poseBySeat: Partial<Record<StudioSeatId, StudioPose>> = {};
   const styleBySeat: Partial<Record<StudioSeatId, number>> = {};
-  const walkMeshes = new Map<number, UploadedFigure>();
+  const walkMeshes = new Map<string, UploadedFigure>();
   const poseTransitions = new Map<
     StudioSeatId,
     { old: UploadedFigure; oldPose: StudioPose; t: number; duration: number }
@@ -92,6 +92,10 @@ export function createCharacterRig(gl: WebGLRenderingContext): CharacterRig {
       if (data) out.head[key] = uploadMeshData(gl, data);
     }
     return out;
+  }
+
+  function walkKey(styleIndex: number, seatY: number): string {
+    return `${styleIndex}:${seatY.toFixed(3)}`;
   }
 
   function buildFor(seat: StudioSeatId, styleIndex: number, pose: StudioPose): UploadedFigure {
@@ -138,9 +142,11 @@ export function createCharacterRig(gl: WebGLRenderingContext): CharacterRig {
   }
 
   function ensureWalk(seat: StudioSeatId, styleIndex: number): void {
-    if (walkMeshes.has(styleIndex)) return;
+    const seatY = getSeatLayout(seat).seatY;
+    const key = walkKey(styleIndex, seatY);
+    if (walkMeshes.has(key)) return;
     try {
-      walkMeshes.set(styleIndex, buildFor(seat, styleIndex, 'walk'));
+      walkMeshes.set(key, buildFor(seat, styleIndex, 'walk'));
     } catch (err) {
       console.warn('[TeamStudio] build walk figure failed:', err);
     }
@@ -148,7 +154,8 @@ export function createCharacterRig(gl: WebGLRenderingContext): CharacterRig {
 
   function markArrival(seat: StudioSeatId): void {
     const style = styleBySeat[seat];
-    if (style != null && walkMeshes.has(style) && poseBySeat[seat] !== 'walk') {
+    const walk = style != null ? walkMeshes.get(walkKey(style, getSeatLayout(seat).seatY)) : null;
+    if (style != null && walk && poseBySeat[seat] !== 'walk') {
       arrivalFades.set(seat, { t: 0, duration: ARRIVAL_FADE_DURATION });
     }
   }
@@ -171,7 +178,8 @@ export function createCharacterRig(gl: WebGLRenderingContext): CharacterRig {
     const current = figureMeshes[seat];
     if (!current) return null;
     const style = styleBySeat[seat];
-    const walk = style != null ? walkMeshes.get(style) : undefined;
+    const walk =
+      style != null ? walkMeshes.get(walkKey(style, getSeatLayout(seat).seatY)) : undefined;
     if (pose === 'walk') {
       return {
         current: walk ?? current,

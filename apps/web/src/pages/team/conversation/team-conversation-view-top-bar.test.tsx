@@ -103,6 +103,24 @@ describe('TeamConversationViewTopBar · compact 嵌入模式', () => {
     expect(screen.getByRole('button', { name: '查看待处理交互' })).toBeTruthy();
   });
 
+  it('runStateActions 渲染在接待层状态横幅右侧（手机端暂停 / 恢复入口）', () => {
+    renderTopBar({
+      roleLayer: 'reception',
+      sessionStateStatus: 'running',
+      runStateActions: <button type="button">暂停全部</button>,
+    });
+    expect(screen.getByRole('button', { name: '暂停全部' })).toBeTruthy();
+  });
+
+  it('runStateActions 也渲染在非接待层子状态进度条右侧', () => {
+    renderTopBar({
+      roleLayer: 'pm1',
+      sessionStateStatus: 'running',
+      runStateActions: <button type="button">暂停全部</button>,
+    });
+    expect(screen.getByRole('button', { name: '暂停全部' })).toBeTruthy();
+  });
+
   it('等待态自动压成单行（compact），隐藏原因 / 下一步 / 阶段进度，保留回答入口', () => {
     renderTopBar({
       roleLayer: 'reception',

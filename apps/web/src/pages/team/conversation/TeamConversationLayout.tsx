@@ -135,6 +135,12 @@ export interface TeamConversationLayoutProps {
   beforeMessagesInline?: ReactNode;
   afterMessages?: ReactNode;
   /**
+   * 宽屏左侧运行侧栏：把工作流画布 / 实时执行流 / 待澄清等固定卡片从输入框上方
+   * 挪到消息列左侧的留白区，避免挤压主对话与 composer 的纵向空间。
+   */
+  leftRail?: ReactNode;
+  leftRailWidth?: number;
+  /**
    * 渲染在内容列**内部**（消息流之内，紧跟最后一条消息之后、随滚动一起流动）的
    * 额外内容。与 `afterMessages`（渲染在滚动区**外**、固定悬浮在 composer 之上）
    * 的关键区别：inline 内容跟随对话流，不会在消息很少时与对话脱节悬浮在底部。
@@ -369,6 +375,39 @@ const SPLIT_INNER_STYLE: CSSProperties = {
   position: 'relative',
 };
 
+const BODY_ROW_STYLE: CSSProperties = {
+  position: 'relative',
+  display: 'flex',
+  flex: 1,
+  minHeight: 0,
+  minWidth: 0,
+};
+
+const MAIN_COLUMN_STYLE: CSSProperties = {
+  display: 'flex',
+  flexDirection: 'column',
+  flex: 1,
+  minWidth: 0,
+  minHeight: 0,
+  overflow: 'hidden',
+};
+
+const LEFT_RAIL_STYLE: CSSProperties = {
+  position: 'absolute',
+  top: 8,
+  bottom: 8,
+  left: 12,
+  zIndex: 1,
+  display: 'flex',
+  flexDirection: 'column',
+  gap: 8,
+  minHeight: 0,
+  // 不用 overflow 裁剪：工作流画布浮层从画布向下展开，需要盖过侧栏边界；
+  // 待澄清面板自身在侧栏内限高滚动（见 TeamConversationView）。
+  overflow: 'visible',
+  boxSizing: 'border-box',
+};
+
 const COMPOSER_FOOTER_LEFT_STYLE: CSSProperties = {
   flex: '1 1 auto',
   minWidth: 0,
@@ -435,6 +474,8 @@ export function TeamConversationLayout(props: TeamConversationLayoutProps): Reac
     beforeMessagesInline,
     afterMessages,
     afterMessagesInline,
+    leftRail,
+    leftRailWidth,
     rightFloatingSlot,
 
     composerDisabled,
@@ -572,6 +613,7 @@ export function TeamConversationLayout(props: TeamConversationLayoutProps): Reac
   const composerFeatures = buildComposerFeatures(composerExtras, {
     permissionModeAvailable: false,
   });
+  const hasLeftRail = Boolean(leftRail && leftRailWidth);
 
   const groupsWithHistoryEdit = useMemo(() => {
     if (!historyEditPrompt) return groupedMessageEntries;
@@ -672,281 +714,298 @@ export function TeamConversationLayout(props: TeamConversationLayoutProps): Reac
         {...(onRetryBranch ? { onRetryBranch } : {})}
       />
 
-      <div style={SPLIT_INNER_STYLE}>
-        <div style={CONVERSATION_STREAM_STYLE}>
-          <ChatSearchOverlay controller={chatSearch} />
-          {beforeMessages}
-          <div
-            ref={scrollRegionRef}
-            onScroll={onScroll}
-            data-testid="chat-scroll-region"
-            style={scrollRegionStyle}
+      <div style={BODY_ROW_STYLE}>
+        {hasLeftRail ? (
+          <aside
+            className="team-conversation-left-rail"
+            aria-label="团队运行侧栏"
+            data-testid="team-conversation-left-rail"
+            style={{ ...LEFT_RAIL_STYLE, width: leftRailWidth }}
           >
-            <div
-              ref={contentColumnRef}
-              data-testid="chat-content-column"
-              style={contentColumnStyle}
-            >
-              {beforeMessagesInline}
-              {showSessionSwitchSkeleton ? <ChatSessionSkeleton /> : null}
-              {showWelcome && welcomeScreen ? (
-                <WelcomeScreen
-                  hasWorkspace={welcomeScreen.hasWorkspace}
-                  dialogueMode={welcomeScreen.dialogueMode}
-                  onNewSession={welcomeScreen.onNewSession}
-                  onOpenWorkspace={welcomeScreen.onOpenWorkspace}
-                  onSelectMode={welcomeScreen.onSelectMode}
-                />
-              ) : null}
-              {showSessionSwitchSkeleton ? (
-                <div ref={bottomRef} style={SKELETON_BOTTOM_SPACER_STYLE} />
-              ) : messages.length > 0 || visibleStreaming || remoteSessionBusyState ? (
-                <>
-                  {hiddenMessageCount > 0 && (
-                    <button
-                      type="button"
-                      data-testid="chat-load-earlier"
-                      onClick={onLoadEarlier}
-                      style={{
-                        ...LOAD_EARLIER_BTN_STYLE,
-                        opacity: isLoadingEarlier ? 0.6 : 1,
-                        cursor: isLoadingEarlier ? 'wait' : 'pointer',
-                      }}
-                    >
-                      <svg
-                        aria-hidden="true"
-                        width="12"
-                        height="12"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        strokeWidth="2"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
+            {leftRail}
+          </aside>
+        ) : null}
+        <div className="team-conversation-main-column" style={MAIN_COLUMN_STYLE}>
+          <div style={SPLIT_INNER_STYLE}>
+            <div style={CONVERSATION_STREAM_STYLE}>
+              <ChatSearchOverlay controller={chatSearch} />
+              {beforeMessages}
+              <div
+                ref={scrollRegionRef}
+                onScroll={onScroll}
+                data-testid="chat-scroll-region"
+                style={scrollRegionStyle}
+              >
+                <div
+                  ref={contentColumnRef}
+                  data-testid="chat-content-column"
+                  style={contentColumnStyle}
+                >
+                  {beforeMessagesInline}
+                  {showSessionSwitchSkeleton ? <ChatSessionSkeleton /> : null}
+                  {showWelcome && welcomeScreen ? (
+                    <WelcomeScreen
+                      hasWorkspace={welcomeScreen.hasWorkspace}
+                      dialogueMode={welcomeScreen.dialogueMode}
+                      onNewSession={welcomeScreen.onNewSession}
+                      onOpenWorkspace={welcomeScreen.onOpenWorkspace}
+                      onSelectMode={welcomeScreen.onSelectMode}
+                    />
+                  ) : null}
+                  {showSessionSwitchSkeleton ? (
+                    <div ref={bottomRef} style={SKELETON_BOTTOM_SPACER_STYLE} />
+                  ) : messages.length > 0 || visibleStreaming || remoteSessionBusyState ? (
+                    <>
+                      {hiddenMessageCount > 0 && (
+                        <button
+                          type="button"
+                          data-testid="chat-load-earlier"
+                          onClick={onLoadEarlier}
+                          style={{
+                            ...LOAD_EARLIER_BTN_STYLE,
+                            opacity: isLoadingEarlier ? 0.6 : 1,
+                            cursor: isLoadingEarlier ? 'wait' : 'pointer',
+                          }}
+                        >
+                          <svg
+                            aria-hidden="true"
+                            width="12"
+                            height="12"
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeWidth="2"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                          >
+                            <path d="M12 19V5" />
+                            <path d="m5 12 7-7 7 7" />
+                          </svg>
+                          {isLoadingEarlier
+                            ? '加载中…'
+                            : `上滑继续加载更早消息（还有 ${hiddenMessageCount} 条）`}
+                        </button>
+                      )}
+                      <ChatMessageGroupList
+                        activeModelId={activeModelId}
+                        activeModelLabel={activeModelLabel}
+                        activeProviderId={activeProviderId}
+                        bottomRef={bottomRef}
+                        currentUserDisplayName={currentUserDisplayName}
+                        currentUserEmail={currentUserEmail}
+                        groups={groupsWithHistoryEdit}
+                        pendingPermissions={pendingPermissions}
+                        providerCatalog={providerCatalog}
+                        resolveInlinePermissionActions={resolveInlinePermissionActions}
+                        scrollRegionRef={scrollRegionRef}
+                        bottomSpacerHeight={0}
+                      />
+                    </>
+                  ) : (
+                    <>
+                      <div
+                        style={{
+                          flex: 1,
+                          display: 'flex',
+                          flexDirection: 'column',
+                          alignItems: 'stretch',
+                          justifyContent: 'center',
+                          width: '100%',
+                          minHeight: 0,
+                        }}
                       >
-                        <path d="M12 19V5" />
-                        <path d="m5 12 7-7 7 7" />
-                      </svg>
-                      {isLoadingEarlier
-                        ? '加载中…'
-                        : `上滑继续加载更早消息（还有 ${hiddenMessageCount} 条）`}
-                    </button>
+                        {emptyContent ?? null}
+                      </div>
+                      <div ref={bottomRef} style={EMPTY_BOTTOM_REF_STYLE} />
+                    </>
                   )}
-                  <ChatMessageGroupList
-                    activeModelId={activeModelId}
-                    activeModelLabel={activeModelLabel}
-                    activeProviderId={activeProviderId}
-                    bottomRef={bottomRef}
-                    currentUserDisplayName={currentUserDisplayName}
-                    currentUserEmail={currentUserEmail}
-                    groups={groupsWithHistoryEdit}
-                    pendingPermissions={pendingPermissions}
-                    providerCatalog={providerCatalog}
-                    resolveInlinePermissionActions={resolveInlinePermissionActions}
-                    scrollRegionRef={scrollRegionRef}
-                    bottomSpacerHeight={0}
-                  />
-                </>
-              ) : (
-                <>
-                  <div
-                    style={{
-                      flex: 1,
-                      display: 'flex',
-                      flexDirection: 'column',
-                      alignItems: 'stretch',
-                      justifyContent: 'center',
-                      width: '100%',
-                      minHeight: 0,
-                    }}
-                  >
-                    {emptyContent ?? null}
-                  </div>
-                  <div ref={bottomRef} style={EMPTY_BOTTOM_REF_STYLE} />
-                </>
-              )}
-              {/* 内容列内部的尾随 slot：跟随对话流、随滚动一起流动。team 用它
+                  {/* 内容列内部的尾随 slot：跟随对话流、随滚动一起流动。team 用它
                   渲染「角色 typing 指示 + 推送条」，让它们紧贴最后一条消息下方，
                   而不是固定悬浮在 composer 之上与对话脱节。 */}
-              {afterMessagesInline}
+                  {afterMessagesInline}
+                </div>
+              </div>
+
+              {showScrollToBottom && (
+                <ChatScrollBottomButton
+                  streaming={streaming}
+                  hasPendingFollowContent={hasPendingFollowContent}
+                  onScrollToBottom={() => onScrollToBottom('smooth', 'latest-edge')}
+                />
+              )}
+              {rightFloatingSlot}
             </div>
           </div>
 
-          {showScrollToBottom && (
-            <ChatScrollBottomButton
-              streaming={streaming}
-              hasPendingFollowContent={hasPendingFollowContent}
-              onScrollToBottom={() => onScrollToBottom('smooth', 'latest-edge')}
+          <ChatStreamErrorBar streamError={streamError} onDismiss={onDismissStreamError} />
+
+          {remoteSessionBusyState && (
+            <SessionRunStateBar
+              checkpointCount={checkpointCount}
+              onOpenRecovery={onOpenRecovery}
+              pendingPermissionsCount={pendingPermissions.length}
+              pendingQuestionsCount={pendingQuestionsCount}
+              staleRunning={staleRunningResync}
+              onResync={onStaleRunningResync}
+              status={remoteSessionBusyState}
+              stopCapability={stopCapability}
             />
           )}
-          {rightFloatingSlot}
+
+          {afterMessages}
+
+          {activePendingQuestion && (
+            <InlineQuestionPanel
+              answers={inlineQuestionAnswers}
+              customInputs={inlineQuestionCustomInputs}
+              editorMode={editorMode}
+              errorMessage={inlineQuestionReplyError ?? undefined}
+              pendingAction={inlineQuestionReplyStatus}
+              request={activePendingQuestion}
+              onDismiss={() => void onReplyInlineQuestion('dismissed')}
+              onSubmit={() => void onReplyInlineQuestion('answered')}
+              onToggleOption={onToggleInlineQuestionOption}
+              onCustomInputChange={onChangeInlineQuestionCustomInput}
+            />
+          )}
+
+          {composerDisabled ? (
+            composerDisabledHint ? (
+              <div
+                role="note"
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: 8,
+                  padding: '12px 16px',
+                  fontSize: 12,
+                  fontWeight: 500,
+                  color: 'var(--fg-default)',
+                  background:
+                    'color-mix(in srgb, var(--accent) 6%, color-mix(in srgb, var(--bg-overlay) 80%, var(--bg-base)))',
+                  borderTop: '1px solid color-mix(in srgb, var(--accent) 25%, transparent)',
+                  flexShrink: 0,
+                }}
+              >
+                <svg
+                  aria-hidden="true"
+                  width="14"
+                  height="14"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  style={{ flexShrink: 0, color: 'var(--accent)' }}
+                >
+                  <circle cx="12" cy="12" r="10" />
+                  <line x1="12" y1="8" x2="12" y2="12" />
+                  <line x1="12" y1="16" x2="12.01" y2="16" />
+                </svg>
+                <span>{composerDisabledHint}</span>
+              </div>
+            ) : null
+          ) : (
+            <UnifiedComposer
+              variant={composerVariant}
+              sessionId={sessionId}
+              currentUserEmail={currentUserEmail}
+              gatewayUrl={gatewayUrl}
+              token={token}
+              streaming={streaming}
+              stoppingStream={stoppingStream}
+              canStopSession={canStopCurrentSessionStream}
+              stopCapability={stopCapability}
+              sessionBusyState={remoteSessionBusyState}
+              editorMode={editorMode}
+              providers={providers}
+              activeProviderId={activeProviderId}
+              activeModelId={activeModelId}
+              activeProvider={activeProvider}
+              activeModelOption={activeModelOption}
+              activeModelCanConfigureThinking={activeModelCanConfigureThinking}
+              activeModelTooltip={activeModelTooltip}
+              dialogueMode={dialogueMode}
+              manualAgentId={manualAgentId}
+              // team 端不渲染审批方式控件（features.permissionMode=false），档位固定为每次询问。
+              permissionMode="ask"
+              fastEnabled={fastEnabled}
+              webSearchEnabled={webSearchEnabled}
+              thinkingEnabled={thinkingEnabled}
+              reasoningEffort={reasoningEffort}
+              imageReferenceArtifacts={imageReferenceArtifacts}
+              selectedImageReferenceArtifactId={selectedImageEditReferenceArtifactId}
+              latestGeneratedImageResult={latestGeneratedImageResult}
+              artifactsWorkspaceHref={artifactsWorkspaceHref}
+              imageGenerationMode={imageGenerationMode}
+              hasConfiguredImageModel={hasConfiguredImageModel}
+              imageGenerationBusy={imageGenerationBusy}
+              imageGenerationDefaults={imageGenerationDefaults}
+              imageModelLabel={imageModelLabel}
+              imagePluginEnabled={imagePluginEnabled}
+              toggleImageGenerationMode={toggleImageGenerationMode}
+              updateImageGenerationDefaults={updateImageGenerationDefaults}
+              composerWorkspaceCatalog={composerWorkspaceCatalog}
+              searchMentionFiles={searchMentionFiles}
+              composerCommandDescriptors={composerCommandDescriptors}
+              agentOptions={agentOptions}
+              effectiveAgentId={effectiveAgentId}
+              defaultAgentLabel={defaultAgentLabel}
+              input={input}
+              setInput={setInput}
+              textareaRef={textareaRef}
+              features={composerFeatures}
+              onSubmit={composerDisabled ? () => undefined : onComposerSubmit}
+              onStop={onStopComposer}
+              onModelSelect={onComposerModelSelect}
+              onRefreshProviders={onRefreshProviders}
+              providersRefreshing={providersRefreshing}
+              onFastModeToggle={onFastModeToggle}
+              onContextWindowOverrideChange={onContextWindowOverrideChange}
+              onToggleWebSearch={onToggleWebSearch}
+              onThinkingEnabledChange={onThinkingEnabledChange}
+              onReasoningEffortChange={onReasoningEffortChange}
+              onManualAgentChange={onManualAgentChange}
+              onClearManualAgentId={onClearManualAgentId}
+              onEditPreviousUserMessage={onEditPreviousUserMessage}
+              onContinueEditingImage={onContinueEditingImage}
+              onNavigateToArtifacts={onNavigateToArtifacts}
+              onSelectImageReferenceArtifactId={onSelectImageReferenceArtifactId}
+              markSessionMetadataDirty={markSessionMetadataDirty}
+              contextUsedTokens={contextUsedTokens}
+              contextMaxTokens={contextMaxTokens}
+              contextIsEstimated={contextIsEstimated}
+              statsData={statsData}
+              placeholder={composerPlaceholder}
+              composerRightSlot={composerRightSlot}
+              composerFooterSlot={
+                // 必须保留「无接收身份且无右侧附加内容 → undefined」这一分支：ChatComposer 用
+                // `{composerFooterSlot && <div className="chat-composer__footer-slot">}` 判断，
+                // 而 JSX 元素恒为真值。直接无条件传 <TeamComposerRecipientBar /> 会让
+                // 组件内部返回 null 时外层 wrapper 仍被渲染，凭空多出
+                // `padding-bottom: var(--spacing-2)` 的死空白。
+                composerRecipient || composerFooterRightSlot ? (
+                  <>
+                    {composerRecipient ? (
+                      <div style={COMPOSER_FOOTER_LEFT_STYLE}>
+                        <TeamComposerRecipientBar
+                          recipient={composerRecipient}
+                          sessionId={sessionId}
+                        />
+                      </div>
+                    ) : null}
+                    {composerFooterRightSlot ? (
+                      <div style={COMPOSER_FOOTER_RIGHT_STYLE}>{composerFooterRightSlot}</div>
+                    ) : null}
+                  </>
+                ) : undefined
+              }
+            />
+          )}
         </div>
       </div>
-
-      <ChatStreamErrorBar streamError={streamError} onDismiss={onDismissStreamError} />
-
-      {remoteSessionBusyState && (
-        <SessionRunStateBar
-          checkpointCount={checkpointCount}
-          onOpenRecovery={onOpenRecovery}
-          pendingPermissionsCount={pendingPermissions.length}
-          pendingQuestionsCount={pendingQuestionsCount}
-          staleRunning={staleRunningResync}
-          onResync={onStaleRunningResync}
-          status={remoteSessionBusyState}
-          stopCapability={stopCapability}
-        />
-      )}
-
-      {afterMessages}
-
-      {activePendingQuestion && (
-        <InlineQuestionPanel
-          answers={inlineQuestionAnswers}
-          customInputs={inlineQuestionCustomInputs}
-          editorMode={editorMode}
-          errorMessage={inlineQuestionReplyError ?? undefined}
-          pendingAction={inlineQuestionReplyStatus}
-          request={activePendingQuestion}
-          onDismiss={() => void onReplyInlineQuestion('dismissed')}
-          onSubmit={() => void onReplyInlineQuestion('answered')}
-          onToggleOption={onToggleInlineQuestionOption}
-          onCustomInputChange={onChangeInlineQuestionCustomInput}
-        />
-      )}
-
-      {composerDisabled ? (
-        composerDisabledHint ? (
-          <div
-            role="note"
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              gap: 8,
-              padding: '12px 16px',
-              fontSize: 12,
-              fontWeight: 500,
-              color: 'var(--fg-default)',
-              background:
-                'color-mix(in srgb, var(--accent) 6%, color-mix(in srgb, var(--bg-overlay) 80%, var(--bg-base)))',
-              borderTop: '1px solid color-mix(in srgb, var(--accent) 25%, transparent)',
-              flexShrink: 0,
-            }}
-          >
-            <svg
-              aria-hidden="true"
-              width="14"
-              height="14"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              style={{ flexShrink: 0, color: 'var(--accent)' }}
-            >
-              <circle cx="12" cy="12" r="10" />
-              <line x1="12" y1="8" x2="12" y2="12" />
-              <line x1="12" y1="16" x2="12.01" y2="16" />
-            </svg>
-            <span>{composerDisabledHint}</span>
-          </div>
-        ) : null
-      ) : (
-        <UnifiedComposer
-          variant={composerVariant}
-          sessionId={sessionId}
-          currentUserEmail={currentUserEmail}
-          gatewayUrl={gatewayUrl}
-          token={token}
-          streaming={streaming}
-          stoppingStream={stoppingStream}
-          canStopSession={canStopCurrentSessionStream}
-          stopCapability={stopCapability}
-          sessionBusyState={remoteSessionBusyState}
-          editorMode={editorMode}
-          providers={providers}
-          activeProviderId={activeProviderId}
-          activeModelId={activeModelId}
-          activeProvider={activeProvider}
-          activeModelOption={activeModelOption}
-          activeModelCanConfigureThinking={activeModelCanConfigureThinking}
-          activeModelTooltip={activeModelTooltip}
-          dialogueMode={dialogueMode}
-          manualAgentId={manualAgentId}
-          // team 端不渲染审批方式控件（features.permissionMode=false），档位固定为每次询问。
-          permissionMode="ask"
-          fastEnabled={fastEnabled}
-          webSearchEnabled={webSearchEnabled}
-          thinkingEnabled={thinkingEnabled}
-          reasoningEffort={reasoningEffort}
-          imageReferenceArtifacts={imageReferenceArtifacts}
-          selectedImageReferenceArtifactId={selectedImageEditReferenceArtifactId}
-          latestGeneratedImageResult={latestGeneratedImageResult}
-          artifactsWorkspaceHref={artifactsWorkspaceHref}
-          imageGenerationMode={imageGenerationMode}
-          hasConfiguredImageModel={hasConfiguredImageModel}
-          imageGenerationBusy={imageGenerationBusy}
-          imageGenerationDefaults={imageGenerationDefaults}
-          imageModelLabel={imageModelLabel}
-          imagePluginEnabled={imagePluginEnabled}
-          toggleImageGenerationMode={toggleImageGenerationMode}
-          updateImageGenerationDefaults={updateImageGenerationDefaults}
-          composerWorkspaceCatalog={composerWorkspaceCatalog}
-          searchMentionFiles={searchMentionFiles}
-          composerCommandDescriptors={composerCommandDescriptors}
-          agentOptions={agentOptions}
-          effectiveAgentId={effectiveAgentId}
-          defaultAgentLabel={defaultAgentLabel}
-          input={input}
-          setInput={setInput}
-          textareaRef={textareaRef}
-          features={composerFeatures}
-          onSubmit={composerDisabled ? () => undefined : onComposerSubmit}
-          onStop={onStopComposer}
-          onModelSelect={onComposerModelSelect}
-          onRefreshProviders={onRefreshProviders}
-          providersRefreshing={providersRefreshing}
-          onFastModeToggle={onFastModeToggle}
-          onContextWindowOverrideChange={onContextWindowOverrideChange}
-          onToggleWebSearch={onToggleWebSearch}
-          onThinkingEnabledChange={onThinkingEnabledChange}
-          onReasoningEffortChange={onReasoningEffortChange}
-          onManualAgentChange={onManualAgentChange}
-          onClearManualAgentId={onClearManualAgentId}
-          onEditPreviousUserMessage={onEditPreviousUserMessage}
-          onContinueEditingImage={onContinueEditingImage}
-          onNavigateToArtifacts={onNavigateToArtifacts}
-          onSelectImageReferenceArtifactId={onSelectImageReferenceArtifactId}
-          markSessionMetadataDirty={markSessionMetadataDirty}
-          contextUsedTokens={contextUsedTokens}
-          contextMaxTokens={contextMaxTokens}
-          contextIsEstimated={contextIsEstimated}
-          statsData={statsData}
-          placeholder={composerPlaceholder}
-          composerRightSlot={composerRightSlot}
-          composerFooterSlot={
-            // 必须保留「无接收身份且无右侧附加内容 → undefined」这一分支：ChatComposer 用
-            // `{composerFooterSlot && <div className="chat-composer__footer-slot">}` 判断，
-            // 而 JSX 元素恒为真值。直接无条件传 <TeamComposerRecipientBar /> 会让
-            // 组件内部返回 null 时外层 wrapper 仍被渲染，凭空多出
-            // `padding-bottom: var(--spacing-2)` 的死空白。
-            composerRecipient || composerFooterRightSlot ? (
-              <>
-                {composerRecipient ? (
-                  <div style={COMPOSER_FOOTER_LEFT_STYLE}>
-                    <TeamComposerRecipientBar recipient={composerRecipient} sessionId={sessionId} />
-                  </div>
-                ) : null}
-                {composerFooterRightSlot ? (
-                  <div style={COMPOSER_FOOTER_RIGHT_STYLE}>{composerFooterRightSlot}</div>
-                ) : null}
-              </>
-            ) : undefined
-          }
-        />
-      )}
     </>
   );
 }

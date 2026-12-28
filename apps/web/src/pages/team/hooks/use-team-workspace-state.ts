@@ -133,7 +133,11 @@ export function useTeamWorkspaceState(teamWorkspaceId?: string): TeamWorkspaceSt
 
       setWorkspaces(listResult.workspaces);
 
-      if (!teamWorkspaceId) {
+      // `/team` 入口不带工作区 id 时按列表首项解析（与 TeamPageV2 的
+      // `resolvedTeamWorkspaceId` 同口径）。若这里直接返回 null，activeWorkspace
+      // 会一直是 null → canManageRuntime=false → 「暂停全部」等运行控制全部消失。
+      const effectiveWorkspaceId = teamWorkspaceId ?? listResult.workspaces[0]?.id ?? null;
+      if (!effectiveWorkspaceId) {
         resetRetry();
         setActiveWorkspace(null);
         setLoading(false);
@@ -142,13 +146,13 @@ export function useTeamWorkspaceState(teamWorkspaceId?: string): TeamWorkspaceSt
       }
 
       const workspaceSummary =
-        listResult.workspaces.find((workspace) => workspace.id === teamWorkspaceId) ?? null;
+        listResult.workspaces.find((workspace) => workspace.id === effectiveWorkspaceId) ?? null;
       const retainedWorkspace =
-        activeWorkspaceRef.current?.id === teamWorkspaceId ? activeWorkspaceRef.current : null;
+        activeWorkspaceRef.current?.id === effectiveWorkspaceId ? activeWorkspaceRef.current : null;
       const fallbackWorkspace = retainedWorkspace ?? workspaceSummary;
       setActiveWorkspace(fallbackWorkspace);
 
-      const detailResult = await client.getWorkspaceResult(accessToken, teamWorkspaceId);
+      const detailResult = await client.getWorkspaceResult(accessToken, effectiveWorkspaceId);
       if (cancelled) {
         return;
       }

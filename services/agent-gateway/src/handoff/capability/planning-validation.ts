@@ -1,4 +1,13 @@
-import { extractComparablePathsFromText, parseAllTasks } from './dispatch-package.js';
+import {
+  computeTaskDependencies,
+  extractComparablePathsFromText,
+  parseAllTasks,
+  resolveDispatchTaskProfile,
+  resolveDispatchTaskRole,
+  validateParsedTasks,
+  type ParsedTaskLine,
+} from './dispatch-package.js';
+import { findSharedWorkspacePaths } from './shared-workspace-files.js';
 
 export interface ValidationRule {
   name: string;
@@ -37,6 +46,23 @@ export function hasAgentdocsComplexityRouting(content: string): boolean {
   const hasModeLabel = /chosen_mode|路由结论/i.test(section);
   const hasRationale = /routing_rationale|路由依据/i.test(section);
   return hasMode && hasModeLabel && hasRationale;
+}
+
+/** 复杂度评估是否完整包含 agentdocs-orchestrator 的七个必填维度。 */
+export function hasCompleteAgentdocsComplexityAssessment(content: string): boolean {
+  const section =
+    /^##\s*复杂度评估[^\n]*\n([\s\S]*?)(?=\n##\s|(?![\s\S]))/m.exec(content)?.[1] ?? '';
+  if (section.length === 0) return false;
+  const requiredFields: ReadonlyArray<RegExp> = [
+    /atomic_steps|原子步骤/i,
+    /parallel_streams|并行流/i,
+    /persistence_needed|需要持久化/i,
+    /runtime_needed|需要(?:独立)?运行时/i,
+    /executor_capabilities|执行器能力/i,
+    /chosen_mode|路由结论/i,
+    /routing_rationale|路由依据/i,
+  ];
+  return requiredFields.every((pattern) => pattern.test(section));
 }
 
 /** tasks 的每个任务块是否包含 agentdocs Work Unit 的验收 / 依赖 / 验证字段。 */
@@ -187,7 +213,190 @@ export const PLAN_VALIDATION_RULES: ValidationRule[] = [
       c +
       '\n\n## 复杂度评估\n\n| 维度 | 评估 |\n|------|------|\n| 路由结论 (chosen_mode) | Lightweight |\n| 路由依据 (routing_rationale) | 待评估 |\n',
   },
+  {
+    name: '复杂度评估字段完整',
+    check: hasCompleteAgentdocsComplexityAssessment,
+  },
 ];
+
+export interface TaskGraphConcurrencyStats {
+  taskCount: number;
+  /** 按真实派发依赖图（显式 DEPS + 旧格式串行兜底 + 文件路径重叠）模拟后的批次任务 ID。 */
+  batches: string[][];
+  /** 按真实派发依赖图模拟后，同时就绪的最大任务数。 */
+  maxReadyBatch: number;
+  /** 当前任务数要求的最小并行就绪宽度；<=3 个任务时不强制。 */
+  requiredReadyBatch: number;
+}
+
+/**
+ * 根据任务数推导要求的最小并行批次宽度。
+ *
+ * 小任务（<=3）允许纯串行，避免把一个简单改动硬拆成假并行；从 4 个任务起要求
+ * 至少存在可同时就绪的批次：4–8 个任务 >=2、9–12 个 >=3、13 个及以上 >=4。
+ * 这样 12 个任务全写成 T001→T002→… 的单链会被 Planning Contract 拦截并让 PM1 重排。
+ */
+export function resolveRequiredParallelBatch(taskCount: number): number {
+  if (!Number.isFinite(taskCount) || taskCount < 4) return 0;
+  return Math.min(4, Math.max(2, Math.ceil(taskCount / 4)));
+}
+
+/**
+ * 分析 tasks 任务图在真实派发规则下能形成的最大并行批次。
+ *
+ * 使用与 `buildDispatchPackages` 完全相同的依赖计算（共用 computeTaskDependencies），
+ * 因此校验不会出现「看起来并行、PM2 实际因路径重叠又串行」的错配。
+ * 轮次模拟：每轮取出所有前置依赖已完成的任务作为同一批，记录最大批次宽度。
+ */
+export function analyzeTaskGraphConcurrency(
+  tasks: readonly ParsedTaskLine[],
+): TaskGraphConcurrencyStats {
+  const taskCount = tasks.length;
+  const requiredReadyBatch = resolveRequiredParallelBatch(taskCount);
+  if (taskCount === 0) {
+    return { taskCount, batches: [], maxReadyBatch: 0, requiredReadyBatch };
+  }
+  const graphNodes = tasks.map((task) => {
+    const taskProfile = resolveDispatchTaskProfile(task);
+    return {
+      taskId: task.taskId,
+      parallel: task.parallel,
+      ...(task.deps !== undefined ? { deps: task.deps } : {}),
+      ...(task.depsExplicit ? { depsExplicit: true } : {}),
+      ownedPaths:
+        task.ownedPaths.length > 0 ? task.ownedPaths : extractComparablePathsFromText(task.title),
+      role: resolveDispatchTaskRole(task, taskProfile),
+    };
+  });
+  const edges = computeTaskDependencies(graphNodes);
+
+  const indexById = new Map<string, number>();
+  tasks.forEach((task, index) => {
+    if (!indexById.has(task.taskId)) {
+      indexById.set(task.taskId, index);
+    }
+  });
+  const pending = new Map<number, string[]>();
+  edges.forEach((edge, index) => {
+    pending.set(index, edge.dependsOn);
+  });
+  const completed = new Set<number>();
+  const batches: string[][] = [];
+  let maxReadyBatch = 0;
+  while (pending.size > 0) {
+    const ready: number[] = [];
+    for (const [index, deps] of pending) {
+      const readyNow = deps.every((depId) => {
+        const depIndex = indexById.get(depId);
+        // 未知依赖由 validateParsedTasks 单独拒绝；这里不要因为坏 ID 卡死图分析。
+        if (depIndex === undefined) return true;
+        return completed.has(depIndex);
+      });
+      if (readyNow) ready.push(index);
+    }
+    if (ready.length === 0) break;
+    batches.push(ready.map((index) => tasks[index]?.taskId ?? `#${index}`));
+    maxReadyBatch = Math.max(maxReadyBatch, ready.length);
+    for (const index of ready) {
+      completed.add(index);
+      pending.delete(index);
+    }
+  }
+  return { taskCount, batches, maxReadyBatch, requiredReadyBatch };
+}
+
+/** 生成可直接反馈给 PM1 的任务图并行度诊断（含实际依赖批次）。 */
+export function formatTaskGraphConcurrencyFeedback(tasks: readonly ParsedTaskLine[]): string {
+  const stats = analyzeTaskGraphConcurrency(tasks);
+  if (stats.taskCount === 0) {
+    return '当前任务清单为空，无法形成可并行任务图。';
+  }
+  const shownBatches = stats.batches.slice(0, 12).map((batch) => `[${batch.join('、')}]`);
+  if (stats.batches.length > 12) {
+    shownBatches.push(`…（共 ${stats.batches.length} 批）`);
+  }
+  return [
+    `当前任务图：共 ${stats.taskCount} 个任务，依赖批次为 ${shownBatches.join(' → ')}；`,
+    `最大同批就绪仅 ${stats.maxReadyBatch} 个，要求至少 ${stats.requiredReadyBatch} 个。`,
+    '请把文件清单互不重叠且无真实数据依赖的任务改为共同依赖前置基础任务（标 [P] 并删除它们之间的串行 [DEPS]），',
+    '只在共享文件 / 真实依赖处保留 [DEPS]，把集成收口与验证任务放最后。',
+  ].join('');
+}
+
+/** 根据校验失败规则生成任务清单的具体诊断（供 PM1 修复提示 / PM2 退回反馈复用）。 */
+export function describeTasksValidationFailure(
+  content: string,
+  failed: readonly string[],
+): string | null {
+  const tasks = parseAllTasks(content);
+  const details: string[] = [];
+  if (failed.includes('任务图具备并行度')) {
+    details.push(formatTaskGraphConcurrencyFeedback(tasks));
+  }
+  if (failed.includes('任务结构符合派发约定')) {
+    const parsedIssues = validateParsedTasks(tasks);
+    if (parsedIssues.length > 0) {
+      details.push(
+        `派发结构问题：${parsedIssues.slice(0, 8).join('；')}${parsedIssues.length > 8 ? '；…' : ''}`,
+      );
+    }
+  }
+  if (failed.includes('共享文件仅由收口任务负责')) {
+    const offenders = tasks
+      .filter((task) => task.parallel)
+      .map((task) => {
+        const paths =
+          task.ownedPaths.length > 0 ? task.ownedPaths : extractComparablePathsFromText(task.title);
+        const shared = findSharedWorkspacePaths(paths);
+        return shared.length > 0 ? `${task.taskId}（${shared.join('、')}）` : null;
+      })
+      .filter((entry): entry is string => entry !== null);
+    if (offenders.length > 0) {
+      details.push(
+        `共享文件被 [P] 并行任务占用：${offenders.join('；')}；请移交最后的非并行集成收口任务统一修改`,
+      );
+    }
+  }
+  if (failed.includes('任务包含 KIND 标记') || failed.includes('任务包含 SURFACE 标记')) {
+    const missing = tasks
+      .filter((task) => task.explicitProfile === null)
+      .map((task) => task.taskId);
+    if (missing.length > 0) {
+      details.push(`缺少合法 [KIND:<kind>] 与 [SURFACE:<surface>] 的任务：${missing.join('、')}`);
+    }
+  }
+  return details.length > 0 ? details.join(' ') : null;
+}
+
+/** 解析 plan 复杂度评估中的 parallel_streams 数量；缺失返回 null。 */
+export function parsePlanParallelStreams(planContent: string): number | null {
+  const section =
+    /^##\s*复杂度评估[^\n]*\n([\s\S]*?)(?=\n##\s|(?![\s\S]))/m.exec(planContent)?.[1] ?? '';
+  if (section.length === 0) return null;
+  for (const line of section.split('\n')) {
+    if (!/并行流|parallel_streams/i.test(line)) continue;
+    const match = /(\d+)/.exec(line);
+    if (match) return Number.parseInt(match[1]!, 10);
+  }
+  return null;
+}
+
+/**
+ * 校验 tasks 并行度和 plan 复杂度评估声明是否一致。
+ * 返回 null 表示通过；有不一致时返回可写入 Planning Contract 的提示。
+ */
+export function checkPlanTaskParallelAlignment(input: {
+  planContent: string;
+  tasksContent: string;
+}): string | null {
+  const declared = parsePlanParallelStreams(input.planContent);
+  if (declared === null || declared <= 0) return null;
+  const stats = analyzeTaskGraphConcurrency(parseAllTasks(input.tasksContent));
+  if (stats.taskCount < 4) return null;
+  const required = Math.min(4, declared);
+  if (stats.maxReadyBatch >= required) return null;
+  return `tasks 与 plan 并行度不一致：plan 声明 parallel_streams=${declared}，但 tasks 最大同批就绪仅 ${stats.maxReadyBatch} 个（要求至少 ${required} 个）`;
+}
 
 export const TASKS_VALIDATION_RULES: ValidationRule[] = [
   {
@@ -259,13 +468,38 @@ export const TASKS_VALIDATION_RULES: ValidationRule[] = [
   },
   {
     name: '任务包含 KIND 标记',
-    check: (c) => /\[KIND:[^\]]+\]/.test(c),
+    check: (c) => {
+      const tasks = parseAllTasks(c);
+      return tasks.length > 0 && tasks.every((task) => task.explicitProfile !== null);
+    },
     patch: (c) => c + '\n\n<!-- 兜底 KIND 标记：[KIND:build] -->\n',
   },
   {
     name: '任务包含 SURFACE 标记',
-    check: (c) => /\[SURFACE:[^\]]+\]/.test(c),
+    check: (c) => {
+      const tasks = parseAllTasks(c);
+      return tasks.length > 0 && tasks.every((task) => task.explicitProfile !== null);
+    },
     patch: (c) => c + '\n\n<!-- 兜底 SURFACE 标记：[SURFACE:cross-cutting] -->\n',
+  },
+  {
+    name: '任务结构符合派发约定',
+    check: (c) => validateParsedTasks(parseAllTasks(c)).length === 0,
+  },
+  {
+    name: '共享文件仅由收口任务负责',
+    check: (c) => {
+      const tasks = parseAllTasks(c);
+      return !tasks.some(
+        (task) =>
+          task.parallel &&
+          findSharedWorkspacePaths(
+            task.ownedPaths.length > 0
+              ? task.ownedPaths
+              : extractComparablePathsFromText(task.title),
+          ).length > 0,
+      );
+    },
   },
   {
     name: '任务包含检查点',
@@ -278,6 +512,13 @@ export const TASKS_VALIDATION_RULES: ValidationRule[] = [
   {
     name: '任务包含验收与验证字段',
     check: tasksHaveAgentdocsWorkUnitFields,
+  },
+  {
+    name: '任务图具备并行度',
+    check: (c) => {
+      const stats = analyzeTaskGraphConcurrency(parseAllTasks(c));
+      return stats.requiredReadyBatch === 0 || stats.maxReadyBatch >= stats.requiredReadyBatch;
+    },
   },
   {
     name: '任务正文完整',

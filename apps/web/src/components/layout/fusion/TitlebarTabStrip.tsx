@@ -262,7 +262,7 @@ export function TitlebarTabStrip({ theme, onToggleTheme }: TitlebarTabStripProps
 
   const [dragFromIndex, setDragFromIndex] = useState<number | null>(null);
   const [tabMenu, setTabMenu] = useState<{ tabId: string; x: number; y: number } | null>(null);
-  const { stackedTeamTitlebar, compactSidebarEntry } = useTitlebarResponsiveState();
+  const { compactSidebarEntry } = useTitlebarResponsiveState();
   const { ref: tabListRef, attachRef: attachTabListRef } =
     useHorizontalWheelScroll<HTMLDivElement>();
 
@@ -587,11 +587,10 @@ export function TitlebarTabStrip({ theme, onToggleTheme }: TitlebarTabStripProps
   }, []);
 
   const isHomeActive = !currentSessionId && location.pathname.startsWith('/chat');
-  const teamTitlebarStacked = isTeamRoute && stackedTeamTitlebar;
   const showTrafficLights = isMacDesktopTauri();
-  const className = teamTitlebarStacked
-    ? 'titlebar-tab-strip titlebar-tab-strip--stacked'
-    : 'titlebar-tab-strip';
+  // 手机端也不再把 Team 会话标签拆到第二行：会话标签与全局控制同排，
+  // 避免顶部多占一层高度（原 `titlebar-tab-strip--stacked` 双层布局已移除）。
+  const className = 'titlebar-tab-strip';
   const leadingControls = (
     <div className="titlebar-tab-strip__leading-controls">
       {showTrafficLights ? (
@@ -651,7 +650,7 @@ export function TitlebarTabStrip({ theme, onToggleTheme }: TitlebarTabStripProps
           </svg>
         </button>
       ) : null}
-      {projectDisplayName ? (
+      {projectDisplayName && !(isTeamRoute && compactSidebarEntry) ? (
         <span
           className="titlebar-tab-strip__project-name"
           title={selectedWorkspacePath ?? undefined}
@@ -676,89 +675,74 @@ export function TitlebarTabStrip({ theme, onToggleTheme }: TitlebarTabStripProps
       // 顶栏高度与标签布局由样式表按该属性切换。
       data-workspace-layout={isNarrowViewport ? 'stacked' : 'inline'}
     >
-      {teamTitlebarStacked ? (
-        <>
-          <div aria-label="全局工作台控制" className="titlebar-tab-strip__global-row">
-            {leadingControls}
-            {layoutControls}
-          </div>
-          <div aria-label="Team 工作台上下文" className="titlebar-tab-strip__team-row">
-            <TeamTitlebarSummary pathname={location.pathname} fill={false} />
-            <TeamTitlebarTabs workspaceLayout={isNarrowViewport ? 'stacked' : 'inline'} />
-          </div>
-        </>
+      {leadingControls}
+
+      {(!isTeamRoute && tabs.length > 0) || isTeamRoute ? (
+        <div aria-hidden="true" className="titlebar-tab-strip__divider" />
+      ) : null}
+
+      {!isTeamRoute ? (
+        <div
+          ref={attachTabListRef}
+          role="tablist"
+          aria-label="Chat 会话标签"
+          className="titlebar-tab-strip__tab-list"
+        >
+          {visibleOrderedTabs.map(({ tab, originalIndex }) => {
+            const visual = tabVisuals.get(tab.id);
+
+            return (
+              <TitlebarTab
+                key={tab.id}
+                tab={tab}
+                active={tab.id === activeTabId}
+                // 拖拽下标必须用 store 数组里的原始位置：渲染顺序可能已被
+                // 置顶分区 / 活跃排序打乱，用视觉下标会把标签搬到错误的位置。
+                index={originalIndex}
+                sessionIcon={visual?.sessionIcon}
+                sessionDialogueMode={visual?.sessionDialogueMode}
+                sessionStateStatus={visual?.sessionStateStatus}
+                lastTurnStatus={visual?.lastTurnStatus}
+                isPinned={visual?.pinned ?? false}
+                workspaceLabel={visual?.workspace?.label}
+                workspaceTone={visual?.workspace?.tone ?? null}
+                workspaceIsSsh={visual?.workspace?.isSsh ?? false}
+                workspaceLayout={isNarrowViewport ? 'stacked' : 'inline'}
+                menuOpen={tabMenu?.tabId === tab.id}
+                onSelect={handleClickTab}
+                onCloseTab={handleCloseTab}
+                onContextMenu={handleOpenTabMenu}
+                onDragStart={handleDragStart}
+                onDragOver={handleDragOver}
+                onDrop={handleDrop}
+              />
+            );
+          })}
+        </div>
       ) : (
         <>
-          {leadingControls}
-
-          {(!isTeamRoute && tabs.length > 0) || isTeamRoute ? (
-            <div aria-hidden="true" className="titlebar-tab-strip__divider" />
-          ) : null}
-
-          {!isTeamRoute ? (
-            <div
-              ref={attachTabListRef}
-              role="tablist"
-              aria-label="Chat 会话标签"
-              className="titlebar-tab-strip__tab-list"
-            >
-              {visibleOrderedTabs.map(({ tab, originalIndex }) => {
-                const visual = tabVisuals.get(tab.id);
-
-                return (
-                  <TitlebarTab
-                    key={tab.id}
-                    tab={tab}
-                    active={tab.id === activeTabId}
-                    // 拖拽下标必须用 store 数组里的原始位置：渲染顺序可能已被
-                    // 置顶分区 / 活跃排序打乱，用视觉下标会把标签搬到错误的位置。
-                    index={originalIndex}
-                    sessionIcon={visual?.sessionIcon}
-                    sessionDialogueMode={visual?.sessionDialogueMode}
-                    sessionStateStatus={visual?.sessionStateStatus}
-                    lastTurnStatus={visual?.lastTurnStatus}
-                    isPinned={visual?.pinned ?? false}
-                    workspaceLabel={visual?.workspace?.label}
-                    workspaceTone={visual?.workspace?.tone ?? null}
-                    workspaceIsSsh={visual?.workspace?.isSsh ?? false}
-                    workspaceLayout={isNarrowViewport ? 'stacked' : 'inline'}
-                    menuOpen={tabMenu?.tabId === tab.id}
-                    onSelect={handleClickTab}
-                    onCloseTab={handleCloseTab}
-                    onContextMenu={handleOpenTabMenu}
-                    onDragStart={handleDragStart}
-                    onDragOver={handleDragOver}
-                    onDrop={handleDrop}
-                  />
-                );
-              })}
-            </div>
-          ) : (
-            <>
-              <TeamTitlebarSummary pathname={location.pathname} fill={false} />
-              <TeamTitlebarTabs workspaceLayout={isNarrowViewport ? 'stacked' : 'inline'} />
-            </>
-          )}
-          {!isTeamRoute && tabListOverflowing ? (
-            <TitlebarTabOverflowMenu
-              tabs={orderedTabList}
-              activeTabId={activeTabId}
-              pinnedSessionIds={pinnedSessionSet}
-              onSelectTab={handleClickTab}
-              onCloseTab={handleCloseTab}
-            />
-          ) : null}
-          {/* 标签区与右侧工具簇（••• / 齿轮）之间的分组线。
-              标签列表是横向滚动的裁剪容器：宽度不够时最后一个标签会被硬切在容器
-              边缘，与齿轮之间只隔一个 flex gap（8px），读起来就像「齿轮压住了标签」。
-              这条竖线给出明确边界（与左侧「首页 | 标签」的分隔线同一套语言），
-              窄屏（520px 档）由样式表里的媒体查询统一隐藏。 */}
-          {tabs.length > 0 || isTeamRoute ? (
-            <div aria-hidden="true" className="titlebar-tab-strip__divider" />
-          ) : null}
-          {layoutControls}
+          <TeamTitlebarSummary pathname={location.pathname} fill={false} />
+          <TeamTitlebarTabs workspaceLayout={isNarrowViewport ? 'stacked' : 'inline'} />
         </>
       )}
+      {!isTeamRoute && tabListOverflowing ? (
+        <TitlebarTabOverflowMenu
+          tabs={orderedTabList}
+          activeTabId={activeTabId}
+          pinnedSessionIds={pinnedSessionSet}
+          onSelectTab={handleClickTab}
+          onCloseTab={handleCloseTab}
+        />
+      ) : null}
+      {/* 标签区与右侧工具簇（••• / 齿轮）之间的分组线。
+          标签列表是横向滚动的裁剪容器：宽度不够时最后一个标签会被硬切在容器
+          边缘，与齿轮之间只隔一个 flex gap（8px），读起来就像「齿轮压住了标签」。
+          这条竖线给出明确边界（与左侧「首页 | 标签」的分隔线同一套语言），
+          窄屏（520px 档）由样式表里的媒体查询统一隐藏。 */}
+      {tabs.length > 0 || isTeamRoute ? (
+        <div aria-hidden="true" className="titlebar-tab-strip__divider" />
+      ) : null}
+      {layoutControls}
       <TitlebarTabMenuLayer
         tabMenu={tabMenu}
         tabs={tabs}

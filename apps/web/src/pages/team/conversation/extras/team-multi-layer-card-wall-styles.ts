@@ -239,7 +239,7 @@ export const CARD_HEADER_STYLE: CSSProperties = {
   display: 'flex',
   alignItems: 'center',
   gap: 8,
-  padding: '8px 10px 6px',
+  padding: '6px 10px 4px',
   flexShrink: 0,
 };
 
@@ -264,13 +264,18 @@ export const CARD_TITLE_BUTTON_STYLE: CSSProperties = {
   cursor: 'pointer',
 };
 
+/**
+ * 身份头文字区：实例名与副行（层级 / 条数）同处一行，避免两行文字把卡片头部撑高。
+ */
 export const CARD_TITLE_TEXT_STYLE: CSSProperties = {
-  display: 'grid',
-  gap: 1,
+  display: 'flex',
+  alignItems: 'baseline',
+  gap: 6,
   minWidth: 0,
 };
 
 export const CARD_NAME_STYLE: CSSProperties = {
+  flexShrink: 0,
   fontSize: 13,
   fontWeight: 700,
   lineHeight: 1.4,
@@ -281,6 +286,7 @@ export const CARD_NAME_STYLE: CSSProperties = {
 };
 
 export const CARD_SUB_STYLE: CSSProperties = {
+  minWidth: 0,
   fontSize: 11,
   lineHeight: 1.4,
   color: 'var(--fg-muted)',
@@ -388,7 +394,7 @@ export const UPSTREAM_STYLE: CSSProperties = {
   alignItems: 'center',
   gap: 5,
   padding: '0 10px',
-  marginBottom: 6,
+  marginBottom: 4,
   fontSize: 11,
   lineHeight: 1.4,
   color: 'var(--fg-muted)',
@@ -415,7 +421,7 @@ export const CARD_BODY_BASE_STYLE: CSSProperties = {
   flexDirection: 'column',
   gap: 6,
   margin: '0 8px',
-  padding: '6px 8px',
+  padding: '4px 8px',
   borderRadius: 'var(--radius-md, 8px)',
   background: 'color-mix(in srgb, var(--bg-base) 52%, transparent)',
   overflowX: 'hidden',
@@ -432,7 +438,7 @@ export const COLLAPSED_BODY_STYLE: CSSProperties = {
   ...CARD_BODY_BASE_STYLE,
   height: COLLAPSED_BODY_HEIGHT,
   overflowY: 'hidden',
-  marginBottom: 8,
+  marginBottom: 6,
 };
 
 export const EXPANDED_BODY_STYLE: CSSProperties = {
@@ -440,7 +446,7 @@ export const EXPANDED_BODY_STYLE: CSSProperties = {
   height: EXPANDED_BODY_HEIGHT,
   maxHeight: EXPANDED_BODY_MAX_HEIGHT,
   overflowY: 'auto',
-  marginBottom: 8,
+  marginBottom: 6,
 };
 
 export const OMITTED_STYLE: CSSProperties = {
@@ -470,18 +476,20 @@ export const STATUS_GLYPH_STYLE: CSSProperties = {
   flexShrink: 0,
 };
 
-/** 终态标识条 —— 折叠 / 展开两态都显示，明确「这个实例已经结束」。 */
+/**
+ * 终态状态文字 —— 折进卡片底栏左侧（与「完整会话」同一行），不再单独占一整条
+ * 带底色的标识条：卡片墙里已结束的实例很多，重复底色条会把高度和视觉噪声叠起来。
+ */
 export const ENDED_STRIP_STYLE: CSSProperties = {
   display: 'flex',
   alignItems: 'center',
-  gap: 6,
-  margin: '0 8px',
-  padding: '4px 8px',
-  borderRadius: 'var(--radius-sm, 6px)',
+  gap: 5,
+  marginRight: 'auto',
   fontSize: 11,
   lineHeight: 1.4,
   fontWeight: 700,
   flexShrink: 0,
+  whiteSpace: 'nowrap',
 };
 
 /**
@@ -613,7 +621,7 @@ export const CARD_FOOTER_STYLE: CSSProperties = {
   alignItems: 'center',
   justifyContent: 'flex-end',
   gap: 6,
-  padding: '4px 10px 8px',
+  padding: '2px 10px 6px',
   fontSize: 11,
   color: 'var(--fg-muted)',
   flexShrink: 0,

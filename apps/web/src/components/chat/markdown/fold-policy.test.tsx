@@ -15,6 +15,7 @@ import {
   CollapsibleAssistantContent,
   LatestAssistantMessageContext,
 } from '../message/collapsible-assistant-content.js';
+import { useDisplayPreferencesStore } from '../../../stores/settings/display-preferences.js';
 
 afterEach(cleanup);
 
@@ -96,6 +97,7 @@ function buildThinkingFence(lineCount: number): string {
 
 describe('思考围栏块的折叠归属', () => {
   it('长正文里的思考围栏块不自折叠：只保留消息级「展开全部」一层提示', () => {
+    useDisplayPreferencesStore.setState({ foldLongMessages: true });
     const filler = Array.from(
       { length: 60 },
       (_, index) => `正文段落 ${index + 1}：用于把正文推过 1500 字符阈值。`,

@@ -24,7 +24,7 @@
 import { z } from 'zod';
 import {
   appendSessionMessageV2,
-  getSessionMessageByRequestId,
+  listSessionMessagesByRequestScope,
 } from '../message/message-v2-adapter.js';
 
 /** 技术详情上限：前端会把整段连接诊断原文带上来，防止单条消息无限膨胀。 */
@@ -85,16 +85,24 @@ export function persistClientStreamErrorMessage(input: {
   const { clientRequestId, code, message, technicalDetail } = input.report;
 
   // 幂等准入：请求作用域内已有 assistant 消息就不再写第二条。
-  const existing = getSessionMessageByRequestId({
+  //
+  // 必须检查整个请求族（含 `<req>:assistant:<n>` 中间轮），不能只按精确
+  // clientRequestId 查终轮：请求仍在跑（已有中间轮）时客户端上报的传输错误
+  // 一旦写成 base 请求的 error 终轮，`readModelHistoryContext` 会把整族
+  // 中间轮与工具结果从模型上下文剔除，模型每轮只剩用户消息 → 重复同一
+  // 工具调用直到无限循环。
+  const scopedAssistants = listSessionMessagesByRequestScope({
     clientRequestId,
-    role: 'assistant',
     sessionId: input.sessionId,
     userId: input.userId,
-  });
-  if (existing) {
+  }).filter((message) => message.role === 'assistant');
+  if (scopedAssistants.length > 0) {
+    const terminalAssistant = scopedAssistants.find(
+      (message) => message.clientRequestId === clientRequestId,
+    );
     return {
-      outcome: existing.status === 'error' ? 'deduplicated' : 'skipped_existing',
-      messageId: existing.message.id,
+      outcome: terminalAssistant?.status === 'error' ? 'deduplicated' : 'skipped_existing',
+      messageId: (terminalAssistant ?? scopedAssistants[0]!).id,
     };
   }
 

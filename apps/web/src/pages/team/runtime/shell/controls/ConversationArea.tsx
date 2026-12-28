@@ -120,6 +120,8 @@ export interface ConversationAreaProps {
    * 上方）槽位。工作流画布与智能输入引导走这里，贴近 composer 展示，不随消息滚动。
    */
   conversationFixedAfterMessages?: ReactNode;
+  /** 手机端状态横幅 / 子状态栏右侧的运行控制（如暂停全部 / 恢复全部）。 */
+  conversationRunStateActions?: ReactNode;
   /**
    * classic 工作台模式：内嵌 TeamConversationView 隐藏旧 topBar / dual 多层侧栏。
    */
@@ -161,6 +163,7 @@ export function ConversationArea({
   conversationBeforeMessages,
   conversationAfterMessages,
   conversationFixedAfterMessages,
+  conversationRunStateActions,
   onOpenSession,
   classicWorkbench = false,
   compactCurrentState = false,
@@ -212,6 +215,7 @@ export function ConversationArea({
               </>
             }
             fixedAfterMessages={conversationFixedAfterMessages}
+            conversationRunStateActions={conversationRunStateActions}
           />
         </ConversationAreaBody>
       </section>

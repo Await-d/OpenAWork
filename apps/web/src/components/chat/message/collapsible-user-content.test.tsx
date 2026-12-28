@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
 
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
+import { useDisplayPreferencesStore } from '../../../stores/settings/display-preferences.js';
 import { CollapsibleUserContent } from './collapsible-user-content.js';
 import { MESSAGE_FOLD_CHAR_THRESHOLD } from './message-fold-shell.js';
 
@@ -19,9 +20,26 @@ function readFoldContainer(): HTMLElement | null {
   return document.querySelector('.chat-markdown-fold-container');
 }
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  useDisplayPreferencesStore.setState({ foldLongMessages: false });
+});
+
+beforeEach(() => {
+  useDisplayPreferencesStore.setState({ foldLongMessages: true });
+});
 
 describe('CollapsibleUserContent 用户消息默认折叠', () => {
+  it('关闭折叠设置时，超长正文完整展示且不渲染任何折叠控件', () => {
+    useDisplayPreferencesStore.setState({ foldLongMessages: false });
+
+    render(<CollapsibleUserContent content={LONG_TEXT} />);
+
+    expect(readFoldContainer()).toBeNull();
+    expect(screen.queryByRole('button', { name: '展开全部消息内容' })).toBeNull();
+    expect(screen.getByText(/第 60 行/)).toBeTruthy();
+  });
+
   it('短正文不折叠，且不渲染任何折叠控件', () => {
     render(<CollapsibleUserContent content="帮我看下这个报错是什么原因。" />);
 

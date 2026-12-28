@@ -72,22 +72,48 @@ export function buildCharacterData(style: CharacterBuildStyle, seatY: number): F
     .superEllipsoid(0.19, 0.11, 0.17, 0.7, 20, 10)
     .pop();
 
-  for (const sx of [-1, 1]) {
-    // thighs + shins + shoes
-    gb(B, 'pants')
-      .push(M4.translation(sx * 0.105, 0.055, 0.2))
-      .superEllipsoid(0.085, 0.085, 0.22, 0.85, 16, 10)
-      .pop();
-    const topY = 0.02;
-    const botY = -seatY + 0.085;
-    gb(B, 'pants')
-      .push(M4.translation(sx * 0.105, (topY + botY) / 2, 0.37))
-      .superEllipsoid(0.07, (topY - botY) / 2, 0.075, 0.85, 14, 10)
-      .pop();
-    gb(B, 'shoes')
-      .push(M4.translation(sx * 0.105, -seatY + 0.06, 0.43))
-      .superEllipsoid(0.088, 0.058, 0.145, 0.8, 16, 10)
-      .pop();
+  if (style.pose === 'walk') {
+    // 行走：直立双腿拆成独立网格（原点在髋关节，渲染时绕髋前后摆动），脚底落在地面。
+    const legBottom = -(seatY + 0.04);
+    const shoeCenterY = legBottom + 0.055;
+    const ankleY = shoeCenterY + 0.06;
+    const kneeY = -0.22;
+    for (const sx of [-1, 1] as const) {
+      const leg = gb(B, sx < 0 ? 'legL' : 'legR');
+      leg
+        .push(M4.translation(0, kneeY / 2, 0))
+        .superEllipsoid(0.085, Math.abs(kneeY) / 2 + 0.02, 0.085, 0.85, 14, 10)
+        .pop();
+      const shinTop = kneeY + 0.02;
+      const shinBottom = ankleY;
+      leg
+        .push(M4.translation(0, (shinTop + shinBottom) / 2, 0.01))
+        .superEllipsoid(0.07, Math.abs(shinTop - shinBottom) / 2 + 0.01, 0.075, 0.85, 12, 10)
+        .pop();
+      const shoe = gb(B, sx < 0 ? 'shoeL' : 'shoeR');
+      shoe
+        .push(M4.translation(0, shoeCenterY, 0.07))
+        .superEllipsoid(0.088, 0.058, 0.145, 0.8, 16, 10)
+        .pop();
+    }
+  } else {
+    for (const sx of [-1, 1]) {
+      // thighs + shins + shoes（坐姿：大腿前伸、小腿垂直落地）
+      gb(B, 'pants')
+        .push(M4.translation(sx * 0.105, 0.055, 0.2))
+        .superEllipsoid(0.085, 0.085, 0.22, 0.85, 16, 10)
+        .pop();
+      const topY = 0.02;
+      const botY = -seatY + 0.085;
+      gb(B, 'pants')
+        .push(M4.translation(sx * 0.105, (topY + botY) / 2, 0.37))
+        .superEllipsoid(0.07, (topY - botY) / 2, 0.075, 0.85, 14, 10)
+        .pop();
+      gb(B, 'shoes')
+        .push(M4.translation(sx * 0.105, -seatY + 0.06, 0.43))
+        .superEllipsoid(0.088, 0.058, 0.145, 0.8, 16, 10)
+        .pop();
+    }
   }
 
   // 双臂拆成独立网格（袖子 / 手），几何原点在肩关节，渲染时按状态绕肩摆动。

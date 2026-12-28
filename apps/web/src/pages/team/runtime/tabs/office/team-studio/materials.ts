@@ -86,6 +86,10 @@ export const CHARACTER_MATS: CharacterMaterials[] = CHARACTER_STYLE_POOL.map((s)
       handR: skinMat,
       pants: pastelMat(s.pants, { roughness: 0.84, detail: 0.05 }),
       shoes: pastelMat(s.shoes, { roughness: 0.6, detail: 0.03 }),
+      legL: pastelMat(s.pants, { roughness: 0.84, detail: 0.05 }),
+      legR: pastelMat(s.pants, { roughness: 0.84, detail: 0.05 }),
+      shoeL: pastelMat(s.shoes, { roughness: 0.6, detail: 0.03 }),
+      shoeR: pastelMat(s.shoes, { roughness: 0.6, detail: 0.03 }),
       accent: pastelMat(s.accent, {
         roughness: 0.5,
         rim: 0.12,

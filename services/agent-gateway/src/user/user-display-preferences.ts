@@ -94,6 +94,8 @@ export const userDisplayPreferencesPayloadSchema = z.object({
   showTerminalButton: z.boolean(),
   /** 聊天页顶部「当前提问」吸顶条的显隐。 */
   showPinnedQuestion: z.boolean(),
+  /** 是否折叠超长消息正文（超过 1500 字符裁到 ~60vh 并显示「展开全部 · N 字符」）。 */
+  foldLongMessages: z.boolean(),
   // 外观
   themeMode: z.enum(['system', 'light', 'dark']),
   /**

@@ -149,6 +149,28 @@ describe('TeamTabBar · variant="single"（方案 G 单行超级栏）', () => {
     expect(screen.getByText('工作区切换器')).toBeTruthy();
   });
 
+  it('导航行尾部渲染 runStateActionsSlot（手机端暂停/恢复入口）', () => {
+    render(
+      <div className="team-v2-root">
+        <TeamTabBar
+          variant="single"
+          activePrimary="overview"
+          middleTab="dashboard"
+          onPrimaryChange={vi.fn()}
+          onMiddleChange={vi.fn()}
+          unreadCount={0}
+          clarificationPending={0}
+          showOffice
+          officeActive={false}
+          onOfficeClick={vi.fn()}
+          runStateActionsSlot={<button type="button">暂停全部</button>}
+        />
+      </div>,
+    );
+    const button = screen.getByRole('button', { name: '暂停全部' });
+    expect(button.closest('.team-tab-bar__nav')).toBeTruthy();
+  });
+
   it('子 tab 常驻第二行直接可见（无需点击主 tab）', () => {
     renderSingle();
     // overview 主 tab 激活 → 其子视图「仪表盘/关系图谱/健康度」常驻可见

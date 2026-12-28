@@ -317,11 +317,48 @@ export default defineConfig({
         warn(warning);
       },
       output: {
-        manualChunks: {
-          react: ['react', 'react-dom'],
-          router: ['react-router'],
-          zustand: ['zustand'],
-          'monaco-editor': ['monaco-editor'],
+        // 重型可视化 / 编辑库单独成 chunk：否则它们会被并进对应页面 chunk
+        // （如 @antv/g6 的 886 个源文件全部并入 TeamPageV2 的 3.5MB chunk），
+        // 既拖慢页面首屏，也让 Rollup 在 rendering chunks 阶段一次性持有超大
+        // 模块图（实测 5GB 峰值里很大一块来自这里）。
+        //
+        // 路径注意：本仓库用 bun 隔离安装，id 形如
+        //   <repo>/node_modules/.bun/<pkg>@<ver>/node_modules/<pkg>/...
+        // 所以一律用 `/node_modules/<pkg>/` 定位，不能只写 `/<pkg>/`
+        // （会误伤 .bun 目录名里恰好同名的其它包）。
+        manualChunks: (id) => {
+          if (!id.includes('/node_modules/')) return undefined;
+          // 注意：mermaid / three / 3d-force-graph 之间会被 Rollup 判为
+          // `Circular chunk: three-graph -> mermaid -> three-graph`（两者互相
+          // import 共享依赖），因此它们**必须归入同一个 chunk**，不能拆开。
+          // 之前拆成两个 chunk 时 vite build 在 transforming 之后直接退出（exit 1），
+          // 导致 update.sh 在 web 构建最后一步失败、线上始终不更新。
+          if (
+            id.includes('/node_modules/three/') ||
+            id.includes('/node_modules/3d-force-graph/') ||
+            id.includes('/node_modules/mermaid/')
+          ) {
+            return 'viz';
+          }
+          if (id.includes('/node_modules/@antv/')) return 'antv';
+          if (id.includes('/node_modules/elkjs/')) return 'elkjs';
+          if (id.includes('/node_modules/xterm/') || id.includes('/node_modules/@xterm/')) {
+            return 'xterm';
+          }
+          if (id.includes('/node_modules/pdfjs-dist/')) return 'pdfjs';
+          if (id.includes('/node_modules/xlsx/')) return 'xlsx';
+          if (id.includes('/node_modules/hls.js/')) return 'hls';
+          if (id.includes('/node_modules/monaco-editor/')) return 'monaco-editor';
+          if (
+            id.includes('/node_modules/react-dom/') ||
+            id.includes('/node_modules/react/') ||
+            id.includes('/node_modules/scheduler/')
+          ) {
+            return 'react';
+          }
+          if (id.includes('/node_modules/react-router')) return 'router';
+          if (id.includes('/node_modules/zustand/')) return 'zustand';
+          return undefined;
         },
       },
     },

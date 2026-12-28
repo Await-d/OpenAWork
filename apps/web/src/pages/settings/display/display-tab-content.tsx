@@ -1067,6 +1067,8 @@ function MessageDisplaySection() {
   );
   const showPinnedQuestion = useDisplayPreferencesStore((s) => s.showPinnedQuestion);
   const setShowPinnedQuestion = useDisplayPreferencesStore((s) => s.setShowPinnedQuestion);
+  const foldLongMessages = useDisplayPreferencesStore((s) => s.foldLongMessages);
+  const setFoldLongMessages = useDisplayPreferencesStore((s) => s.setFoldLongMessages);
 
   return (
     <section style={SS}>
@@ -1086,6 +1088,14 @@ function MessageDisplaySection() {
           description="开启后，折叠摘要显示为「+ 38 命令 · 62 编辑 · 40 思考」的紧凑计数；关闭后显示文字摘要（如「运行了 5 次命令 · 读取了 3 个文件」）。"
           checked={executionTraceCompactStats}
           onChange={setExecutionTraceCompactStats}
+        />
+      </div>
+      <div style={{ marginTop: 8 }}>
+        <SettingRow
+          title="折叠超长消息"
+          description="开启后，超过 1500 字符的用户 / 助手消息会折叠到约 60vh，底部显示「展开全部 · N 字符」；关闭后完整展示（默认关闭）。"
+          checked={foldLongMessages}
+          onChange={setFoldLongMessages}
         />
       </div>
       <div style={{ marginTop: 8 }}>

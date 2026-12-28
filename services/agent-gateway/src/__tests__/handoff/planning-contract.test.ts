@@ -5,6 +5,14 @@ import {
   validateTasksOutput,
 } from '../../handoff/runner/artifact-chain.js';
 import {
+  analyzeTaskGraphConcurrency,
+  checkPlanTaskParallelAlignment,
+  describeTasksValidationFailure,
+  formatTaskGraphConcurrencyFeedback,
+  parsePlanParallelStreams,
+  resolveRequiredParallelBatch,
+} from '../../handoff/capability/planning-validation.js';
+import {
   buildDispatchPackages,
   parseAllTasks,
   validateParsedTasks,
@@ -42,6 +50,7 @@ describe('planning contract validators', () => {
     );
     expect(result.ok).toBe(false);
     expect(result.failed).toContain('包含验收场景实施映射');
+    expect(result.failed).toContain('复杂度评估字段完整');
   });
 
   it('会拒绝未带路径与结果的 tasks 标题', () => {
@@ -118,5 +127,197 @@ describe('planning contract validators', () => {
     const validation = validateTasksOutput(tasksContent);
     expect(validation.ok).toBe(false);
     expect(validation.failed).toContain('任务包含文件清单');
+  });
+
+  function buildTaskDoc(lines: string[]): string {
+    const blocks = lines.map((line, index) => {
+      const path = `src/task-${index + 1}.ts`;
+      return [
+        line,
+        '**文件**：',
+        `- Modify: \`${path}\``,
+        '**验收**：fixture 可检查条件',
+        '**依赖**：无',
+        '**验证**：fixture 命令通过',
+      ].join('\n');
+    });
+    return `# 任务清单：并行度\n\n${blocks.join('\n\n')}\n\n**检查点**：所有任务可独立验证。`;
+  }
+
+  it('任务图校验：>=4 个任务的长串行链被判定缺少并行度', () => {
+    const serial = buildTaskDoc([
+      '- [ ] T001 [DEPS:无] [KIND:build] [SURFACE:backend] [src/task-1.ts] 实现模块甲 - 可运行',
+      '- [ ] T002 [DEPS:T001] [KIND:build] [SURFACE:backend] [src/task-2.ts] 实现模块乙 - 可运行',
+      '- [ ] T003 [DEPS:T002] [KIND:build] [SURFACE:backend] [src/task-3.ts] 实现模块丙 - 可运行',
+      '- [ ] T004 [DEPS:T003] [KIND:build] [SURFACE:backend] [src/task-4.ts] 实现模块丁 - 可运行',
+    ]);
+
+    expect(analyzeTaskGraphConcurrency(parseAllTasks(serial))).toEqual({
+      taskCount: 4,
+      batches: [['T001'], ['T002'], ['T003'], ['T004']],
+      maxReadyBatch: 1,
+      requiredReadyBatch: 2,
+    });
+    const validation = validateTasksOutput(serial);
+    expect(validation.ok).toBe(false);
+    expect(validation.failed).toContain('任务图具备并行度');
+
+    const feedback = formatTaskGraphConcurrencyFeedback(parseAllTasks(serial));
+    expect(feedback).toContain('最大同批就绪仅 1 个');
+    expect(feedback).toContain('要求至少 2 个');
+    expect(feedback).toContain('[T001] → [T002] → [T003] → [T004]');
+  });
+
+  it('任务图校验：独立/只依赖公共前置任务的并行批次通过', () => {
+    const parallel = buildTaskDoc([
+      '- [ ] T001 [DEPS:无] [KIND:build] [SURFACE:backend] [src/task-1.ts] 实现契约 - 可运行',
+      '- [ ] T002 [P] [DEPS:T001] [KIND:build] [SURFACE:backend] [src/task-2.ts] 实现模块乙 - 可运行',
+      '- [ ] T003 [P] [DEPS:T001] [KIND:build] [SURFACE:backend] [src/task-3.ts] 实现模块丙 - 可运行',
+      '- [ ] T004 [P] [DEPS:T001] [KIND:build] [SURFACE:backend] [src/task-4.ts] 实现模块丁 - 可运行',
+      '- [ ] T005 [DEPS:T002,T003,T004] [KIND:build] [SURFACE:backend] [src/task-5.ts] 集成收口 - 全部接入',
+    ]);
+
+    expect(analyzeTaskGraphConcurrency(parseAllTasks(parallel))).toEqual({
+      taskCount: 5,
+      batches: [['T001'], ['T002', 'T003', 'T004'], ['T005']],
+      maxReadyBatch: 3,
+      requiredReadyBatch: 2,
+    });
+    expect(validateTasksOutput(parallel).failed).not.toContain('任务图具备并行度');
+  });
+
+  it('任务图校验：3 个及以下任务允许串行，4 个及以上按任务数提高并行门槛', () => {
+    const threeSerial = buildTaskDoc([
+      '- [ ] T001 [DEPS:无] [KIND:build] [SURFACE:backend] [src/task-1.ts] 实现模块甲 - 可运行',
+      '- [ ] T002 [DEPS:T001] [KIND:build] [SURFACE:backend] [src/task-2.ts] 实现模块乙 - 可运行',
+      '- [ ] T003 [DEPS:T002] [KIND:build] [SURFACE:backend] [src/task-3.ts] 实现模块丙 - 可运行',
+    ]);
+    expect(validateTasksOutput(threeSerial).failed).not.toContain('任务图具备并行度');
+    expect(resolveRequiredParallelBatch(3)).toBe(0);
+    expect(resolveRequiredParallelBatch(4)).toBe(2);
+    expect(resolveRequiredParallelBatch(8)).toBe(2);
+    expect(resolveRequiredParallelBatch(9)).toBe(3);
+    expect(resolveRequiredParallelBatch(12)).toBe(3);
+    expect(resolveRequiredParallelBatch(13)).toBe(4);
+    expect(resolveRequiredParallelBatch(20)).toBe(4);
+  });
+
+  it('任务图校验：旧格式无 DEPS 标记的串行兜底也会被算进真实依赖图', () => {
+    const legacySerial = buildTaskDoc([
+      '- [ ] T001 [KIND:build] [SURFACE:backend] [src/task-1.ts] 实现模块甲 - 可运行',
+      '- [ ] T002 [KIND:build] [SURFACE:backend] [src/task-2.ts] 实现模块乙 - 可运行',
+      '- [ ] T003 [KIND:build] [SURFACE:backend] [src/task-3.ts] 实现模块丙 - 可运行',
+      '- [ ] T004 [KIND:build] [SURFACE:backend] [src/task-4.ts] 实现模块丁 - 可运行',
+    ]);
+
+    expect(validateTasksOutput(legacySerial).failed).toContain('任务图具备并行度');
+  });
+
+  it('任务结构校验：每个任务必须有合法 KIND/SURFACE，依赖有效且标题合规', () => {
+    const missingProfile = buildTaskDoc([
+      '- [ ] T001 [SURFACE:backend] [src/task-1.ts] 实现模块甲 - 可运行',
+      '- [ ] T002 [KIND:build] [src/task-2.ts] 实现模块乙 - 可运行',
+    ]);
+    const missingProfileResult = validateTasksOutput(missingProfile);
+    expect(missingProfileResult.failed).toContain('任务包含 KIND 标记');
+    expect(missingProfileResult.failed).toContain('任务包含 SURFACE 标记');
+    expect(describeTasksValidationFailure(missingProfile, missingProfileResult.failed)).toContain(
+      'T001、T002',
+    );
+
+    const invalidDeps = buildTaskDoc([
+      '- [ ] T001 [KIND:build] [SURFACE:backend] [src/task-1.ts] 实现模块甲 - 可运行',
+      '- [ ] T002 [DEPS:T999] [KIND:build] [SURFACE:backend] [src/task-2.ts] 实现模块乙 - 可运行',
+      '- [ ] T002 [KIND:build] [SURFACE:backend] [src/task-3.ts] 实现模块丙 - 可运行',
+    ]);
+    expect(validateTasksOutput(invalidDeps).failed).toContain('任务结构符合派发约定');
+  });
+
+  it('共享文件由 [P] 并行任务负责时被拦截，收口任务负责时通过', () => {
+    const parallelWithShared = `# 任务清单：共享文件
+
+- [ ] T001 [P] [DEPS:无] [KIND:build] [SURFACE:cross-cutting] [package.json] 修改共享依赖 - 安装依赖
+**文件**：
+- Modify: \`package.json\`
+**验收**：依赖安装成功
+**依赖**：无
+**验证**：npm ls 通过
+
+**检查点**：完成。`;
+    const sharedResult = validateTasksOutput(parallelWithShared);
+    expect(sharedResult.failed).toContain('共享文件仅由收口任务负责');
+    expect(describeTasksValidationFailure(parallelWithShared, sharedResult.failed)).toContain(
+      'T001（package.json）',
+    );
+
+    const integrationOwnsShared = `# 任务清单：共享文件
+
+- [ ] T001 [P] [DEPS:无] [KIND:build] [SURFACE:backend] [src/a.ts] 实现模块甲 - 可运行
+**文件**：
+- Modify: \`src/a.ts\`
+**验收**：模块可用
+**依赖**：无
+**验证**：单测通过
+
+- [ ] T002 [DEPS:T001] [KIND:build] [SURFACE:cross-cutting] [package.json, src/index.ts] 集成收口 - 共享入口接线完成
+**文件**：
+- Modify: \`package.json\`
+- Modify: \`src/index.ts\`
+**验收**：入口接线完成
+**依赖**：T001
+**验证**：构建通过
+
+**检查点**：完成。`;
+    expect(validateTasksOutput(integrationOwnsShared).failed).not.toContain(
+      '共享文件仅由收口任务负责',
+    );
+  });
+
+  it('解析 plan.parallel_streams 并校验与 tasks 并行图一致', () => {
+    const plan = `## 复杂度评估
+
+| 维度 | 评估 |
+|---|---|
+| 原子步骤数 (atomic_steps) | 5 |
+| 并行流 (parallel_streams) | 3（契约后 3 个模块可并行） |
+| 路由结论 (chosen_mode) | Lightweight |
+| 路由依据 (routing_rationale) | 需要恢复 |
+`;
+    expect(parsePlanParallelStreams(plan)).toBe(3);
+    expect(parsePlanParallelStreams('## 复杂度评估\n| 并行流 | 无 |')).toBeNull();
+
+    const serialTasks = buildTaskDoc([
+      '- [ ] T001 [DEPS:无] [KIND:build] [SURFACE:backend] [src/task-1.ts] 实现模块甲 - 可运行',
+      '- [ ] T002 [DEPS:T001] [KIND:build] [SURFACE:backend] [src/task-2.ts] 实现模块乙 - 可运行',
+      '- [ ] T003 [DEPS:T002] [KIND:build] [SURFACE:backend] [src/task-3.ts] 实现模块丙 - 可运行',
+      '- [ ] T004 [DEPS:T003] [KIND:build] [SURFACE:backend] [src/task-4.ts] 实现模块丁 - 可运行',
+    ]);
+    expect(
+      checkPlanTaskParallelAlignment({ planContent: plan, tasksContent: serialTasks }),
+    ).toContain('tasks 与 plan 并行度不一致');
+    const parallelTasks = buildTaskDoc([
+      '- [ ] T001 [DEPS:无] [KIND:build] [SURFACE:backend] [src/task-1.ts] 实现契约 - 可运行',
+      '- [ ] T002 [P] [DEPS:T001] [KIND:build] [SURFACE:backend] [src/task-2.ts] 实现模块乙 - 可运行',
+      '- [ ] T003 [P] [DEPS:T001] [KIND:build] [SURFACE:backend] [src/task-3.ts] 实现模块丙 - 可运行',
+      '- [ ] T004 [P] [DEPS:T001] [KIND:build] [SURFACE:backend] [src/task-4.ts] 实现模块丁 - 可运行',
+      '- [ ] T005 [DEPS:T002,T003,T004] [KIND:build] [SURFACE:backend] [src/task-5.ts] 集成收口 - 全部接入',
+    ]);
+    expect(
+      checkPlanTaskParallelAlignment({ planContent: plan, tasksContent: parallelTasks }),
+    ).toBeNull();
+
+    const completeComplexityPlan = `## 复杂度评估
+
+| 维度 | 评估 |
+|---|---|
+| 原子步骤数 (atomic_steps) | 3 |
+| 并行流 (parallel_streams) | 2 |
+| 需要持久化计划 (persistence_needed) | 是 |
+| 需要独立运行时 (runtime_needed) | 否 |
+| 执行器能力 (executor_capabilities) | 并发执行 |
+| 路由结论 (chosen_mode) | Lightweight |
+| 路由依据 (routing_rationale) | 需要恢复记录 |
+`;
+    expect(validatePlanOutput(completeComplexityPlan).failed).not.toContain('复杂度评估字段完整');
   });
 });

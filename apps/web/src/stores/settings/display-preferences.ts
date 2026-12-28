@@ -315,6 +315,13 @@ export interface DisplayPreferencesStore {
   showPinnedQuestion: boolean;
   setShowPinnedQuestion: (v: boolean) => void;
 
+  /**
+   * 是否折叠超长消息正文（超过 1500 字符时裁到 ~60vh 并显示「展开全部 · N 字符」）。
+   * 默认关闭：长回复直接完整展示；需要的用户可在 设置 → 显示 → 消息展示 中开启。
+   */
+  foldLongMessages: boolean;
+  setFoldLongMessages: (v: boolean) => void;
+
   // ── 消息布局 ──────────────────────────────────────────────
 
   messageLayout: MessageLayoutMode;
@@ -420,6 +427,7 @@ export type DisplayPreferenceValues = Omit<
   | 'setExecutionTraceMode'
   | 'setExecutionTraceCompactStats'
   | 'setShowPinnedQuestion'
+  | 'setFoldLongMessages'
   | 'setMessageLayout'
   | 'setChatColumnWidth'
   | 'setShowReasoningBlock'
@@ -444,7 +452,7 @@ const DISPLAY_PREFERENCES_STORAGE_KEY = 'openAwork-display-preferences';
  * 持久化结构版本号（persist 声明与手工备份写入必须共用同一常量，
  * 两处漂移会让 migrate 在每次刷新时误判旧数据）。
  */
-const DISPLAY_PREFERENCES_STORAGE_VERSION = 12;
+const DISPLAY_PREFERENCES_STORAGE_VERSION = 13;
 
 /**
  * 工具类别折叠默认值。
@@ -496,6 +504,9 @@ const DEFAULTS: DisplayPreferenceValues = {
   executionTraceCompactStats: false,
   // 吸顶条默认开启：它是「读长回复时我在答哪一问」的唯一提示，关掉需要用户明确选择。
   showPinnedQuestion: true,
+  // 消息正文折叠默认关闭：长回复直接完整展示，避免历史消息被裁到 60vh 还要再点
+  // 「展开全部 · N 字符」。需要折叠的用户可在设置中开启。
+  foldLongMessages: false,
   messageLayout: 'unified',
   // 列宽默认 `auto`:存量用户与全新用户的观感都保持改动前的 72% / 96% 自适应。
   // **必须新建对象字面量**,不能直接引用 `DEFAULT_CHAT_COLUMN_WIDTH`——
@@ -541,6 +552,7 @@ export function pickDisplayPreferenceValues(
     executionTraceMode: state.executionTraceMode,
     executionTraceCompactStats: state.executionTraceCompactStats,
     showPinnedQuestion: state.showPinnedQuestion,
+    foldLongMessages: state.foldLongMessages,
     messageLayout: state.messageLayout,
     chatColumnWidth: state.chatColumnWidth,
     showReasoningBlock: state.showReasoningBlock,
@@ -582,6 +594,7 @@ export const BOOLEAN_DISPLAY_PREFERENCE_KEYS = [
   'reasoningExpandedByDefault',
   'toolCallsExpandedByDefault',
   'showPinnedQuestion',
+  'foldLongMessages',
   'executionTraceCompactStats',
   'showComposerStatsBar',
   'showVoiceInputButton',
@@ -648,6 +661,10 @@ export const useDisplayPreferencesStore = create<DisplayPreferencesStore>()(
       },
       setShowPinnedQuestion: (v) => {
         set({ showPinnedQuestion: v });
+        void persistToLocalStorage();
+      },
+      setFoldLongMessages: (v) => {
+        set({ foldLongMessages: v });
         void persistToLocalStorage();
       },
       setMessageLayout: (v) => {
@@ -800,6 +817,14 @@ export const useDisplayPreferencesStore = create<DisplayPreferencesStore>()(
           next = {
             ...next,
             executionTraceCompactStats: next.executionTraceCompactStats ?? false,
+          };
+        }
+        if (version < 13) {
+          // v13：新增「折叠超长消息」（`foldLongMessages`，默认 false）。
+          // 旧版本长消息默认折叠；升级后默认关闭折叠，用户需要时可显式开启。
+          next = {
+            ...next,
+            foldLongMessages: next.foldLongMessages ?? false,
           };
         }
         return next;

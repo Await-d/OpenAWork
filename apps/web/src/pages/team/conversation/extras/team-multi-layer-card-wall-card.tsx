@@ -482,23 +482,6 @@ export function LayerRoleCard({
         )}
       </div>
 
-      {/* 终态标识条 —— 折叠 / 展开两态都显示：实例关掉了，但它的对话仍可查阅。 */}
-      {terminalStatus ? (
-        <div
-          style={{
-            ...ENDED_STRIP_STYLE,
-            color: tone.color,
-            background: `color-mix(in srgb, ${tone.color} 7%, transparent)`,
-          }}
-        >
-          <span aria-hidden>{tone.glyph}</span>
-          <span>{tone.label}</span>
-          {endedLabel ? (
-            <span style={{ color: 'var(--fg-muted)', fontWeight: 600 }}>· {endedLabel}</span>
-          ) : null}
-        </div>
-      ) : null}
-
       {failureReason ? (
         <div style={FAILURE_REASON_WRAP_STYLE}>
           <div
@@ -525,11 +508,20 @@ export function LayerRoleCard({
       ) : null}
 
       {/*
-        底栏只在真的有动作时出现：折叠态的「展开」已经在身份头右侧给了一个按钮，
-        底栏再放一个同名按钮只是把同一个动作说两遍，还白白占掉一行高度。
+        底栏只在真的有内容时出现：终态状态文字折到左侧与「完整会话」同一行，
+        不再单独占一条带底色的标识条；折叠态的「展开」已经在身份头右侧给了按钮。
       */}
-      {showPinToBottom || canOpenSession ? (
+      {terminalStatus || showPinToBottom || canOpenSession ? (
         <footer style={CARD_FOOTER_STYLE}>
+          {terminalStatus ? (
+            <span style={{ ...ENDED_STRIP_STYLE, color: tone.color }}>
+              <span aria-hidden>{tone.glyph}</span>
+              <span>{tone.label}</span>
+              {endedLabel ? (
+                <span style={{ color: 'var(--fg-muted)', fontWeight: 600 }}>· {endedLabel}</span>
+              ) : null}
+            </span>
+          ) : null}
           {showPinToBottom ? (
             <button
               type="button"

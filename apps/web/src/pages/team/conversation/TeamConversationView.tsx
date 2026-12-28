@@ -60,7 +60,10 @@ import { TeamSessionEmptyState } from './extras/TeamSessionEmptyState.js';
 import { TeamSessionHeader } from './extras/TeamSessionHeader.js';
 import { TeamUserJumpRail } from './extras/TeamUserJumpRail.js';
 import { TeamRoleTypingIndicator } from './extras/TeamRoleTypingIndicator.js';
-import { TeamActiveChildStream } from './extras/TeamActiveChildStream.js';
+import {
+  TeamActiveChildStream,
+  resolveActiveChildSessionIds,
+} from './extras/TeamActiveChildStream.js';
 import { TeamInitModal } from './extras/TeamInitModal.js';
 import { TeamChangesPanelModal } from './extras/TeamChangesPanelModal.js';
 import { TeamRunEventsPreview } from './extras/TeamRunEventsPreview.js';
@@ -220,6 +223,8 @@ export interface TeamConversationViewProps {
   onMultiLayerModeChange?: (mode: MultiLayerViewMode) => void;
   /** 外层顶栏（如 TeamTabBar）已渲染视图切换时隐藏内置 topBar 的切换按钮。 */
   hideViewModeToggle?: boolean;
+  /** 手机端状态横幅 / 子状态栏右侧的运行控制（如暂停全部 / 恢复全部）。 */
+  conversationRunStateActions?: ReactNode;
   /**
    * 是否启用会话快照内部定时轮询（默认 true）。
    * 只读嵌入视图（如 3D 视图成员对话面板）可传 false，改为跟随主对话的
@@ -250,6 +255,25 @@ const CLARIFICATION_INLINE_WRAP_STYLE: CSSProperties = {
   overflowY: 'auto',
 };
 
+/** 实时执行流固定在输入框上方（滚动区外），与消息列同宽同轴。 */
+const ACTIVE_CHILD_STREAM_WRAP_STYLE: CSSProperties = {
+  width: '100%',
+  maxWidth: TEAM_CONVERSATION_COLUMN_MAX_WIDTH,
+  margin: '0 auto',
+  padding: '0 clamp(10px, 3vw, 32px)',
+  boxSizing: 'border-box',
+  flexShrink: 0,
+};
+
+/**
+ * 宽屏左侧运行侧栏尺寸：对话内容列（860）+ composer 水平内边距（32）= 892，
+ * 侧栏只占用左右居中留白（每侧 (pane - 892) / 2），再留 24px 间距，不挤压主对话。
+ */
+const LEFT_RAIL_CENTER_COLUMN_WIDTH = 892;
+const LEFT_RAIL_GAP = 24;
+const LEFT_RAIL_MIN_WIDTH = 300;
+const LEFT_RAIL_MAX_WIDTH = 560;
+
 export function TeamConversationView({
   sessionId,
   topBar,
@@ -273,6 +297,7 @@ export function TeamConversationView({
   onViewModeChange: controlledOnViewModeChange,
   onMultiLayerModeChange: controlledOnMultiLayerModeChange,
   hideViewModeToggle = false,
+  conversationRunStateActions,
   snapshotPolling = true,
   onLayerMessagesChange,
 }: TeamConversationViewProps) {
@@ -890,6 +915,101 @@ export function TeamConversationView({
   // 表现为「输入框看不到 / 滚不到最底 / 底部被裁一截」三种同源症状。
   const effectiveViewMode: ViewMode = classicWorkbench || soloMode || compact ? 'single' : viewMode;
 
+  // 宽屏把工作流画布 / 实时执行流 / 待澄清挪到左侧留白区；窄屏回落到 composer 上方。
+  const layoutMainPanelRef = useRef<HTMLDivElement | null>(null);
+  const [leftRailWidth, setLeftRailWidth] = useState(0);
+  useEffect(() => {
+    const node = layoutMainPanelRef.current;
+    if (!node || typeof ResizeObserver !== 'function') return undefined;
+    const update = (width: number) => {
+      const available = Math.floor((width - LEFT_RAIL_CENTER_COLUMN_WIDTH) / 2) - LEFT_RAIL_GAP;
+      const next = available >= LEFT_RAIL_MIN_WIDTH ? Math.min(LEFT_RAIL_MAX_WIDTH, available) : 0;
+      setLeftRailWidth((previous) => (previous === next ? previous : next));
+    };
+    update(node.getBoundingClientRect().width);
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      if (entry) update(entry.contentRect.width);
+    });
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, []);
+
+  const showActiveChildStream =
+    !readOnly && !state.streaming && !state.visibleStreaming && effectiveViewMode === 'single';
+  // 左侧详情对话跟随「点击的活跃会话」：默认选中首个活跃子会话，切换活跃流时同步。
+  const [selectedDetailSessionId, setSelectedDetailSessionId] = useState<string | null>(null);
+  const activeChildSessionIds = useMemo(
+    () => resolveActiveChildSessionIds(state.childSessions, layerNodes),
+    [state.childSessions, layerNodes],
+  );
+  const detailSessionId =
+    selectedDetailSessionId && activeChildSessionIds.includes(selectedDetailSessionId)
+      ? selectedDetailSessionId
+      : (activeChildSessionIds[0] ?? null);
+  const activeChildStream = showActiveChildStream ? (
+    <TeamActiveChildStream
+      childSessions={state.childSessions}
+      layerNodes={layerNodes}
+      visible
+      onOpenSession={onOpenSession}
+      selectedSessionId={detailSessionId}
+      onSelectSession={setSelectedDetailSessionId}
+    />
+  ) : null;
+  const clarificationPanel =
+    !readOnly && clarificationPendingCount > 0 ? (
+      <ClarificationsPanel sessionScope={clarificationScope} pendingOnly />
+    ) : null;
+  const canUseLeftRail = !readOnly && !compact && !soloMode;
+  const showLeftRail = canUseLeftRail && leftRailWidth > 0;
+  const leftRail = showLeftRail ? (
+    <>
+      {fixedAfterMessages}
+      {activeChildStream}
+      {detailSessionId ? (
+        <div
+          className="team-left-rail-detail"
+          data-testid="team-left-rail-detail"
+          aria-label="活跃会话详细对话"
+        >
+          <TeamConversationView
+            key={detailSessionId}
+            sessionId={detailSessionId}
+            compact
+            readOnly
+            soloMode
+            topBar={null}
+          />
+        </div>
+      ) : null}
+      {clarificationPanel ? (
+        <div
+          data-testid="team-inline-clarifications"
+          style={{ maxHeight: 'min(50vh, 420px)', overflowY: 'auto' }}
+        >
+          {clarificationPanel}
+        </div>
+      ) : null}
+    </>
+  ) : undefined;
+  const fixedAfterContent = showLeftRail ? null : (
+    <>
+      {fixedAfterMessages}
+      {/* 接待层/主会话空闲时，把当前活跃子会话的流式输出固定在输入框上方，
+      避免用户只看到静态的接待层消息而误以为团队没在推进；固定在滚动区外，
+      滚动历史消息时不会被带走。 */}
+      {activeChildStream ? (
+        <div style={ACTIVE_CHILD_STREAM_WRAP_STYLE}>{activeChildStream}</div>
+      ) : null}
+      {clarificationPanel ? (
+        <div style={CLARIFICATION_INLINE_WRAP_STYLE} data-testid="team-inline-clarifications">
+          {clarificationPanel}
+        </div>
+      ) : null}
+    </>
+  );
+
   return (
     <>
       {readOnly ? null : (
@@ -924,6 +1044,7 @@ export function TeamConversationView({
       >
         {/* 左侧：用户与接待的对话 */}
         <div
+          ref={layoutMainPanelRef}
           style={
             soloMode || classicWorkbench
               ? TEAM_CONVERSATION_SOLO_MAIN_PANEL_STYLE
@@ -956,6 +1077,7 @@ export function TeamConversationView({
                   onMultiLayerModeChange={setMultiLayerMode}
                   onViewModeChange={handleViewModeChange}
                   roleLayer={state.roleLayer}
+                  runStateActions={conversationRunStateActions}
                   sessionId={sessionId}
                   sessionStateStatus={state.sessionStateStatus}
                   substate={state.substate}
@@ -997,19 +1119,9 @@ export function TeamConversationView({
                 </>
               }
               beforeMessagesInline={beforeMessagesInline}
-              afterMessages={
-                <>
-                  {fixedAfterMessages}
-                  {!readOnly && clarificationPendingCount > 0 ? (
-                    <div
-                      style={CLARIFICATION_INLINE_WRAP_STYLE}
-                      data-testid="team-inline-clarifications"
-                    >
-                      <ClarificationsPanel sessionScope={clarificationScope} pendingOnly />
-                    </div>
-                  ) : null}
-                </>
-              }
+              leftRail={leftRail}
+              leftRailWidth={leftRailWidth}
+              afterMessages={fixedAfterContent}
               afterMessagesInline={
                 <>
                   <TeamRoleTypingIndicator
@@ -1019,23 +1131,10 @@ export function TeamConversationView({
                       (!state.visibleStreaming && state.remoteSessionBusyState === 'running')
                     }
                   />
-                  {/* 接待层/主会话空闲时，把当前活跃子会话的流式输出内联到主对话底部，
-                  避免用户只看到静态的接待层消息而误以为团队没在推进。 */}
-                  <TeamActiveChildStream
-                    childSessions={state.childSessions}
-                    layerNodes={layerNodes}
-                    visible={
-                      !readOnly &&
-                      !state.streaming &&
-                      !state.visibleStreaming &&
-                      effectiveViewMode === 'single'
-                    }
-                    onOpenSession={onOpenSession}
-                  />
                   {/* 推送条（团队反馈）等尾随内容走 inline，紧贴对话流末尾，
-                  消息很少时不会孤零零悬浮在输入框上方与对话脱节；工作流画布
-                  等需要常驻在输入框上方的控件走 fixedAfterMessages（滚动区外、
-                  composer 上方）。 */}
+                  消息很少时不会孤零零悬浮在输入框上方与对话脱节；工作流画布 /
+                  实时执行流 / 待澄清面板等需要常驻在输入框上方的控件走
+                  fixedAfterMessages（滚动区外、composer 上方）。 */}
                   {afterMessages}
                 </>
               }

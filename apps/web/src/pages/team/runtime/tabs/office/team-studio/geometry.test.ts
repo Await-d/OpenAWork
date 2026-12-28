@@ -43,10 +43,16 @@ describe('team-studio geometry', () => {
     expect(walk.body.sleeveR).toBeTruthy();
     expect(walk.body.handL).toBeTruthy();
     expect(walk.body.handR).toBeTruthy();
+    // 行走姿态使用独立直立双腿 / 双脚网格（坐姿仍使用 pants / shoes 合并网格）。
+    expect(walk.body.legL).toBeTruthy();
+    expect(walk.body.legR).toBeTruthy();
+    expect(walk.body.shoeL).toBeTruthy();
+    expect(walk.body.shoeR).toBeTruthy();
     const seated = buildFigureData(3, SEAT_Y, 'work');
     expect(seated.body.shirt).toBeTruthy();
     expect(seated.body.sleeveL).toBeTruthy();
     expect(seated.body.handL).toBeTruthy();
+    expect(seated.body.legL).toBeUndefined();
     expect(seated.head.hair).toBeTruthy();
     const builder = new GeoBuilder();
     builder.box(1, 1, 1);

@@ -1,3 +1,4 @@
+import { useDisplayPreferencesStore } from '../../../stores/settings/display-preferences.js';
 import { MessageFoldShell, shouldFoldMessageContent } from './message-fold-shell.js';
 import { stripMessageEnvelopes } from './strip-message-envelopes.js';
 
@@ -24,8 +25,9 @@ import { stripMessageEnvelopes } from './strip-message-envelopes.js';
  */
 export function CollapsibleUserContent({ content }: { content: string }) {
   const body = stripMessageEnvelopes(content);
+  const foldLongMessages = useDisplayPreferencesStore((s) => s.foldLongMessages);
 
-  if (!shouldFoldMessageContent(body)) {
+  if (!foldLongMessages || !shouldFoldMessageContent(body)) {
     // 未折叠时保持 inline 包裹：有附件的消息里正文原本就是 `<span>`，结构不变。
     return <span>{body}</span>;
   }

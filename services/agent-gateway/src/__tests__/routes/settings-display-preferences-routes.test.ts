@@ -67,6 +67,7 @@ const CLIENT_DISPLAY_PREFERENCE_KEYS = [
   'metaLineScope',
   'executionTraceMode',
   'showPinnedQuestion',
+  'foldLongMessages',
   'messageLayout',
   'chatColumnWidth',
   'showReasoningBlock',
@@ -129,6 +130,7 @@ const FULL_PAYLOAD = {
    */
   executionTraceMode: 'minimal',
   showPinnedQuestion: false,
+  foldLongMessages: true,
   themeMode: 'dark',
   themeStyle: 'ocean',
   fileIconTheme: 'minimal',

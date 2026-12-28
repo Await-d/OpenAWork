@@ -13,8 +13,9 @@
  * 多个子会话并行时顶部提供可切换的活跃流列表 + 收起/展开，避免只看得到其中一个。
  * 只负责展示，不建立新连接，也不修改消息列表。
  *
- * 展示口径：主对话底部是「状态提示」不是完整会话阅读区 —— 卡片左对齐、最大宽 520px，
- * 状态并入标题行，正文最多展示两行纯文本预览，完整内容走「完整会话」。
+ * 展示口径：主对话底部是「状态提示」不是完整会话阅读区 —— 单行头部 + 一行预览，
+ * 不套外层边框 / 底色；多活跃流时切换列表直接并入头部（不再单独占一行、不再重复
+ * 当前流的身份标题）。完整内容走「完整会话」。
  */
 
 import {
@@ -41,19 +42,21 @@ export interface TeamActiveChildStreamProps {
   layerNodes: ReadonlyMap<string, LayerNode>;
   visible: boolean;
   onOpenSession?: (sessionId: string) => void;
+  /** 受控选中项：与左侧详情对话面板共享当前活跃会话。 */
+  selectedSessionId?: string | null;
+  onSelectSession?: (sessionId: string) => void;
 }
 
 const PANEL_STYLE: CSSProperties = {
   display: 'flex',
   flexDirection: 'column',
-  gap: 6,
+  gap: 4,
   alignSelf: 'flex-start',
   width: '100%',
   maxWidth: 520,
   boxSizing: 'border-box',
-  margin: '6px 0 2px',
-  padding: '8px 10px',
-  borderRadius: 10,
+  margin: '4px 0 2px',
+  padding: '4px 0',
   minWidth: 0,
 };
 
@@ -62,19 +65,14 @@ const HEADER_STYLE: CSSProperties = {
   alignItems: 'center',
   flexWrap: 'wrap',
   gap: 6,
-  rowGap: 4,
+  rowGap: 2,
   minWidth: 0,
 };
 
 const BADGE_STYLE: CSSProperties = {
-  display: 'inline-grid',
-  placeItems: 'center',
-  width: 22,
-  height: 22,
-  borderRadius: 7,
-  fontSize: 11,
-  fontWeight: 800,
-  lineHeight: 1,
+  width: 6,
+  height: 6,
+  borderRadius: '50%',
   flexShrink: 0,
 };
 
@@ -94,7 +92,7 @@ const STATUS_STYLE: CSSProperties = {
   alignItems: 'center',
   gap: 4,
   fontSize: 10,
-  fontWeight: 600,
+  fontWeight: 700,
   whiteSpace: 'nowrap',
   flexShrink: 0,
 };
@@ -108,7 +106,7 @@ const META_STYLE: CSSProperties = {
 
 const HEADER_BUTTON_STYLE: CSSProperties = {
   flexShrink: 0,
-  padding: '2px 7px',
+  padding: '1px 4px',
   borderRadius: 999,
   fontSize: 10,
   fontWeight: 600,
@@ -118,7 +116,6 @@ const HEADER_BUTTON_STYLE: CSSProperties = {
 
 const OPEN_BUTTON_STYLE: CSSProperties = {
   ...HEADER_BUTTON_STYLE,
-  border: '1px solid color-mix(in srgb, var(--accent) 35%, transparent)',
   color: 'var(--accent)',
 };
 
@@ -127,31 +124,28 @@ const COLLAPSE_BUTTON_STYLE: CSSProperties = {
   display: 'inline-flex',
   alignItems: 'center',
   gap: 3,
-  border: '1px solid color-mix(in srgb, var(--border-default) 55%, transparent)',
   color: 'var(--fg-muted)',
 };
 
 const SWITCHER_STYLE: CSSProperties = {
   display: 'flex',
   alignItems: 'center',
-  gap: 6,
+  gap: 4,
   minWidth: 0,
   overflowX: 'auto',
-  paddingBottom: 2,
   scrollbarWidth: 'thin',
+  paddingBottom: 1,
 };
 
 const SWITCHER_BUTTON_STYLE: CSSProperties = {
   display: 'inline-flex',
   alignItems: 'center',
-  gap: 5,
+  gap: 4,
   flexShrink: 0,
-  padding: '2px 8px 3px',
+  padding: '2px 7px',
   borderRadius: 999,
   border: '1px solid transparent',
-  borderBottomWidth: 2,
-  borderBottomStyle: 'solid',
-  borderBottomColor: 'transparent',
+  background: 'transparent',
   fontSize: 10.5,
   fontWeight: 600,
   lineHeight: 1.45,
@@ -159,15 +153,17 @@ const SWITCHER_BUTTON_STYLE: CSSProperties = {
   cursor: 'pointer',
 };
 
+const SWITCHER_LABEL_STYLE: CSSProperties = {
+  minWidth: 0,
+  overflow: 'hidden',
+  textOverflow: 'ellipsis',
+  whiteSpace: 'nowrap',
+};
+
 const SWITCHER_BADGE_STYLE: CSSProperties = {
-  display: 'inline-grid',
-  placeItems: 'center',
-  width: 16,
-  height: 16,
-  borderRadius: 5,
-  fontSize: 9,
-  fontWeight: 800,
-  lineHeight: 1,
+  width: 5,
+  height: 5,
+  borderRadius: '50%',
   flexShrink: 0,
 };
 
@@ -259,10 +255,20 @@ function selectActiveChildStreams(
   return active;
 }
 
+/** 当前活跃子会话 id 列表（与组件内部同口径，供左侧详情面板选默认项）。 */
+export function resolveActiveChildSessionIds(
+  childSessions: TeamActiveChildStreamProps['childSessions'],
+  layerNodes: ReadonlyMap<string, LayerNode>,
+): string[] {
+  return selectActiveChildStreams(childSessions, layerNodes).map((item) => item.child.id);
+}
+
 export function TeamActiveChildStream({
   childSessions,
   layerNodes,
   onOpenSession,
+  selectedSessionId = null,
+  onSelectSession,
   visible,
 }: TeamActiveChildStreamProps): ReactElement | null {
   const activeStreams = useMemo(
@@ -274,8 +280,12 @@ export function TeamActiveChildStream({
   const bodyId = useId();
   const bodyRef = useRef<HTMLDivElement | null>(null);
 
+  const preferredChildId = selectedSessionId ?? selectedChildId;
   const selected =
-    activeStreams.find((item) => item.child.id === selectedChildId) ?? activeStreams[0] ?? null;
+    activeStreams.find((item) => item.child.id === preferredChildId) ??
+    activeStreams.find((item) => item.child.id === selectedChildId) ??
+    activeStreams[0] ??
+    null;
   const selectedStreamingText = selected?.streamingMessage?.content.trim() ?? '';
   const selectedPreviewText = selected
     ? selectedStreamingText.length > 0 && selected.streamingMessage
@@ -300,11 +310,7 @@ export function TeamActiveChildStream({
   const previewText = selectedPreviewText;
   const activeCount = activeStreams.length;
 
-  const panelStyle: CSSProperties = {
-    ...PANEL_STYLE,
-    border: `1px solid color-mix(in srgb, ${identity.color} 30%, transparent)`,
-    background: `color-mix(in srgb, ${identity.color} 5%, var(--bg-overlay))`,
-  };
+  const panelStyle: CSSProperties = { ...PANEL_STYLE };
 
   return (
     <section
@@ -315,18 +321,7 @@ export function TeamActiveChildStream({
       style={panelStyle}
     >
       <div style={HEADER_STYLE}>
-        <span
-          aria-hidden="true"
-          style={{
-            ...BADGE_STYLE,
-            color: identity.color,
-            background: `linear-gradient(145deg, color-mix(in srgb, ${identity.color} 26%, var(--bg-overlay)), color-mix(in srgb, ${identity.color} 10%, var(--bg-overlay)))`,
-            border: `1px solid color-mix(in srgb, ${identity.color} 52%, transparent)`,
-            boxShadow: `inset 0 0 0 1px color-mix(in srgb, ${identity.color} 18%, transparent)`,
-          }}
-        >
-          {identity.initials}
-        </span>
+        <span aria-hidden="true" style={{ ...BADGE_STYLE, background: identity.color }} />
         <span style={TITLE_STYLE}>
           {selected.layerLabel} · {selected.displayName}
         </span>
@@ -334,10 +329,6 @@ export function TeamActiveChildStream({
           style={{
             ...STATUS_STYLE,
             color: identity.color,
-            padding: '2px 8px',
-            borderRadius: 999,
-            background: `color-mix(in srgb, ${identity.color} 12%, transparent)`,
-            border: `1px solid color-mix(in srgb, ${identity.color} 30%, transparent)`,
           }}
         >
           <span aria-hidden="true">●</span>
@@ -348,7 +339,7 @@ export function TeamActiveChildStream({
         {onOpenSession ? (
           <button
             type="button"
-            className="team-v2-control team-v2-control--surface"
+            className="team-v2-control team-v2-control--transparent"
             style={OPEN_BUTTON_STYLE}
             onClick={() => onOpenSession(selected.child.id)}
           >
@@ -390,11 +381,17 @@ export function TeamActiveChildStream({
                 style={{
                   ...SWITCHER_BUTTON_STYLE,
                   color: itemSelected ? itemIdentity.color : 'var(--fg-muted)',
-                  borderBottomColor: itemSelected ? itemIdentity.color : 'transparent',
+                  borderColor: itemSelected
+                    ? `color-mix(in srgb, ${itemIdentity.color} 34%, transparent)`
+                    : 'transparent',
+                  background: itemSelected
+                    ? `color-mix(in srgb, ${itemIdentity.color} 12%, transparent)`
+                    : 'transparent',
                   fontWeight: itemSelected ? 700 : 600,
                 }}
                 onClick={() => {
                   setSelectedChildId(item.child.id);
+                  onSelectSession?.(item.child.id);
                   setCollapsed(false);
                 }}
               >
@@ -402,14 +399,10 @@ export function TeamActiveChildStream({
                   aria-hidden="true"
                   style={{
                     ...SWITCHER_BADGE_STYLE,
-                    color: itemIdentity.color,
-                    background: `color-mix(in srgb, ${itemIdentity.color} 16%, var(--bg-overlay))`,
-                    border: `1px solid color-mix(in srgb, ${itemIdentity.color} 38%, transparent)`,
+                    background: itemIdentity.color,
                   }}
-                >
-                  {itemIdentity.initials}
-                </span>
-                <span>
+                />
+                <span style={SWITCHER_LABEL_STYLE}>
                   {item.layerLabel} · {item.displayName}
                 </span>
                 {itemHasText ? (

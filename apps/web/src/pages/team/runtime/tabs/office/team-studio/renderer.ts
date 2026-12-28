@@ -180,6 +180,8 @@ interface FrameAgent {
   laptopModel: Mat4;
   /** 各姿态下双臂绕肩的模型矩阵（含 bodyModel），用于姿态切换时旧手臂继续摆动。 */
   armModels: Record<StudioPose, { left: Mat4; right: Mat4 }>;
+  /** 各姿态下双腿绕髋的模型矩阵（含 bodyModel），行走时驱动迈步。 */
+  legModels: Record<StudioPose, { left: Mat4; right: Mat4 }>;
   selected: boolean;
   hovered: boolean;
   anchor: Vec3;
@@ -796,6 +798,7 @@ export function createStudioRenderer(options: StudioRendererOptions): StudioRend
         ),
       );
       const armModels = {} as Record<StudioPose, { left: Mat4; right: Mat4 }>;
+      const legModels = {} as Record<StudioPose, { left: Mat4; right: Mat4 }>;
       for (const p of STUDIO_POSES) {
         const arm = computeAgentAnimation(p, t, sp, ph, L.headTurn);
         armModels[p] = {
@@ -814,6 +817,16 @@ export function createStudioRenderer(options: StudioRendererOptions): StudioRend
               M4.rotationX(arm.armRightX),
               M4.rotationZ(arm.armRightZ),
             ),
+          ),
+        };
+        legModels[p] = {
+          left: M4.mul(
+            bodyModel,
+            M4.chain(M4.translation(-0.105, 0.04, 0), M4.rotationX(arm.legLeftX)),
+          ),
+          right: M4.mul(
+            bodyModel,
+            M4.chain(M4.translation(0.105, 0.04, 0), M4.rotationX(arm.legRightX)),
           ),
         };
       }
@@ -840,6 +853,7 @@ export function createStudioRenderer(options: StudioRendererOptions): StudioRend
         headModel,
         laptopModel: memberLaptopFrame(motion.targetSeat),
         armModels,
+        legModels,
         selected,
         hovered,
         anchor: [motion.x, L.seatY + 1.3 + bob, motion.z],
@@ -1149,13 +1163,24 @@ export function createStudioRenderer(options: StudioRendererOptions): StudioRend
         figurePose: StudioPose,
       ): void => {
         const armModel = a.armModels[figurePose];
+        const legModel = a.legModels[figurePose];
         for (const key of Object.keys(figure.body)) {
           const mesh = figure.body[key];
           const mat = mats.body[key];
           if (!mesh || !mat) continue;
           const isLeftArm = key === 'sleeveL' || key === 'handL';
           const isRightArm = key === 'sleeveR' || key === 'handR';
-          const model = isLeftArm ? armModel.left : isRightArm ? armModel.right : a.bodyModel;
+          const isLeftLeg = key === 'legL' || key === 'shoeL';
+          const isRightLeg = key === 'legR' || key === 'shoeR';
+          const model = isLeftArm
+            ? armModel.left
+            : isRightArm
+              ? armModel.right
+              : isLeftLeg
+                ? legModel.left
+                : isRightLeg
+                  ? legModel.right
+                  : a.bodyModel;
           if (key === 'shirt' || key === 'sleeveL' || key === 'sleeveR') {
             drawStandard(
               mesh,

@@ -30,6 +30,11 @@ describe('team-studio agent animation', () => {
     expect(range(discuss.map((f) => f.armRightZ))).toBeGreaterThan(0.7);
     const walk = SAMPLES.map((t) => computeAgentAnimation('walk', t, 1, 0.4, 0.2));
     expect(range(walk.map((f) => f.armLeftX))).toBeGreaterThan(1.4);
+    expect(range(walk.map((f) => f.legLeftX))).toBeGreaterThan(0.9);
+    expect(range(walk.map((f) => f.legRightX))).toBeGreaterThan(0.9);
+    for (const frame of walk) {
+      expect(Math.sign(frame.legLeftX)).toBe(-Math.sign(frame.legRightX));
+    }
 
     const rest = SAMPLES.map((t) => computeAgentAnimation('rest', t, 1, 0.4, 0.2));
     expect(rest.every((f) => f.armLeftX === 0 && f.armLeftZ === 0)).toBe(true);

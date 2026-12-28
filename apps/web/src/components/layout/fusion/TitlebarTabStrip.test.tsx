@@ -328,19 +328,35 @@ describe('TitlebarTabStrip', () => {
     expect(screen.getByRole('button', { name: '工具菜单' })).not.toBeNull();
   });
 
-  it('在窄屏 Team 路由下把全局模式与 Team 上下文拆成两层', () => {
+  it('在窄屏 Team 路由下保持单行标题栏，会话标签与全局控制同排', () => {
     const restoreMatchMedia = installMatchMedia(375);
     try {
       useUIStateStore.getState().addSessionTab('chat-session-1', 'Chat 会话一');
 
-      renderTitlebar('/team/workspace-alpha');
+      const { container } = renderTitlebar('/team/workspace-alpha');
 
-      expect(screen.getByLabelText('全局工作台控制')).not.toBeNull();
-      expect(screen.getByLabelText('Team 工作台上下文')).not.toBeNull();
+      // 手机端不再把 Team 会话标签拆到第二行（原 stacked 双层标题栏已移除）。
+      expect(container.querySelector('.titlebar-tab-strip--stacked')).toBeNull();
+      expect(container.querySelector('.titlebar-tab-strip__team-row')).toBeNull();
+      expect(container.querySelector('.titlebar-tab-strip__global-row')).toBeNull();
+      expect(screen.getByRole('tablist', { name: 'Team 会话标签' })).not.toBeNull();
       expect(screen.getByLabelText('Team 工作台层级').textContent).toContain('worksp…');
       expect(screen.getByRole('button', { name: '首页' })).not.toBeNull();
       expect(screen.queryByRole('tablist', { name: 'Chat 会话标签' })).toBeNull();
       expect(screen.queryByRole('button', { name: '工具菜单' })).not.toBeNull();
+    } finally {
+      restoreMatchMedia();
+    }
+  });
+
+  it('紧凑手机档（≤640）Team 路由使用紧凑摘要并隐藏项目名，给会话标签让位', () => {
+    const restoreMatchMedia = installMatchMedia(640);
+    try {
+      const { container } = renderTitlebar('/team/workspace-alpha');
+
+      expect(container.querySelector('.titlebar-tab-strip__project-name')).toBeNull();
+      expect(screen.getByLabelText('Team 工作台层级').textContent).toBe('团队worksp…');
+      expect(screen.getByRole('tablist', { name: 'Team 会话标签' })).not.toBeNull();
     } finally {
       restoreMatchMedia();
     }

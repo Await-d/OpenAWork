@@ -61,6 +61,8 @@ import {
 } from './planning-completion.js';
 import { createPlanningStageTracker } from './planning-progress.js';
 import {
+  checkPlanTaskParallelAlignment,
+  describeTasksValidationFailure,
   validatePlanOutput,
   validateSpecOutput,
   validateTasksOutput,
@@ -1287,6 +1289,17 @@ function validatePlanningReadiness(input: {
   }
   if (!tasks.ok) {
     issues.push(`tasks 缺少：${tasks.failed.join('、')}`);
+    const detail = describeTasksValidationFailure(input.tasksContent, tasks.failed);
+    if (detail) {
+      issues.push(detail);
+    }
+  }
+  const parallelAlignmentIssue = checkPlanTaskParallelAlignment({
+    planContent: input.planContent,
+    tasksContent: input.tasksContent,
+  });
+  if (parallelAlignmentIssue) {
+    issues.push(parallelAlignmentIssue);
   }
 
   return {

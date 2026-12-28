@@ -1,8 +1,11 @@
 import {
   createContext,
   type ComponentProps,
+  type CSSProperties,
+  type ReactNode,
   useCallback,
   useContext,
+  useEffect,
   useMemo,
   useRef,
   useState,
@@ -46,8 +49,10 @@ import { CsvPreview } from './CsvPreview.js';
 import { HtmlPreviewFrame } from './HtmlPreviewFrame.js';
 import { PreviewToolbar, ZoomControls } from './PreviewToolbar.js';
 import { TextPreview } from './TextPreview.js';
+import { extractMarkdownHeadings } from './markdown-outline.js';
 import { usePreviewZoom } from './use-preview-zoom.js';
 import '../../office-preview/office-preview.css';
+import './preview-surface.css';
 
 /**
  * 文件内容预览：按类型分发到具体渲染器（Markdown / 图表 / 矢量图 / 图片 /
@@ -259,30 +264,154 @@ export function FilePreviewPane({
  */
 const MARKDOWN_PREVIEW_CONTENT_MAX_WIDTH = 'max(72%, 420px)';
 
-function MarkdownPreview({ content }: { content: string }) {
+/**
+ * 当前 Markdown 预览里「源文件行号 → 标题 id」的映射。
+ * react-markdown 传给标题组件的 hast node 带 `position.start.line`，与
+ * extractMarkdownHeadings 的行号对齐，据此给标题挂 `data-heading-id`。
+ */
+const MarkdownHeadingLineContext = createContext<ReadonlyMap<number, string>>(new Map());
+
+type MarkdownHeadingLevel = 1 | 2 | 3 | 4 | 5 | 6;
+
+const MARKDOWN_HEADING_STYLES: Record<MarkdownHeadingLevel, CSSProperties> = {
+  1: {
+    fontSize: 24,
+    fontWeight: 700,
+    margin: '24px 0 12px',
+    borderBottom: '1px solid var(--border-subtle)',
+    paddingBottom: 8,
+  },
+  2: {
+    fontSize: 20,
+    fontWeight: 600,
+    margin: '20px 0 10px',
+    borderBottom: '1px solid var(--border-subtle)',
+    paddingBottom: 6,
+  },
+  3: { fontSize: 16, fontWeight: 600, margin: '16px 0 8px' },
+  4: { fontSize: 14, fontWeight: 600, margin: '12px 0 6px' },
+  5: { fontSize: 13, fontWeight: 600, margin: '10px 0 6px' },
+  6: { fontSize: 12, fontWeight: 600, margin: '8px 0 4px', color: 'var(--fg-muted)' },
+};
+
+function MarkdownHeading({
+  level,
+  node,
+  children,
+}: {
+  level: MarkdownHeadingLevel;
+  node?: { position?: { start?: { line?: number } } };
+  children?: ReactNode;
+}) {
+  const headingIdsByLine = useContext(MarkdownHeadingLineContext);
+  const line = node?.position?.start?.line;
+  const headingId = line == null ? undefined : headingIdsByLine.get(line);
+  const Tag = `h${level}` as 'h1' | 'h2' | 'h3' | 'h4' | 'h5' | 'h6';
   return (
-    <div
-      data-testid="file-editor-markdown-preview"
-      style={{
-        flex: 1,
-        minHeight: 0,
-        overflowY: 'auto',
-        padding: '20px 24px',
-        background: 'var(--bg-overlay)',
-      }}
-    >
-      <div
-        className="markdown-preview-content"
-        style={{
-          maxWidth: MARKDOWN_PREVIEW_CONTENT_MAX_WIDTH,
-          margin: '0 auto',
-          fontSize: 14,
-          lineHeight: 1.7,
-          color: 'var(--text-1)',
-          wordBreak: 'break-word',
-        }}
-      >
-        <MarkdownRendererInner content={content} />
+    <Tag data-heading-id={headingId} style={MARKDOWN_HEADING_STYLES[level]}>
+      {children}
+    </Tag>
+  );
+}
+
+function MarkdownPreview({ content }: { content: string }) {
+  const headings = useMemo(() => extractMarkdownHeadings(content), [content]);
+  const headingIdsByLine = useMemo(
+    () => new Map(headings.map((heading) => [heading.line, heading.id])),
+    [headings],
+  );
+  // 只有一个标题的文档没有导航价值，不占侧栏宽度。
+  const showOutline = headings.length >= 2;
+  const minDepth = useMemo(
+    () => (headings.length > 0 ? Math.min(...headings.map((heading) => heading.depth)) : 1),
+    [headings],
+  );
+  const [activeHeadingId, setActiveHeadingId] = useState<string | null>(null);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setActiveHeadingId(headings[0]?.id ?? null);
+  }, [headings]);
+
+  // 滚动时同步当前阅读位置对应的大纲项（滚动监听而不是 IntersectionObserver：
+  // 预览面板可能被隐藏 / 切换，简单的位置比较更稳且不依赖观察器回调时序）。
+  useEffect(() => {
+    const container = scrollRef.current;
+    if (!container || !showOutline) return;
+    const handleScroll = () => {
+      // jsdom / 隐藏容器没有真实高度，跳过避免误判成「已滚到底」。
+      if (container.clientHeight === 0) return;
+      const containerTop = container.getBoundingClientRect().top;
+      let current = headings[0]?.id ?? null;
+      for (const heading of headings) {
+        const element = container.querySelector<HTMLElement>(`[data-heading-id="${heading.id}"]`);
+        if (!element) continue;
+        if (element.getBoundingClientRect().top - containerTop <= 32) {
+          current = heading.id;
+        } else {
+          break;
+        }
+      }
+      if (container.scrollTop + container.clientHeight >= container.scrollHeight - 2) {
+        current = headings[headings.length - 1]?.id ?? current;
+      }
+      setActiveHeadingId((previous) => (previous === current ? previous : current));
+    };
+    container.addEventListener('scroll', handleScroll, { passive: true });
+    return () => container.removeEventListener('scroll', handleScroll);
+  }, [headings, showOutline]);
+
+  const handleOutlineClick = useCallback((headingId: string) => {
+    const container = scrollRef.current;
+    if (!container) return;
+    const element = container.querySelector<HTMLElement>(`[data-heading-id="${headingId}"]`);
+    if (!element) return;
+    const offset = element.getBoundingClientRect().top - container.getBoundingClientRect().top - 16;
+    container.scrollTop = Math.max(0, container.scrollTop + offset);
+    setActiveHeadingId(headingId);
+  }, []);
+
+  return (
+    <div className="oaw-markdown-preview" data-testid="file-editor-markdown-preview">
+      {showOutline ? (
+        <aside className="oaw-markdown-preview-outline" aria-label="文档大纲">
+          <div className="oaw-markdown-preview-outline-title">大纲</div>
+          <nav className="oaw-markdown-preview-outline-nav" aria-label="大纲导航">
+            <ul className="oaw-markdown-preview-outline-list">
+              {headings.map((heading) => (
+                <li key={heading.id}>
+                  <button
+                    type="button"
+                    className="oaw-markdown-preview-outline-item"
+                    aria-current={activeHeadingId === heading.id ? 'location' : undefined}
+                    style={{
+                      paddingLeft: 8 + Math.min(heading.depth - minDepth, 4) * 10,
+                    }}
+                    title={heading.text}
+                    onClick={() => handleOutlineClick(heading.id)}
+                  >
+                    {heading.text}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </nav>
+        </aside>
+      ) : null}
+      <div className="oaw-markdown-preview-scroll" ref={scrollRef}>
+        <div
+          className="markdown-preview-content"
+          style={{
+            maxWidth: MARKDOWN_PREVIEW_CONTENT_MAX_WIDTH,
+            margin: '0 auto',
+            fontSize: 14,
+            lineHeight: 1.7,
+            color: 'var(--text-1)',
+            wordBreak: 'break-word',
+          }}
+        >
+          <MarkdownRendererInner content={content} headingIdsByLine={headingIdsByLine} />
+        </div>
       </div>
     </div>
   );
@@ -299,37 +428,35 @@ function MarkdownPreview({ content }: { content: string }) {
 const PreBlockContext = createContext(false);
 
 const markdownPreviewComponents: Components = {
-  h1: ({ children }) => (
-    <h1
-      style={{
-        fontSize: 24,
-        fontWeight: 700,
-        margin: '24px 0 12px',
-        borderBottom: '1px solid var(--border-subtle)',
-        paddingBottom: 8,
-      }}
-    >
+  h1: ({ children, node }) => (
+    <MarkdownHeading level={1} node={node}>
       {children}
-    </h1>
+    </MarkdownHeading>
   ),
-  h2: ({ children }) => (
-    <h2
-      style={{
-        fontSize: 20,
-        fontWeight: 600,
-        margin: '20px 0 10px',
-        borderBottom: '1px solid var(--border-subtle)',
-        paddingBottom: 6,
-      }}
-    >
+  h2: ({ children, node }) => (
+    <MarkdownHeading level={2} node={node}>
       {children}
-    </h2>
+    </MarkdownHeading>
   ),
-  h3: ({ children }) => (
-    <h3 style={{ fontSize: 16, fontWeight: 600, margin: '16px 0 8px' }}>{children}</h3>
+  h3: ({ children, node }) => (
+    <MarkdownHeading level={3} node={node}>
+      {children}
+    </MarkdownHeading>
   ),
-  h4: ({ children }) => (
-    <h4 style={{ fontSize: 14, fontWeight: 600, margin: '12px 0 6px' }}>{children}</h4>
+  h4: ({ children, node }) => (
+    <MarkdownHeading level={4} node={node}>
+      {children}
+    </MarkdownHeading>
+  ),
+  h5: ({ children, node }) => (
+    <MarkdownHeading level={5} node={node}>
+      {children}
+    </MarkdownHeading>
+  ),
+  h6: ({ children, node }) => (
+    <MarkdownHeading level={6} node={node}>
+      {children}
+    </MarkdownHeading>
   ),
   p: ({ children }) => <p style={{ margin: '8px 0', lineHeight: 1.7 }}>{children}</p>,
   ul: ({ children }) => <ul style={{ margin: '8px 0', paddingLeft: 20 }}>{children}</ul>,
@@ -474,17 +601,25 @@ const PREVIEW_REHYPE_PLUGINS: ComponentProps<typeof ReactMarkdown>['rehypePlugin
  * chunk，也不会推迟任何网络请求，只会让 Rollup 报「dynamically imported … but also
  * statically imported」并让读者误以为这里存在按需加载。
  */
-function MarkdownRendererInner({ content }: { content: string }) {
+function MarkdownRendererInner({
+  content,
+  headingIdsByLine,
+}: {
+  content: string;
+  headingIdsByLine: ReadonlyMap<number, string>;
+}) {
   return (
-    <MarkdownImageProvider urls={extractMarkdownImageUrls(content)}>
-      <ReactMarkdown
-        remarkPlugins={PREVIEW_REMARK_PLUGINS}
-        rehypePlugins={PREVIEW_REHYPE_PLUGINS}
-        components={markdownPreviewComponents}
-      >
-        {content}
-      </ReactMarkdown>
-    </MarkdownImageProvider>
+    <MarkdownHeadingLineContext.Provider value={headingIdsByLine}>
+      <MarkdownImageProvider urls={extractMarkdownImageUrls(content)}>
+        <ReactMarkdown
+          remarkPlugins={PREVIEW_REMARK_PLUGINS}
+          rehypePlugins={PREVIEW_REHYPE_PLUGINS}
+          components={markdownPreviewComponents}
+        >
+          {content}
+        </ReactMarkdown>
+      </MarkdownImageProvider>
+    </MarkdownHeadingLineContext.Provider>
   );
 }
 
