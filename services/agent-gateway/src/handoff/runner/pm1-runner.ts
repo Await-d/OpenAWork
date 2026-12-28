@@ -19,6 +19,7 @@ import {
 } from './planning-project-context.js';
 import { investigatePlanningProject } from './planning-investigation.js';
 import { PlanningFailure } from '../capability/planning-failure.js';
+import { validateExecutionGoalConservation } from '../capability/goal-conservation.js';
 import { resolveAuxiliaryLlmConfig } from '../../provider/auxiliary-llm-config.js';
 import {
   buildAuxiliaryTeamInstructionPrefix,
@@ -1104,7 +1105,7 @@ async function runPm1(input: Parameters<HandoffTaskRunner>[0]): Promise<void> {
     );
   }
 
-  await runArtifactChain({
+  const artifactChainBaseInput = {
     userId: input.handoff.userId,
     sessionId: input.toSessionId,
     handoff: input.handoff,
@@ -1117,7 +1118,41 @@ async function runPm1(input: Parameters<HandoffTaskRunner>[0]): Promise<void> {
     signal: input.signal,
     ...(taskStatusSummary ? { taskStatusSummary } : {}),
     ...(projectContext ? { projectContext } : {}),
+  };
+  const chainResult = await runArtifactChain({
+    ...artifactChainBaseInput,
     ...(qualityFeedback ? { qualityFeedback } : {}),
     ...(executionFastPath ? { executionFastPath: true } : {}),
   });
+
+  // 产物级目标守恒门禁：非直达路径的正常规划，若用户原始意图是直接执行操作，
+  // 但产出任务全是文档/取证/核对类任务，则降级到执行型直达路径重新生成合规任务。
+  if (!executionFastPath && !approvedPlan) {
+    try {
+      const tasksRow = sqliteGet<{ content: string }>(
+        `SELECT content FROM artifacts WHERE id = ? AND user_id = ? LIMIT 1`,
+        [chainResult.tasksArtifactId, input.handoff.userId],
+      );
+      if (tasksRow) {
+        const gate = validateExecutionGoalConservation({
+          sourceIntent,
+          tasksContent: tasksRow.content,
+        });
+        if (!gate.ok) {
+          logGatewayWarn(
+            `[pm1-runner] 规划产物偏离用户执行目标（${gate.reason ?? 'unknown'}），降级执行型直达路径重新生成任务`,
+          );
+          await runArtifactChain({
+            ...artifactChainBaseInput,
+            executionFastPath: true,
+          });
+        }
+      }
+    } catch (gateErr) {
+      if (gateErr instanceof PlanningFailure || input.signal.aborted) throw gateErr;
+      logGatewayWarn(
+        `[pm1-runner] 目标守恒门禁校验失败（不阻塞规划）：${gateErr instanceof Error ? gateErr.message : String(gateErr)}`,
+      );
+    }
+  }
 }

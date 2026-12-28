@@ -256,6 +256,16 @@ describe('useComposerCallbacks @ 提及选择', () => {
     isDirectory: true,
   };
 
+  const SSH_CATEGORY_ITEM: MentionItem = {
+    id: 'ssh-category',
+    kind: 'mention',
+    source: 'ssh-category',
+    label: 'SSH 配置',
+    description: '引用已配置的 SSH 连接作为上下文',
+    insertText: '@ssh:',
+    keepsMenuOpen: true,
+  };
+
   const FILE_ITEM: MentionItem = {
     id: 'src/a.ts',
     kind: 'mention',
@@ -359,6 +369,24 @@ describe('useComposerCallbacks @ 提及选择', () => {
       query: 'apps/',
       start: 0,
       end: 6,
+    });
+  });
+
+  it('选中 SSH 分类入口后菜单保持打开并写入 @ssh: 前缀', async () => {
+    const harness = renderSelectionHarness({
+      initialInput: '@',
+      initialMenu: { type: 'mention', query: '', start: 0, end: 1, selectedIndex: 0 },
+      item: SSH_CATEGORY_ITEM,
+    });
+
+    await harness.applySelection();
+
+    expect(harness.getInput()).toBe('@ssh:');
+    expect(harness.getMenu()).toMatchObject({
+      type: 'mention',
+      query: 'ssh:',
+      start: 0,
+      end: 5,
     });
   });
 

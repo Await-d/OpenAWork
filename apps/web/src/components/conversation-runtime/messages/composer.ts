@@ -92,6 +92,10 @@ export interface MentionItem {
   insertText: string;
   /** 目录条目（@ 菜单目录钻取）；文件条目不带此字段。 */
   isDirectory?: boolean;
+  /** 非文件提及候选的来源（Bot / SSH 配置 / SSH 分类入口）；文件条目不带此字段。 */
+  source?: 'bot' | 'ssh' | 'ssh-category';
+  /** 选中后保持菜单打开并继续下钻（目录条目 / SSH 分类入口）。 */
+  keepsMenuOpen?: boolean;
 }
 
 export type ComposerMenuState =

@@ -49,7 +49,14 @@ import { createSessionsClient } from '@openAwork/web-client';
 import { toast } from '../../../components/common/feedback/ToastNotification.js';
 import { useTeamComposerDraft } from './use-team-composer-draft.js';
 import { useTeamConversationProviders } from './use-team-conversation-state-providers.js';
-import { useTeamConversationSnapshot } from './use-team-conversation-state-snapshot.js';
+import {
+  resolveTeamConversationProviderModel,
+  useTeamConversationSnapshot,
+} from './use-team-conversation-state-snapshot.js';
+import {
+  peekTeamConversationSnapshotCache,
+  type TeamConversationSnapshotCacheEntry,
+} from './team-conversation-snapshot-cache.js';
 import { useTeamConversationStreaming } from './use-team-conversation-state-streaming.js';
 import { writeRefCurrent } from '../../../utils/ref/ref-current.js';
 import type {
@@ -96,6 +103,7 @@ export function useTeamConversationState(
     enableWriters = false,
     effectiveAgentId,
     snapshotPolling = true,
+    snapshotCacheScope,
   } = options;
   const prefersReducedMotion = usePrefersReducedMotion();
 
@@ -151,11 +159,26 @@ export function useTeamConversationState(
   // ─── 模型 + 设置 ──────────────────────────────────────────────────
   // team 端保留 provider / model 与模型思考等级；dialogueMode / yoloMode /
   // webSearchEnabled / manualAgentId 仍不参与 team 数据流。
+  // 先 peek 一下未被消费的快照缓存，让 provider/model 在首帧就与会话元数据对齐
+  // （实际消费在 useTeamConversationSnapshot 里发生）；避免缓存命中后仍短暂使用
+  // 全局默认模型，或在后台刷新失败时用错模型发送消息。
+  const initialSnapshotCacheScope = snapshotCacheScope?.trim() ? snapshotCacheScope : null;
+  const [initialCachedSnapshotForProviders] = useState<TeamConversationSnapshotCacheEntry | null>(
+    () =>
+      initialSnapshotCacheScope && sessionId && enabled && token
+        ? peekTeamConversationSnapshotCache(initialSnapshotCacheScope, sessionId)
+        : null,
+  );
+  const cachedProviderModel = resolveTeamConversationProviderModel(
+    initialCachedSnapshotForProviders?.sessionMetadata ?? null,
+  );
   const [providers, setProviders] = useState<ChatSettingsProvider[]>([]);
   const [activeProviderId, setActiveProviderId] = useState<string>(
-    defaults?.activeProviderId ?? '',
+    cachedProviderModel?.providerId ?? defaults?.activeProviderId ?? '',
   );
-  const [activeModelId, setActiveModelId] = useState<string>(defaults?.activeModelId ?? '');
+  const [activeModelId, setActiveModelId] = useState<string>(
+    cachedProviderModel?.modelId ?? defaults?.activeModelId ?? '',
+  );
   const [thinkingEnabled, setThinkingEnabled] = useState(defaults?.thinkingEnabled ?? false);
   const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>(
     defaults?.reasoningEffort ?? 'medium',
@@ -226,6 +249,7 @@ export function useTeamConversationState(
     token,
     enabled,
     snapshotPolling,
+    snapshotCacheScope,
     streaming,
     multiAttachActive,
     streamingRef,
@@ -383,6 +407,7 @@ export function useTeamConversationState(
     reasoningEffort,
     multiAttachActive,
     sessionStateStatus,
+    recoveryActiveStreamPresent: recoveryActiveStream !== null,
     childSessions,
     setChildSessions,
     setMessages,

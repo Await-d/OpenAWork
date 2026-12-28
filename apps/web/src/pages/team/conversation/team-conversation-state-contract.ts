@@ -52,6 +52,11 @@ export interface UseTeamConversationStateOptions {
    */
   snapshotPolling?: boolean;
   /**
+   * team 恢复快照缓存作用域（通常由 `${gatewayUrl}\0${currentUserEmail}` 组成）。
+   * 不传时不启用内存缓存；传入后切换会话/重新挂载会先回显上次快照，再后台刷新最新恢复快照。
+   */
+  snapshotCacheScope?: string;
+  /**
    * session 默认 provider/model 配置。team 端通常从 session metadata
    * 注入；不复用 chat 端的 dialogueMode / yoloMode / webSearchEnabled 等偏好。
    */

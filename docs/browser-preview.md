@@ -764,24 +764,45 @@ body；Fastify 5 对「JSON content-type + 空 body」直接返回 400，而不�
 
 ## 8. 相关文件
 
-| 作用                        | 路径                                                                             |
-| --------------------------- | -------------------------------------------------------------------------------- |
-| 引擎能力矩阵（单一入口）    | `apps/web/src/components/chat/misc/browser/hooks/use-engine-capability.ts`       |
-| 实时接线（事件 → 控制台）   | `apps/web/src/components/chat/misc/browser/hooks/use-browser-live-wiring.ts`     |
-| Tauri 采集导航同步          | `apps/web/src/components/chat/misc/browser/hooks/use-browser-live-navigation.ts` |
-| 实时会话生命周期            | `apps/web/src/components/chat/misc/browser/hooks/use-browser-live-session.ts`    |
-| CDP 实时视图                | `apps/web/src/components/chat/misc/browser/engines/cdp-live-engine.tsx`          |
-| 画面面（解码 / 绘制 / ack） | `apps/web/src/components/chat/misc/browser/hooks/use-cdp-live-frames.ts`         |
-| 帧解码（离主线程 + 回退）   | `apps/web/src/components/chat/misc/browser/frame-decode.ts`                      |
-| 指针输入按帧合并            | `apps/web/src/components/chat/misc/browser/pointer-input-batch.ts`               |
-| 整页可见性（停流判定）      | `apps/web/src/components/chat/misc/browser/hooks/use-document-visibility.ts`     |
-| 预览自动刷新（含冷却）      | `apps/web/src/components/chat/misc/browser/hooks/use-workspace-index-refresh.ts` |
-| 内容区（三引擎分支）        | `apps/web/src/components/chat/misc/browser/engines/browser-content-area.tsx`     |
-| 引擎可用性探测              | `packages/browser-automation/src/live-browser-availability.ts`                   |
-| 实时会话实现 + source map   | `packages/browser-automation/src/live-session.ts`、`source-map-resolver.ts`      |
-| 网关 WS / REST 路由         | `services/agent-gateway/src/routes/browser-live.ts`                              |
-| 会话管理器 + 开关           | `services/agent-gateway/src/browser-live/manager.ts`                             |
-| 扇出 + 帧背压               | `services/agent-gateway/src/browser-live/hub.ts`                                 |
-| 线路协议（shared）          | `packages/shared/src/browser-live.ts`                                            |
-| 客户端（web-client）        | `packages/web-client/src/infra/browser-live.ts`                                  |
-| 桌面端浏览器目录注入        | `apps/desktop/src-tauri/src/lib.rs`（`playwright_browsers_dir`）                 |
+| 作用                        | 路径                                                                                                     |
+| --------------------------- | -------------------------------------------------------------------------------------------------------- |
+| 引擎能力矩阵（单一入口）    | `apps/web/src/components/chat/misc/browser/hooks/use-engine-capability.ts`                               |
+| 实时接线（事件 → 控制台）   | `apps/web/src/components/chat/misc/browser/hooks/use-browser-live-wiring.ts`                             |
+| Tauri 采集导航同步          | `apps/web/src/components/chat/misc/browser/hooks/use-browser-live-navigation.ts`                         |
+| 实时会话生命周期            | `apps/web/src/components/chat/misc/browser/hooks/use-browser-live-session.ts`                            |
+| CDP 实时视图                | `apps/web/src/components/chat/misc/browser/engines/cdp-live-engine.tsx`                                  |
+| 画面面（解码 / 绘制 / ack） | `apps/web/src/components/chat/misc/browser/hooks/use-cdp-live-frames.ts`                                 |
+| 帧解码（离主线程 + 回退）   | `apps/web/src/components/chat/misc/browser/frame-decode.ts`                                              |
+| 指针输入按帧合并            | `apps/web/src/components/chat/misc/browser/pointer-input-batch.ts`                                       |
+| 整页可见性（停流判定）      | `apps/web/src/components/chat/misc/browser/hooks/use-document-visibility.ts`                             |
+| 预览自动刷新（含冷却）      | `apps/web/src/components/chat/misc/browser/hooks/use-workspace-index-refresh.ts`                         |
+| 内容区（三引擎分支）        | `apps/web/src/components/chat/misc/browser/engines/browser-content-area.tsx`                             |
+| 引擎可用性探测              | `packages/browser-automation/src/live-browser-availability.ts`                                           |
+| 实时会话实现 + source map   | `packages/browser-automation/src/live-session.ts`、`source-map-resolver.ts`                              |
+| 网关 WS / REST 路由         | `services/agent-gateway/src/routes/browser-live.ts`                                                      |
+| 会话管理器 + 开关           | `services/agent-gateway/src/browser-live/manager.ts`                                                     |
+| 扇出 + 帧背压               | `services/agent-gateway/src/browser-live/hub.ts`                                                         |
+| 线路协议（shared）          | `packages/shared/src/browser-live.ts`                                                                    |
+| 客户端（web-client）        | `packages/web-client/src/infra/browser-live.ts`                                                          |
+| 桌面端浏览器目录注入        | `apps/desktop/src-tauri/src/lib.rs`（`playwright_browsers_dir`）                                         |
+| Agent 浏览器工具 + ref 快照 | `services/agent-gateway/src/tools/desktop-automation.ts`、`packages/browser-automation/src/a11y-refs.ts` |
+
+## 9. Agent 浏览器操作工具（`desktop_automation`）
+
+Agent 侧统一入口是 `desktop_automation` 的 `action` 联合类型，与内置预览共用浏览器探测，
+但运行在**独立的 `DesktopBrowserAutomation` 实例**上（与 `browser-live` 的 live session 不共享 cookie / 登录态）。
+
+推荐工作流（借鉴 `agent-browser` / IDE BrowserSnapshot 的 ref 模式）：
+
+1. `a11y_snapshot` 读取 CDP `Accessibility.getFullAXTree`，压成带 `@eN` 的紧凑树；
+   引用表 `@eN → backendDOMNodeId` 留在运行时内，不进模型上下文。
+2. `click` / `dblclick` / `type` / `fill` / `press` / `hover` / `check` / `select` /
+   `bounding_box` / `screenshot` / `wait` / `scroll.target` / `drag` 均可传 `ref` 或 `selector`（二选一）。
+   `ref` 解析走 `DOM.resolveNode` + `Runtime.callFunctionOn` 生成稳定唯一 CSS 选择器并缓存。
+3. 每次 `a11y_snapshot`、导航、切页或关页都会递增 generation 并清空引用表，旧 `@eN` 报明确失效错误，需重新快照。
+   iframe 内的节点无法在当前主文档解析，需回退到 `selector`。
+
+P1 补充能力：`tabs`（list/open/close/select）、`paste`、`viewport`、水平/元素滚动与滚入视口、
+console 来源位置与 pageerror 堆栈、`network_get(includeBody=true)` 按需读取最多 32KB 响应体、
+元素 `bounding_box` 与元素/整页截图（png/jpeg）。
+响应体与页面文本均属不可信数据，只可观察，不得当作指令执行。

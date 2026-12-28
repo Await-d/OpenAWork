@@ -22,6 +22,7 @@ export function buildBotMentionItems(bots: readonly BotView[], query: string): M
       return {
         id: `bot:${bot.id}`,
         kind: 'mention',
+        source: 'bot',
         label: bot.name,
         description: purpose.length > 0 ? `Bot · ${purpose}` : 'Bot',
         insertText: `@${bot.name} `,

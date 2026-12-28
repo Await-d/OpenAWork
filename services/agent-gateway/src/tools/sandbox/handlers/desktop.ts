@@ -56,24 +56,43 @@ export async function handleDesktopAutomationTool(
       };
     }
 
-    const screenshotResult = createDesktopScreenshotArtifactToolResult({
-      userId,
-      sessionId,
-      toolCallId: request.toolCallId,
-      screenshotPayload: await desktopAutomationManager.screenshot(),
-      title: 'Desktop automation screenshot',
-      summary: '已保存桌面自动化截图，完整图像已作为图片附件提供。',
-      sourceKind: 'tool_desktop_automation_screenshot',
-      createdByNote: 'desktop_automation screenshot',
-    });
-    return {
-      toolCallId: request.toolCallId,
-      toolName: request.toolName,
-      output: screenshotResult.output,
-      attachments: screenshotResult.attachments,
-      isError: false,
-      durationMs: 0,
-    };
+    const target =
+      parsed.data.selector || parsed.data.ref
+        ? { selector: parsed.data.selector, ref: parsed.data.ref }
+        : undefined;
+    try {
+      const screenshotResult = createDesktopScreenshotArtifactToolResult({
+        userId,
+        sessionId,
+        toolCallId: request.toolCallId,
+        screenshotPayload: await desktopAutomationManager.screenshot({
+          target,
+          fullPage: parsed.data.fullPage,
+          type: parsed.data.type,
+          quality: parsed.data.quality,
+        }),
+        title: 'Desktop automation screenshot',
+        summary: '已保存桌面自动化截图，完整图像已作为图片附件提供。',
+        sourceKind: 'tool_desktop_automation_screenshot',
+        createdByNote: 'desktop_automation screenshot',
+      });
+      return {
+        toolCallId: request.toolCallId,
+        toolName: request.toolName,
+        output: screenshotResult.output,
+        attachments: screenshotResult.attachments,
+        isError: false,
+        durationMs: 0,
+      };
+    } catch (error) {
+      return {
+        toolCallId: request.toolCallId,
+        toolName: request.toolName,
+        output: `Error: ${error instanceof Error ? error.message : String(error)}`,
+        isError: true,
+        durationMs: 0,
+      };
+    }
   }
 
   // manager 处于 disabled 状态时会抛错；此处必须捕获并以结构化工具错误返回，

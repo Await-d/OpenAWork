@@ -325,7 +325,10 @@ function applyPatches(content: string, rules: ValidationRule[]): string {
       ? describeTasksValidationFailure(content, validation.failed)
       : null;
   const detail = diagnostics ? `（${diagnostics.slice(0, 400)}）` : '';
-  throw new PlanningFailure(`规划校验失败：${validation.failed.join('、')}${detail}`);
+  throw new PlanningFailure(
+    `规划校验失败：${validation.failed.join('、')}${detail}`,
+    'recoverable',
+  );
 }
 
 /**
@@ -866,12 +869,29 @@ export async function runArtifactChain(input: ArtifactChainInput): Promise<Artif
   let specArtifactId: string;
   if (reusedSpec) {
     specContent = reusedSpec.content;
-    specArtifactId = reusedSpec.id;
-    writeTeamArtifactWorkspaceFile({
-      sessionId: input.sessionId,
-      phase: 'spec',
-      content: specContent,
-    });
+    if (reusedSpec.sessionId !== input.sessionId) {
+      // 重试换了新的 PM1 会话：在当前会话重建一份产物，避免旧会话删除后
+      // 级联带走产物、或当前会话的产物列表看不到已复用的 spec。
+      specArtifactId = createArtifact({
+        userId: input.userId,
+        sessionId: input.sessionId,
+        type: 'markdown',
+        title: `spec: ${input.rewrittenIntent.slice(0, 60)}`,
+        content: specContent,
+        phase: 'spec',
+        teamWorkspaceId: input.teamWorkspaceId,
+        parentArtifactId: null,
+        roleLayer: 'pm1',
+      });
+      persistPartialArtifactProgress(input.handoff.id, { specArtifactId });
+    } else {
+      specArtifactId = reusedSpec.id;
+      writeTeamArtifactWorkspaceFile({
+        sessionId: input.sessionId,
+        phase: 'spec',
+        content: specContent,
+      });
+    }
     logGatewayWarn(
       `[artifact-chain] 复用上次中断的 spec 产物（artifact=${specArtifactId.slice(0, 8)}），跳过重新生成`,
     );
@@ -1098,12 +1118,27 @@ export async function runArtifactChain(input: ArtifactChainInput): Promise<Artif
   let planArtifactId: string;
   if (reusedPlan) {
     planContent = reusedPlan.content;
-    planArtifactId = reusedPlan.id;
-    writeTeamArtifactWorkspaceFile({
-      sessionId: input.sessionId,
-      phase: 'plan',
-      content: planContent,
-    });
+    if (reusedPlan.sessionId !== input.sessionId) {
+      planArtifactId = createArtifact({
+        userId: input.userId,
+        sessionId: input.sessionId,
+        type: 'markdown',
+        title: `plan: ${input.rewrittenIntent.slice(0, 60)}`,
+        content: planContent,
+        phase: 'plan',
+        teamWorkspaceId: input.teamWorkspaceId,
+        parentArtifactId: specArtifactId,
+        roleLayer: 'pm1',
+      });
+      persistPartialArtifactProgress(input.handoff.id, { planArtifactId });
+    } else {
+      planArtifactId = reusedPlan.id;
+      writeTeamArtifactWorkspaceFile({
+        sessionId: input.sessionId,
+        phase: 'plan',
+        content: planContent,
+      });
+    }
     logGatewayWarn(
       `[artifact-chain] 复用上次中断的 plan 产物（artifact=${planArtifactId.slice(0, 8)}），跳过重新生成`,
     );
@@ -1420,7 +1455,10 @@ export async function runArtifactChain(input: ArtifactChainInput): Promise<Artif
   const { validateParsedTasks } = await import('../capability/dispatch-package.js');
   const finalIssues = validateParsedTasks(parseAllTasks(finalTasksContent));
   if (!finalValidation.ok || finalIssues.length > 0) {
-    throw new PlanningFailure([...finalValidation.failed, ...finalIssues].join('；'));
+    throw new PlanningFailure(
+      [...finalValidation.failed, ...finalIssues].join('；'),
+      'recoverable',
+    );
   }
 
   const tasksArtifactId = createArtifact({

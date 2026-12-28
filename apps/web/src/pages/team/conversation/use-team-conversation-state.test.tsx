@@ -24,6 +24,7 @@ import {
 import { useLayerStore } from '../../../stores/team/team-events.js';
 import * as sessionListEvents from '../../../utils/session/session-list-events.js';
 import { notifySessionExternalActivity } from './session-external-activity.js';
+import { __resetTeamConversationSnapshotCacheForTesting } from './team-conversation-snapshot-cache.js';
 
 const SESSION_ID = 'session-test-001';
 const TOKEN = 'tok-fake';
@@ -139,6 +140,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  __resetTeamConversationSnapshotCacheForTesting();
   useLayerStore.getState().clear();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
@@ -1899,5 +1901,328 @@ describe('useTeamConversationState — snapshotPolling 外部刷新信号', () =
     await flushAsyncWork();
     expect(requestCount).toBeGreaterThan(callsAfterMount);
     expect(result.current.messages[0]?.id).toBe('m-external');
+  });
+});
+
+describe('useTeamConversationState — 刷新 / 旁观端起轮自动重连', () => {
+  it('收到 session.state.changed(running) 后同步运行态并自动 attach', async () => {
+    vi.useFakeTimers();
+    class FakeEventSource {
+      onopen: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      onmessage: ((event: MessageEvent) => void) | null = null;
+      constructor() {
+        setTimeout(() => this.onopen?.(), 0);
+      }
+      close(): void {
+        return undefined;
+      }
+      addEventListener(): void {
+        return undefined;
+      }
+    }
+    vi.stubGlobal('EventSource', FakeEventSource as unknown as typeof EventSource);
+    let remoteStatus: 'idle' | 'running' = 'idle';
+    const urls: string[] = [];
+    const activeStream = {
+      clientRequestId: 'run-1',
+      lastSeq: 4,
+      sessionId: SESSION_ID,
+      startedAtMs: 1,
+      heartbeatAtMs: Date.now(),
+    };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url =
+          typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        urls.push(url);
+        if (url.includes('/recovery')) {
+          return new Response(
+            JSON.stringify({
+              recovery: {
+                pendingPermissions: [],
+                pendingQuestions: [],
+                session: {
+                  id: SESSION_ID,
+                  state_status: remoteStatus,
+                  role_layer: 'reception',
+                  messages: [],
+                },
+                todoLanes: { lanes: [] },
+                tasks: [],
+                children: [],
+                ratings: [],
+                activeStream: remoteStatus === 'running' ? activeStream : null,
+              },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (url.includes('/stream/active')) {
+          return new Response(JSON.stringify({ active: activeStream }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        if (url.includes('/settings/providers')) {
+          return new Response(JSON.stringify({ providers: [] }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify({}), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }),
+    );
+
+    const { result } = renderHook(() =>
+      useTeamConversationState({
+        sessionId: SESSION_ID,
+        currentUserEmail: EMAIL,
+        gatewayUrl: GATEWAY,
+        token: TOKEN,
+        enableWriters: true,
+      }),
+    );
+    await flushAsyncWork();
+    expect(result.current.isSessionSnapshotReady).toBe(true);
+    expect(result.current.sessionStateStatus).toBe('idle');
+    expect(urls.some((url) => url.includes('/stream/active'))).toBe(false);
+
+    remoteStatus = 'running';
+    act(() => {
+      sessionListEvents.publishSessionRunState(SESSION_ID, 'running');
+    });
+    await flushAsyncWork();
+    expect(result.current.sessionStateStatus).toBe('running');
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(600);
+    });
+    await flushAsyncWork();
+    expect(urls.some((url) => url.includes('/stream/active'))).toBe(true);
+    expect(result.current.streaming).toBe(true);
+  });
+
+  it('空闲期轻量 /status 探测发现后台起轮后同步 running 并 reload', async () => {
+    vi.useFakeTimers();
+    let remoteStatus: 'idle' | 'running' = 'idle';
+    const urls: string[] = [];
+    const activeStream = {
+      clientRequestId: 'run-probe',
+      lastSeq: 2,
+      sessionId: SESSION_ID,
+      startedAtMs: 1,
+      heartbeatAtMs: Date.now(),
+    };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url =
+          typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        urls.push(url);
+        if (url.includes('/status')) {
+          remoteStatus = 'running';
+          return new Response(
+            JSON.stringify({
+              status: {
+                stateStatus: 'running',
+                activeStream,
+                children: [],
+                pendingPermissions: [],
+                pendingQuestions: [],
+                tasks: [],
+                todoLanes: { lanes: [] },
+                workflowRuntime: {},
+              },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (url.includes('/recovery')) {
+          return new Response(
+            JSON.stringify({
+              recovery: {
+                pendingPermissions: [],
+                pendingQuestions: [],
+                session: {
+                  id: SESSION_ID,
+                  state_status: remoteStatus,
+                  role_layer: 'reception',
+                  messages: [],
+                },
+                todoLanes: { lanes: [] },
+                tasks: [],
+                children: [],
+                ratings: [],
+                activeStream: remoteStatus === 'running' ? activeStream : null,
+              },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        return new Response(JSON.stringify({}), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }),
+    );
+
+    const { result } = renderHook(() =>
+      useTeamConversationState({
+        sessionId: SESSION_ID,
+        currentUserEmail: EMAIL,
+        gatewayUrl: GATEWAY,
+        token: TOKEN,
+      }),
+    );
+    await flushAsyncWork();
+    expect(result.current.isSessionSnapshotReady).toBe(true);
+    expect(result.current.sessionStateStatus).toBe('idle');
+    expect(urls.some((url) => url.includes('/status'))).toBe(false);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_500);
+    });
+    await flushAsyncWork();
+    expect(urls.some((url) => url.includes('/status'))).toBe(true);
+    expect(result.current.sessionStateStatus).toBe('running');
+  });
+});
+
+describe('useTeamConversationState — snapshot 缓存', () => {
+  it('缓存命中时首帧回显上次快照，同时后台刷新最新数据', async () => {
+    const cacheScope = 'cache-user@example.com';
+    const cacheSessionId = 'session-cache-test';
+    let recoveryRequests = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        recoveryRequests += 1;
+        const isFirst = recoveryRequests === 1;
+        return new Response(
+          JSON.stringify({
+            recovery: {
+              pendingPermissions: [],
+              pendingQuestions: [],
+              session: {
+                id: cacheSessionId,
+                state_status: isFirst ? 'paused' : 'idle',
+                role_layer: 'reception',
+                metadata_json: JSON.stringify({
+                  providerId: 'provider-cached',
+                  modelId: 'model-cached',
+                }),
+                messages: [
+                  {
+                    id: 'm1',
+                    role: 'assistant',
+                    content: isFirst ? '缓存内容' : '最新内容',
+                    createdAtMs: 1700000000000,
+                  },
+                ],
+              },
+              todoLanes: { lanes: [] },
+              tasks: [],
+              children: [],
+              ratings: [],
+              activeStream: null,
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }),
+    );
+
+    const first = renderHook(() =>
+      useTeamConversationState({
+        sessionId: cacheSessionId,
+        currentUserEmail: EMAIL,
+        gatewayUrl: GATEWAY,
+        token: TOKEN,
+        snapshotCacheScope: cacheScope,
+      }),
+    );
+    await waitFor(() => {
+      expect(first.result.current.isSessionSnapshotReady).toBe(true);
+    });
+    expect(first.result.current.messages[0]?.content).toBe('缓存内容');
+    first.unmount();
+
+    // 第二次挂载：让后台刷新保持挂起，验证首帧直接展示缓存而不是骨架屏。
+    const refreshDeferred: { resolve: (() => void) | null } = { resolve: null };
+    recoveryRequests = 1;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        () =>
+          new Promise<Response>((resolve) => {
+            refreshDeferred.resolve = () => {
+              resolve(
+                new Response(
+                  JSON.stringify({
+                    recovery: {
+                      pendingPermissions: [],
+                      pendingQuestions: [],
+                      session: {
+                        id: cacheSessionId,
+                        state_status: 'idle',
+                        role_layer: 'reception',
+                        metadata_json: JSON.stringify({
+                          providerId: 'provider-cached',
+                          modelId: 'model-cached',
+                        }),
+                        // 服务端已回滚/删除旧消息 m1：缓存恢复后的首次权威快照
+                        // 必须替换缓存，而不是按并集把 m1 保留下来。
+                        messages: [
+                          {
+                            id: 'm2',
+                            role: 'assistant',
+                            content: '最新内容',
+                            createdAtMs: 1700000001000,
+                          },
+                        ],
+                      },
+                      todoLanes: { lanes: [] },
+                      tasks: [],
+                      children: [],
+                      ratings: [],
+                      activeStream: null,
+                    },
+                  }),
+                  { status: 200, headers: { 'content-type': 'application/json' } },
+                ),
+              );
+            };
+          }),
+      ),
+    );
+
+    const second = renderHook(() =>
+      useTeamConversationState({
+        sessionId: cacheSessionId,
+        currentUserEmail: EMAIL,
+        gatewayUrl: GATEWAY,
+        token: TOKEN,
+        snapshotCacheScope: cacheScope,
+      }),
+    );
+
+    expect(second.result.current.isSessionSnapshotReady).toBe(true);
+    expect(second.result.current.isSessionLoading).toBe(false);
+    expect(second.result.current.sessionStateStatus).toBe('paused');
+    expect(second.result.current.messages[0]?.content).toBe('缓存内容');
+    expect(second.result.current.activeProviderId).toBe('provider-cached');
+    expect(second.result.current.activeModelId).toBe('model-cached');
+    expect(recoveryRequests).toBeGreaterThanOrEqual(1);
+
+    refreshDeferred.resolve?.();
+    await waitFor(() => {
+      expect(second.result.current.messages.map((message) => message.id)).toEqual(['m2']);
+    });
+    expect(second.result.current.sessionStateStatus).toBe('idle');
   });
 });

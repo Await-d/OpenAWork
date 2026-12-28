@@ -19,6 +19,7 @@ import {
   getSlashBadgeStyle,
 } from './chat-composer-primitives.js';
 import { groupSlashCommandItems } from './composer-slash-groups.js';
+import { groupMentionItems, type MentionGroupKey } from './composer-mention-groups.js';
 
 export interface ChatComposerMenuProps {
   composerMenu: NonNullable<ComposerMenuState>;
@@ -57,6 +58,30 @@ export function ChatComposerMenu({
           currentItems.filter((item): item is SlashCommandItem => item.kind === 'slash'),
         )
       : [];
+  const mentionGroups =
+    composerMenu.type === 'mention'
+      ? groupMentionItems(
+          currentItems.filter((item): item is MentionItem => item.kind === 'mention'),
+        )
+      : [];
+  const menuGroups =
+    composerMenu.type === 'slash'
+      ? slashGroups.map((group) => ({
+          key: group.key,
+          label: group.label,
+          dotColor: getSlashBadgeStyle(group.key).color ?? 'var(--fg-muted)',
+          entries: group.entries,
+        }))
+      : mentionGroups.map((group) => ({
+          key: group.key,
+          label: group.label,
+          dotColor: getMentionGroupDotColor(group.key),
+          entries: group.entries,
+        }));
+  // `@ssh` / `@ssh:` 查询且没有任何候选时给出明确的配置引导，而不是落到
+  // 「未找到匹配的文件」——SSH 配置来源是设置里的连接表，不是工作区文件索引。
+  const isSshQuery =
+    composerMenu.type === 'mention' && /^ssh(?::|$)/i.test(composerMenu.query.trim());
 
   return (
     <div
@@ -113,7 +138,7 @@ export function ChatComposerMenu({
                   ? slashIncludesWorkspaceCatalog
                     ? '快捷命令与工作区能力'
                     : '快捷命令'
-                  : '工作区文件'}
+                  : '可引用内容'}
               </div>
               <div
                 style={{
@@ -128,7 +153,7 @@ export function ChatComposerMenu({
                   ? slashIncludesWorkspaceCatalog
                     ? '按 Enter 或 Tab 插入；仅 / 命令会在发送时直接执行'
                     : '按 Enter 或 Tab 插入 / 执行'
-                  : '按 Enter 或 Tab 插入文件引用'}
+                  : '按 Enter 或 Tab 插入文件 / Bot / SSH 引用'}
               </div>
             </div>
           </div>
@@ -212,6 +237,13 @@ export function ChatComposerMenu({
                 </span>
               ) : mentionLoading ? (
                 <span>正在检索工作区文件…</span>
+              ) : isSshQuery ? (
+                <>
+                  <span style={{ color: 'var(--fg-default)', fontWeight: 600 }}>
+                    暂无可引用的 SSH 配置
+                  </span>
+                  <span>请先在「设置 → 工作区 → SSH 连接」中添加连接，再输入 @ssh 引用。</span>
+                </>
               ) : hasWorkspaceFiles ? (
                 <>
                   <span style={{ color: 'var(--fg-default)', fontWeight: 600 }}>
@@ -229,80 +261,68 @@ export function ChatComposerMenu({
               )}
             </div>
           )}
-          {composerMenu.type === 'slash'
-            ? slashGroups.map((group, groupIndex) => (
-                <div
-                  key={group.key}
-                  role="group"
-                  aria-label={group.label}
-                  data-slash-group={group.key}
+          {menuGroups.map((group, groupIndex) => (
+            <div
+              key={group.key}
+              role="group"
+              aria-label={group.label}
+              {...(composerMenu.type === 'slash'
+                ? { 'data-slash-group': group.key }
+                : { 'data-mention-group': group.key })}
+              style={{
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 2,
+                marginTop: groupIndex === 0 ? 0 : 4,
+                paddingTop: groupIndex === 0 ? 0 : 6,
+                borderTop: groupIndex === 0 ? 'none' : '1px solid var(--border-subtle)',
+              }}
+            >
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 6,
+                  padding: '2px 8px',
+                  userSelect: 'none',
+                }}
+              >
+                <span
+                  aria-hidden="true"
                   style={{
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: 2,
-                    marginTop: groupIndex === 0 ? 0 : 4,
-                    paddingTop: groupIndex === 0 ? 0 : 6,
-                    borderTop: groupIndex === 0 ? 'none' : '1px solid var(--border-subtle)',
+                    width: 6,
+                    height: 6,
+                    borderRadius: 999,
+                    flexShrink: 0,
+                    background: group.dotColor,
+                  }}
+                />
+                <span
+                  style={{
+                    fontSize: 10,
+                    fontWeight: 700,
+                    letterSpacing: '0.02em',
+                    color: 'var(--fg-muted)',
                   }}
                 >
-                  <div
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: 6,
-                      padding: '2px 8px',
-                      userSelect: 'none',
-                    }}
-                  >
-                    <span
-                      aria-hidden="true"
-                      style={{
-                        width: 6,
-                        height: 6,
-                        borderRadius: 999,
-                        flexShrink: 0,
-                        background: getSlashBadgeStyle(group.key).color,
-                      }}
-                    />
-                    <span
-                      style={{
-                        fontSize: 10,
-                        fontWeight: 700,
-                        letterSpacing: '0.02em',
-                        color: 'var(--fg-muted)',
-                      }}
-                    >
-                      {group.label}
-                    </span>
-                    <span
-                      style={{
-                        fontSize: 10,
-                        fontWeight: 600,
-                        color: 'var(--fg-subtle)',
-                        fontVariantNumeric: 'tabular-nums',
-                      }}
-                    >
-                      {group.entries.length}
-                    </span>
-                    <span
-                      aria-hidden="true"
-                      style={{ flex: 1, height: 1, background: 'var(--border-subtle)' }}
-                    />
-                  </div>
-                  {group.entries.map(({ item, index }) => (
-                    <ComposerMenuItemRow
-                      key={item.id}
-                      item={item}
-                      index={index}
-                      selected={index === composerMenu.selectedIndex}
-                      composerItemRefs={composerItemRefs}
-                      onComposerHover={onComposerHover}
-                      onApplyComposerSelection={onApplyComposerSelection}
-                    />
-                  ))}
-                </div>
-              ))
-            : currentItems.map((item, index) => (
+                  {group.label}
+                </span>
+                <span
+                  style={{
+                    fontSize: 10,
+                    fontWeight: 600,
+                    color: 'var(--fg-subtle)',
+                    fontVariantNumeric: 'tabular-nums',
+                  }}
+                >
+                  {group.entries.length}
+                </span>
+                <span
+                  aria-hidden="true"
+                  style={{ flex: 1, height: 1, background: 'var(--border-subtle)' }}
+                />
+              </div>
+              {group.entries.map(({ item, index }) => (
                 <ComposerMenuItemRow
                   key={item.id}
                   item={item}
@@ -313,6 +333,8 @@ export function ChatComposerMenu({
                   onApplyComposerSelection={onApplyComposerSelection}
                 />
               ))}
+            </div>
+          ))}
         </div>
       </div>
     </div>
@@ -377,7 +399,9 @@ function ComposerMenuItemRow({
         }}
       >
         {mentionItem &&
-          (mentionItem.isDirectory ? (
+          (mentionItem.source === 'ssh-category' ? (
+            <SshIcon size={14} />
+          ) : mentionItem.isDirectory ? (
             <FolderIcon name={getLastPathSegment(mentionItem.label)} size={14} />
           ) : (
             <FileIcon path={mentionItem.id} size={14} />
@@ -421,7 +445,9 @@ function ComposerMenuItemRow({
               }}
               title={item.description}
             >
-              <FolderIcon name={getLastPathSegment(item.description)} size={12} />
+              {!mentionItem?.source && (
+                <FolderIcon name={getLastPathSegment(item.description)} size={12} />
+              )}
               <span
                 style={{
                   overflow: 'hidden',
@@ -460,6 +486,28 @@ function ComposerMenuItemRow({
           >
             {slashItem.badgeLabel ?? '命令'}
           </span>
+        ) : mentionItem?.source === 'ssh-category' ? (
+          '›'
+        ) : mentionItem?.source === 'ssh' ? (
+          <span
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              height: 18,
+              padding: '0 6px',
+              borderRadius: 999,
+              border: '1px solid color-mix(in oklch, var(--aux) 30%, transparent)',
+              background: 'color-mix(in oklch, var(--aux) 12%, transparent)',
+              color: 'var(--aux)',
+              fontSize: 10,
+              fontWeight: 700,
+              letterSpacing: '0.02em',
+            }}
+          >
+            SSH
+          </span>
+        ) : mentionItem?.source === 'bot' ? (
+          'Bot'
         ) : mentionItem?.isDirectory ? (
           '›'
         ) : (
@@ -470,7 +518,43 @@ function ComposerMenuItemRow({
   );
 }
 
+/** 分组圆点颜色与 `/` 菜单保持同一套语义色（info / warning / accent / success）。 */
+function getMentionGroupDotColor(key: MentionGroupKey): string {
+  switch (key) {
+    case 'ssh':
+      return getSlashBadgeStyle('mcp').color ?? 'var(--info)';
+    case 'bot':
+      return getSlashBadgeStyle('agent').color ?? 'var(--warning)';
+    case 'directory':
+      return getSlashBadgeStyle('skill').color ?? 'var(--accent)';
+    case 'file':
+      return getSlashBadgeStyle('tool').color ?? 'var(--success)';
+  }
+}
+
 function getLastPathSegment(path: string): string {
   const segments = path.split('/').filter((segment) => segment.length > 0);
   return segments[segments.length - 1] ?? '';
+}
+
+/** SSH 分类入口图标：双层机箱轮廓，与文件 / 文件夹图标区分开。 */
+function SshIcon({ size = 14 }: { size?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      style={{ flexShrink: 0 }}
+    >
+      <rect x="3" y="4" width="18" height="6" rx="2" />
+      <rect x="3" y="14" width="18" height="6" rx="2" />
+      <path d="M7 7h.01M7 17h.01" />
+    </svg>
+  );
 }

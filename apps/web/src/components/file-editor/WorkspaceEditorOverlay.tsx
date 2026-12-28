@@ -45,6 +45,12 @@ export interface WorkspaceEditorOverlayProps {
   onSave: (path: string) => Promise<void>;
   /** 浏览器预览 URL —— 有值时工作区会出现浏览器 tab。team 默认不传。 */
   browserPreviewUrl?: string | null;
+  /** 浏览器预览作用域（标签历史 / 一次性打开请求按会话隔离）。 */
+  browserScopeKey?: string | null;
+  /** 仅渲染浏览器内容（隐藏代码编辑器与「代码 / 预览」切换条）。 */
+  browserOnly?: boolean;
+  /** 浏览器空态提交地址 / 关闭预览时写回宿主。 */
+  onBrowserPreviewUrlChange?: (url: string | null) => void;
   /** 工作区当前激活 tab。 */
   activeTab?: EditorPaneTab;
   onTabChange?: (tab: EditorPaneTab) => void;
@@ -132,6 +138,9 @@ export function WorkspaceEditorOverlay({
   saving,
   onSave,
   browserPreviewUrl,
+  browserScopeKey,
+  browserOnly = false,
+  onBrowserPreviewUrlChange,
   activeTab,
   onTabChange,
   title = '文件编辑器',
@@ -167,7 +176,11 @@ export function WorkspaceEditorOverlay({
   if (!open) return null;
 
   const activePath = fileEditor.activeFile?.path ?? null;
-  const activeName = activePath ? (activePath.split('/').pop() ?? activePath) : null;
+  const activeName = browserOnly
+    ? null
+    : activePath
+      ? (activePath.split('/').pop() ?? activePath)
+      : null;
 
   const isSplit = mode === 'split';
   const containerStyle = isSplit ? SPLIT_STYLE : OVERLAY_STYLE;
@@ -276,6 +289,9 @@ export function WorkspaceEditorOverlay({
         saving={saving}
         handleSaveFile={onSave}
         browserPreviewUrl={browserPreviewUrl}
+        browserScopeKey={browserScopeKey}
+        browserOnly={browserOnly}
+        onBrowserPreviewUrlChange={onBrowserPreviewUrlChange}
         workspacePath={workspacePath}
         activeTab={activeTab}
         onTabChange={onTabChange}

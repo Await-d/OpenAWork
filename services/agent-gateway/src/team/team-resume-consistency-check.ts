@@ -102,7 +102,7 @@ export function preResumeConsistencyCheck(input: {
        UNION ALL
        SELECT child.id FROM sessions child
          JOIN session_tree tree ON child.team_parent_session_id = tree.id
-        WHERE child.user_id = ?
+        WHERE +child.user_id = ?
      )
      SELECT s.id, s.team_parent_session_id AS parent_id, s.role_layer,
             s.state_status, s.substate, s.paused, s.last_heartbeat

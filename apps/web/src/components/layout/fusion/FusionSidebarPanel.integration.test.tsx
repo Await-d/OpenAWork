@@ -414,6 +414,47 @@ describe('FusionSidebar 展开 Panel', () => {
     expect(getFusionSidebarMocks().preloadRouteModuleByPath).toHaveBeenCalledWith('/team');
   });
 
+  it('团队会话行与 chat 会话列表同口径地显示活跃状态文案', () => {
+    getFusionSidebarMocks().useTeamSidebarSessions.mockReturnValue({
+      error: null,
+      loading: false,
+      refresh: vi.fn(),
+      runtime: null,
+      sessions: [],
+      workspaces: [],
+      workspaceGroups: [
+        {
+          id: 'workspace-alpha',
+          label: 'Alpha Team',
+          sessions: [
+            {
+              id: 'team-session-1',
+              stateStatus: 'running',
+              teamWorkspaceId: 'workspace-alpha',
+              title: 'Alpha kickoff',
+              updatedAt: new Date().toISOString(),
+              workspacePath: OPENAWORK_PATH,
+            },
+            {
+              id: 'team-session-2',
+              stateStatus: 'paused',
+              teamWorkspaceId: 'workspace-alpha',
+              title: 'Alpha review',
+              updatedAt: new Date().toISOString(),
+              workspacePath: OPENAWORK_PATH,
+            },
+          ],
+        },
+      ],
+    });
+
+    renderFusionSidebar('/team');
+
+    expect(screen.getByText('进行中')).not.toBeNull();
+    expect(screen.getByText('等待处理')).not.toBeNull();
+    expect(screen.getByLabelText('等待处理')).not.toBeNull();
+  });
+
   it('团队没有工作区或会话时仍展示团队分区', () => {
     getFusionSidebarMocks().useTeamSidebarSessions.mockReturnValue({
       error: null,

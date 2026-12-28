@@ -92,6 +92,7 @@ import { useAuthStore } from '../../../stores/auth/auth.js';
 import { useSessionTerminals } from '../../../components/conversation-runtime/terminals/use-session-terminals.js';
 import { QuickTerminalPanel } from '../../../components/chat/terminal/QuickTerminalPanel.js';
 import { QuickTerminalToggle } from '../../../components/chat/terminal/QuickTerminalToggle.js';
+import { TeamBrowserToggle } from '../runtime/shell/controls/TeamBrowserToggle.js';
 import { useUIStateStore } from '../../../stores/ui/uiState.js';
 import {
   connectTeamEvents,
@@ -1213,6 +1214,8 @@ export default function TeamPageV2() {
     workspacePath: editorWorkspacePath,
     isMobile,
     setMobileSidebarOpen,
+    sessionId: selectedTeamId || null,
+    pageActive,
     viewState,
   });
 
@@ -1529,6 +1532,10 @@ export default function TeamPageV2() {
                                 onMultiLayerModeChange={setConversationMultiLayerMode}
                               />
                             ) : null}
+                            <TeamBrowserToggle
+                              open={editorOverlay.open && editorOverlay.paneTab === 'browser'}
+                              onToggle={editorOverlay.toggleBrowserPreview}
+                            />
                             <QuickTerminalToggle
                               open={terminalPanelOpen}
                               onToggle={handleToggleTerminalPanel}

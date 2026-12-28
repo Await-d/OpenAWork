@@ -5,6 +5,7 @@ import type {
   RunEvent,
   WorkflowRuntimeState,
 } from '@openAwork/shared';
+import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
 import {
   formatToolOutputTruncationMarker,
   repairTruncatedJson,
@@ -560,6 +561,35 @@ export function slimMessagesForRecovery(messages: Message[], slim = true): Messa
     ...message,
     content: message.content.map(slimContentItem),
   }));
+}
+
+const SLIM_MESSAGE_CHUNK_SIZE = 16;
+
+/**
+ * `slimMessagesForRecovery` 的合作式版本：逐条瘦身并按小块让出事件循环。
+ *
+ * 团队会话树一次 `/recovery` 可包含数千条消息（大量工具输入/输出），整段
+ * `map` 同步执行同样会阻塞事件循环；这里只改变调度粒度，输出与同步版逐字段一致。
+ */
+export async function slimMessagesForRecoveryCooperative(
+  messages: Message[],
+  slim = true,
+): Promise<Message[]> {
+  if (!slim) {
+    return messages;
+  }
+  const slimmed: Message[] = new Array(messages.length);
+  for (let index = 0; index < messages.length; index += 1) {
+    const message = messages[index]!;
+    slimmed[index] = {
+      ...message,
+      content: message.content.map(slimContentItem),
+    };
+    if ((index + 1) % SLIM_MESSAGE_CHUNK_SIZE === 0) {
+      await yieldToEventLoop();
+    }
+  }
+  return slimmed;
 }
 
 interface SessionResponseLike {

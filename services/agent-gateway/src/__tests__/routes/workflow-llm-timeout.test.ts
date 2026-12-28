@@ -79,6 +79,27 @@ describe('requestWorkflowLlmCompletion — wall-clock timeout', () => {
     expect(DEFAULT_WORKFLOW_LLM_TIMEOUT_MS).toBe(1_800_000);
   });
 
+  it('显式业务超时透传给上游 generate，且上游兜底超时归类为 WorkflowLlmTimeoutError', async () => {
+    mocks.runUpstreamGenerate.mockReturnValueOnce(
+      Effect.succeed({ text: 'ok', finishReason: 'stop', inputTokens: 1, outputTokens: 1 }),
+    );
+    await expect(requestWorkflowLlmCompletion({ ...BASE_INPUT, timeoutMs: 123_456 })).resolves.toBe(
+      'ok',
+    );
+    expect(mocks.runUpstreamGenerate.mock.calls[0]?.[0].timeoutMs).toBe(123_456);
+
+    mocks.runUpstreamGenerate.mockReturnValueOnce(
+      Effect.fail(
+        Object.assign(new Error('upstream generate timeout (123456ms)'), {
+          name: 'UpstreamGenerateTimeoutError',
+        }),
+      ),
+    );
+    await expect(
+      requestWorkflowLlmCompletion({ ...BASE_INPUT, timeoutMs: 123_456 }),
+    ).rejects.toMatchObject({ name: 'WorkflowLlmTimeoutError', timeoutMs: 123_456 });
+  });
+
   it('规划请求拒绝空正文和达到长度上限的正文', async () => {
     for (const result of [
       { text: '', finishReason: 'stop' },

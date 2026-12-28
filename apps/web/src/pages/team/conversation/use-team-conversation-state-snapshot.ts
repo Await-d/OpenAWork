@@ -5,6 +5,7 @@ import { collectDispatchAnchorGroups } from '../../../components/conversation-ru
 import type { ChatRenderDispatchGroup } from '../../../components/chat/message/chat-message-group-list.js';
 import {
   createSessionsClient,
+  type NotificationEventsStatus,
   type PendingPermissionRequest,
   type PendingQuestionRequest,
   type SessionActiveStream,
@@ -21,14 +22,23 @@ import type {
   SessionStateStatus,
   SessionTodoItem,
 } from '../../../components/conversation-runtime/session/session-runtime.js';
-import { preserveEqualList } from '../../../components/conversation-runtime/session/session-runtime.js';
+import {
+  mergeSessionRunStateIntoStatus,
+  preserveEqualList,
+} from '../../../components/conversation-runtime/session/session-runtime.js';
+import { startSequentialPolling } from '../../../components/conversation-runtime/session/sequential-polling.js';
 import type { ChatBackendUsageSnapshot } from '../../../components/conversation-runtime/stream/stream-usage.js';
 import type { StreamingThinkingBlock } from '../../../components/conversation-runtime/stream/streaming-thinking.js';
 import {
   publishSessionPendingPermissions,
   publishSessionPendingQuestion,
   publishSessionRunState,
+  subscribeSessionRunState,
 } from '../../../utils/session/session-list-events.js';
+import {
+  getNotificationEventsStatus,
+  subscribeNotificationEventsStatus,
+} from '../../../stores/notification-events.js';
 import {
   reconcilePendingPermissionsSnapshot,
   toSessionPendingPermissionStates,
@@ -50,6 +60,8 @@ import {
   resolveSessionSidebarRunState,
   TEAM_CONVERSATION_ACTIVE_POLL_INTERVAL_MS,
   TEAM_CONVERSATION_CHILD_TURN_LIMIT,
+  TEAM_CONVERSATION_IDLE_RUNTIME_PROBE_DEGRADED_MS,
+  TEAM_CONVERSATION_IDLE_RUNTIME_PROBE_MS,
   TEAM_CONVERSATION_INITIAL_TURN_LIMIT,
   TEAM_CONVERSATION_LOAD_MORE_TURN_INCREMENT,
   TEAM_CONVERSATION_POLL_INTERVAL_MS,
@@ -59,6 +71,12 @@ import {
 import { useRecoverableRetryController } from '../hooks/use-recoverable-retry.js';
 import { resolveDisplayRoleLayer } from '../../../stores/team/team-layer-display.js';
 import { subscribeSessionExternalActivity } from './session-external-activity.js';
+import {
+  readTeamConversationSnapshotCache,
+  writeTeamConversationSnapshotCache,
+  type TeamConversationSnapshotCacheData,
+  type TeamConversationSnapshotCacheEntry,
+} from './team-conversation-snapshot-cache.js';
 
 export interface UseTeamConversationSnapshotOptions {
   sessionId: string | null;
@@ -67,6 +85,11 @@ export interface UseTeamConversationSnapshotOptions {
   enabled: boolean;
   /** 是否启用内部定时轮询；只读嵌入视图可关闭并由外部活动信号触发节流刷新。 */
   snapshotPolling?: boolean;
+  /**
+   * 快照内存缓存作用域（例如 `${gatewayUrl}\0${currentUserEmail}`）。
+   * 传入时会在首帧优先回显上次快照，再后台刷新最新 recovery。
+   */
+  snapshotCacheScope?: string;
   streaming: boolean;
   multiAttachActive: boolean;
   streamingRef: React.MutableRefObject<boolean>;
@@ -176,6 +199,16 @@ function parseChildRoleInstance(metadataJson: string | null | undefined): {
   return { displayName: null, personaKey: null };
 }
 
+/** 从已解析的 session metadata 读取会话绑定的 provider/model（两者都存在才返回）。 */
+export function resolveTeamConversationProviderModel(
+  metadata: Record<string, unknown> | null,
+): { providerId: string; modelId: string } | null {
+  if (!metadata) return null;
+  const providerId = typeof metadata['providerId'] === 'string' ? metadata['providerId'] : '';
+  const modelId = typeof metadata['modelId'] === 'string' ? metadata['modelId'] : '';
+  return providerId && modelId ? { providerId, modelId } : null;
+}
+
 export function useTeamConversationSnapshot(
   options: UseTeamConversationSnapshotOptions,
 ): UseTeamConversationSnapshotResult {
@@ -185,6 +218,7 @@ export function useTeamConversationSnapshot(
     token,
     enabled,
     snapshotPolling = true,
+    snapshotCacheScope,
     streaming,
     multiAttachActive,
     streamingRef,
@@ -204,41 +238,90 @@ export function useTeamConversationSnapshot(
     setHasPendingFollowContent,
   } = options;
 
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const cacheScope = snapshotCacheScope?.trim() ? snapshotCacheScope : null;
+  const [initialCachedSnapshot] = useState<TeamConversationSnapshotCacheEntry | null>(() =>
+    cacheScope && sessionId && enabled && token
+      ? readTeamConversationSnapshotCache(cacheScope, sessionId)
+      : null,
+  );
+  /** 'cache' 表示当前状态来自一次性缓存、尚未获得权威 recovery；用于避免把旧 live 状态发布到全局。 */
+  const [snapshotSource, setSnapshotSource] = useState<'cache' | 'live'>(
+    initialCachedSnapshot ? 'cache' : 'live',
+  );
+  const [messages, setMessages] = useState<ChatMessage[]>(
+    () => initialCachedSnapshot?.messages ?? [],
+  );
   /**
    * 子代理完成通知（网关注入的 `role: 'synthetic'` 消息）。
    * 与 `messages` 同源解析；通知不进 transcript，由渲染层按时间位置插入消息群组之间。
    */
-  const [subagentNotices, setSubagentNotices] = useState<SubagentNotice[]>([]);
+  const [subagentNotices, setSubagentNotices] = useState<SubagentNotice[]>(
+    () => initialCachedSnapshot?.subagentNotices ?? [],
+  );
   /** 派工锚点卡（与 chat 侧同口径：从原始消息行的 `metadata.source === 'dispatch'` 派生）。 */
-  const [dispatchAnchors, setDispatchAnchors] = useState<ChatRenderDispatchGroup[]>([]);
+  const [dispatchAnchors, setDispatchAnchors] = useState<ChatRenderDispatchGroup[]>(
+    () => initialCachedSnapshot?.dispatchAnchors ?? [],
+  );
   const [childSessions, setChildSessions] = useState<
     Array<{ id: string; role_layer?: string | null; messages: ChatMessage[] }>
-  >([]);
-  const [sessionStateStatus, setSessionStateStatus] = useState<SessionStateStatus | null>(null);
-  const [isSessionSnapshotReady, setIsSessionSnapshotReady] = useState(false);
+  >(() => initialCachedSnapshot?.childSessions ?? []);
+  const [sessionStateStatus, setSessionStateStatus] = useState<SessionStateStatus | null>(
+    () => initialCachedSnapshot?.sessionStateStatus ?? null,
+  );
+  const [isSessionSnapshotReady, setIsSessionSnapshotReady] = useState(() =>
+    Boolean(initialCachedSnapshot),
+  );
   const [isSessionLoading, setIsSessionLoading] = useState(false);
   const [snapshotError, setSnapshotError] = useState<string | null>(null);
   const [sessionTodos, _setSessionTodos] = useState<SessionTodoItem[]>([]);
-  const [pendingPermissions, setPendingPermissions] = useState<PendingPermissionRequest[]>([]);
-  const pendingPermissionsRef = useRef<PendingPermissionRequest[]>([]);
-  const [pendingQuestions, setPendingQuestions] = useState<PendingQuestionRequest[]>([]);
-  const [recoveryActiveStream, setRecoveryActiveStream] = useState<SessionActiveStream | null>(
-    null,
+  const [pendingPermissions, setPendingPermissions] = useState<PendingPermissionRequest[]>(
+    () => initialCachedSnapshot?.pendingPermissions ?? [],
   );
-  const [runEvents, setRunEvents] = useState<RunEvent[]>([]);
-  const [roleLayer, setRoleLayer] = useState<string | null>(null);
-  const [substate, setSubstate] = useState<string | null>(null);
-  const [serverTotalTurnCount, setServerTotalTurnCount] = useState<number | null>(null);
-  const [sessionMetadata, setSessionMetadata] = useState<Record<string, unknown> | null>(null);
-  const [resolvedParentSessionId, setResolvedParentSessionId] = useState<string | null>(null);
-  const hasRecoverySnapshotRef = useRef(false);
-  const requestedTurnLimitRef = useRef(TEAM_CONVERSATION_INITIAL_TURN_LIMIT);
+  const pendingPermissionsRef = useRef<PendingPermissionRequest[]>(
+    initialCachedSnapshot?.pendingPermissions ?? [],
+  );
+  const [pendingQuestions, setPendingQuestions] = useState<PendingQuestionRequest[]>(
+    () => initialCachedSnapshot?.pendingQuestions ?? [],
+  );
+  const [recoveryActiveStream, setRecoveryActiveStream] = useState<SessionActiveStream | null>(
+    () => initialCachedSnapshot?.recoveryActiveStream ?? null,
+  );
+  const [runEvents, setRunEvents] = useState<RunEvent[]>(
+    () => initialCachedSnapshot?.runEvents ?? [],
+  );
+  const [roleLayer, setRoleLayer] = useState<string | null>(
+    () => initialCachedSnapshot?.roleLayer ?? null,
+  );
+  const [substate, setSubstate] = useState<string | null>(
+    () => initialCachedSnapshot?.substate ?? null,
+  );
+  const [serverTotalTurnCount, setServerTotalTurnCount] = useState<number | null>(
+    () => initialCachedSnapshot?.serverTotalTurnCount ?? null,
+  );
+  const [sessionMetadata, setSessionMetadata] = useState<Record<string, unknown> | null>(
+    () => initialCachedSnapshot?.sessionMetadata ?? null,
+  );
+  const [resolvedParentSessionId, setResolvedParentSessionId] = useState<string | null>(
+    () => initialCachedSnapshot?.resolvedParentSessionId ?? null,
+  );
+  const hasRecoverySnapshotRef = useRef(Boolean(initialCachedSnapshot));
+  const requestedTurnLimitRef = useRef(
+    initialCachedSnapshot?.requestedTurnLimit ?? TEAM_CONVERSATION_INITIAL_TURN_LIMIT,
+  );
   const reloadPromiseRef = useRef<{ promise: Promise<void>; sessionId: string | null } | null>(
     null,
   );
   const latestSessionIdRef = useRef<string | null>(sessionId);
+  /** 最近一次已提交的会话运行态：事件回调据此判断是否需要同步状态 / 补拉快照。 */
+  const sessionStateStatusRef = useRef<SessionStateStatus | null>(sessionStateStatus);
   const previousSessionIdRef = useRef<string | null>(sessionId);
+  const previousCacheScopeRef = useRef<string | null>(cacheScope);
+  /** 最近一次已提交的缓存数据；仅在切走/卸载/切换会话时落缓存，避免逐 token 重算。 */
+  const latestCacheDataRef = useRef<TeamConversationSnapshotCacheData | null>(null);
+  /** 首次成功恢复快照需要用权威快照替换缓存，而不是并集 reconcile。 */
+  const firstAuthoritativeApplyRef = useRef(Boolean(initialCachedSnapshot));
+  /** 只有本次挂载真的应用过权威快照后才允许离开时回写缓存，避免把未刷新的旧缓存续期。 */
+  const hasAuthoritativeSnapshotForCacheRef = useRef(false);
   /** 只读嵌入模式下由外部会话活动触发的节流刷新计时。 */
   const externalReloadTimerRef = useRef<number | null>(null);
   const lastExternalReloadAtRef = useRef(0);
@@ -247,7 +330,70 @@ export function useTeamConversationSnapshot(
   useEffect(() => {
     latestSessionIdRef.current = sessionId;
   }, [sessionId]);
+
+  useEffect(() => {
+    sessionStateStatusRef.current = sessionStateStatus;
+  }, [sessionStateStatus]);
+
+  // 同步"最近已提交快照"给卸载/切换清理使用；不在这里写缓存（写缓存需要估算体量，
+  // 逐 token / 每次状态变化重算成本太高，只在离开当前会话时落一次）。
+  useEffect(() => {
+    if (!cacheScope || !sessionId) {
+      latestCacheDataRef.current = null;
+      return;
+    }
+    latestCacheDataRef.current = {
+      messages,
+      subagentNotices,
+      dispatchAnchors,
+      childSessions,
+      sessionStateStatus,
+      pendingPermissions,
+      pendingQuestions,
+      runEvents,
+      roleLayer,
+      substate,
+      sessionMetadata,
+      resolvedParentSessionId,
+      serverTotalTurnCount,
+      recoveryActiveStream,
+      requestedTurnLimit: requestedTurnLimitRef.current,
+    };
+  }, [
+    cacheScope,
+    sessionId,
+    messages,
+    subagentNotices,
+    dispatchAnchors,
+    childSessions,
+    sessionStateStatus,
+    pendingPermissions,
+    pendingQuestions,
+    runEvents,
+    roleLayer,
+    substate,
+    sessionMetadata,
+    resolvedParentSessionId,
+    serverTotalTurnCount,
+    recoveryActiveStream,
+  ]);
+
+  useEffect(() => {
+    return () => {
+      if (!cacheScope || !sessionId || !hasAuthoritativeSnapshotForCacheRef.current) return;
+      const data = latestCacheDataRef.current;
+      if (data) {
+        writeTeamConversationSnapshotCache(cacheScope, sessionId, data);
+      }
+    };
+  }, [cacheScope, sessionId]);
   const teamEventsRecoveredAt = useTeamEventsConnectionStore((state) => state.lastRecoveredAt);
+  const [notificationEventsStatus, setNotificationEventsStatus] =
+    useState<NotificationEventsStatus>(getNotificationEventsStatus);
+  useEffect(() => {
+    setNotificationEventsStatus(getNotificationEventsStatus());
+    return subscribeNotificationEventsStatus(setNotificationEventsStatus);
+  }, []);
   const { clearRetry, resetRetry, scheduleRetry } = useRecoverableRetryController();
 
   useEffect(() => {
@@ -255,27 +401,27 @@ export function useTeamConversationSnapshot(
   }, [pendingPermissions]);
 
   useEffect(() => {
-    if (!sessionId) {
+    if (!sessionId || snapshotSource === 'cache') {
       return;
     }
     publishSessionPendingPermissions(
       sessionId,
       toSessionPendingPermissionStates(pendingPermissions),
     );
-  }, [pendingPermissions, sessionId]);
+  }, [pendingPermissions, sessionId, snapshotSource]);
 
   useEffect(() => {
-    if (!sessionId) {
+    if (!sessionId || snapshotSource === 'cache') {
       return;
     }
     publishSessionPendingQuestion(
       sessionId,
       pendingQuestions.find((question) => question.status === 'pending') ?? null,
     );
-  }, [pendingQuestions, sessionId]);
+  }, [pendingQuestions, sessionId, snapshotSource]);
 
   useEffect(() => {
-    if (!sessionId) {
+    if (!sessionId || snapshotSource === 'cache') {
       return;
     }
 
@@ -287,7 +433,7 @@ export function useTeamConversationSnapshot(
       }
       publishSessionRunState(sessionId, 'idle');
     };
-  }, [sessionId, sessionStateStatus, streaming]);
+  }, [sessionId, sessionStateStatus, snapshotSource, streaming]);
 
   useEffect(
     () => () => {
@@ -299,11 +445,6 @@ export function useTeamConversationSnapshot(
     },
     [sessionId],
   );
-
-  useEffect(() => {
-    requestedTurnLimitRef.current = TEAM_CONVERSATION_INITIAL_TURN_LIMIT;
-    setServerTotalTurnCount(null);
-  }, [sessionId]);
 
   // `reload` 内部会递归触发自己；直接写 `void reload()` 会被编译器判为
   // "Cannot access variable before it is declared" 并放弃优化整个 hook，故走 ref 间接调用
@@ -402,10 +543,22 @@ export function useTeamConversationSnapshot(
       setRecoveryActiveStream(recovery.activeStream ?? null);
 
       const normalized = normalizeChatMessages(recovery.session?.messages ?? []);
-      // 多路 SSE 只提供增量 token，服务端快照始终是权威真相：multi-attach 活跃时
-      // 必须继续合流，否则「连接在、事件无」的窗口里所有快照更新都会被丢弃
-      // （现象：AI 回复不出现、层级消息停更，必须刷新页面才看得到）。
-      if (!streamingRef.current || multiAttachActive) {
+      // 缓存恢复后的第一份权威 recovery 必须直接替换旧缓存（不是并集 reconcile）：
+      // reconcile 会保留快照里已不存在的本地消息，服务端回滚 / 压缩掉的轮次会被
+      // 重新并回来。替换只在本端没有正在进行的流式输出时执行；流式期间保持
+      // 现有行为（multi-attach 活跃时仍更新消息），等本轮结束后再权威替换。
+      if (!streamingRef.current) {
+        if (firstAuthoritativeApplyRef.current) {
+          firstAuthoritativeApplyRef.current = false;
+          setMessages(normalized);
+        } else {
+          setMessages((previous) => reconcileSnapshotChatMessages(previous, normalized));
+        }
+        hasAuthoritativeSnapshotForCacheRef.current = true;
+      } else if (multiAttachActive) {
+        // 多路 SSE 活跃时服务端快照仍持续合流，避免「连接在、事件无」时消息停更；
+        // 此时不解除 firstAuthoritativeApplyRef，后续非流式快照再权威替换，也不允许
+        // 把这份未替换的缓存并集写回缓存。
         setMessages((previous) => reconcileSnapshotChatMessages(previous, normalized));
       }
       setSubagentNotices(collectSubagentNotices(recovery.session?.messages ?? []));
@@ -477,13 +630,10 @@ export function useTeamConversationSnapshot(
       const parsedMetadata = metadataJson ? parseSessionMetadataOnce(metadataJson) : null;
       setSessionMetadata(parsedMetadata);
       if (parsedMetadata) {
-        const metadataProviderId =
-          typeof parsedMetadata['providerId'] === 'string' ? parsedMetadata['providerId'] : '';
-        const metadataModelId =
-          typeof parsedMetadata['modelId'] === 'string' ? parsedMetadata['modelId'] : '';
-        if (metadataProviderId && metadataModelId) {
-          setActiveProviderId(metadataProviderId);
-          setActiveModelId(metadataModelId);
+        const providerModel = resolveTeamConversationProviderModel(parsedMetadata);
+        if (providerModel) {
+          setActiveProviderId(providerModel.providerId);
+          setActiveModelId(providerModel.modelId);
         }
         const metadataParentSessionId =
           typeof parsedMetadata['parentSessionId'] === 'string'
@@ -508,6 +658,7 @@ export function useTeamConversationSnapshot(
       setPendingQuestions(recovery.pendingQuestions ?? []);
       setRunEvents(Array.isArray(recovery.session?.runEvents) ? recovery.session.runEvents : []);
       hasRecoverySnapshotRef.current = true;
+      setSnapshotSource('live');
       resetRetry();
       setSnapshotError(null);
       setIsSessionLoading(false);
@@ -543,6 +694,37 @@ export function useTeamConversationSnapshot(
   useEffect(() => {
     reloadRef.current = reload;
   }, [reload]);
+
+  // ─── 网关侧起轮 / 收尾实时同步到本页会话运行态 ──────────────────────
+  // `session.state.changed` 是网关 `setPersistedSessionStateStatus` 的唯一出口，覆盖
+  // 用户发消息、待发队列 auto-run、定时任务、渠道入站、子代理唤醒、审批续跑的全部
+  // 起流路径。team 会话的轮次常由后台成员 / 其它端驱动：不接这条总线，页面刷新后
+  // 首份 recovery 若拿到 `idle`（例如刷新发生在起流落库前），或者旁观端在空闲页面
+  // 外部起轮，`sessionStateStatus` 会一直停在 idle → 忙态轮询与自动 attach 两条通道
+  // 同时为假，界面永远等不到实时输出（只能再手动刷新一次）。
+  //
+  // 与 chat 侧 `use-chat-conversation-state` 同口径：`idle` 只收敛 running/paused，
+  // 不把未就绪的 `null` 写成 idle；本端流式期间忽略回声。状态真的变化时立即 reload
+  // 一次拉齐消息（外部起轮时本页还没有那条用户消息），随后自动 attach 接管实时流。
+  useEffect(() => {
+    if (!sessionId || !enabled) return undefined;
+    const targetSessionId = sessionId;
+    return subscribeSessionRunState((changedSessionId, state) => {
+      if (changedSessionId !== targetSessionId) return;
+      const current = sessionStateStatusRef.current;
+      const next = mergeSessionRunStateIntoStatus({
+        current,
+        next: state,
+        streaming: streamingRef.current,
+      });
+      if (next === current) return;
+      sessionStateStatusRef.current = next;
+      setSessionStateStatus(next);
+      if (!streamingRef.current) {
+        void reloadRef.current?.();
+      }
+    });
+  }, [enabled, sessionId, setSessionStateStatus, streamingRef]);
 
   // ─── 加载更早消息（滚动到顶部触发 + 手动按钮） ───────────────────
   // 加载前记录滚动位置，加载后恢复 —— 防止新消息插入顶部后视口跳到底部
@@ -603,32 +785,74 @@ export function useTeamConversationSnapshot(
     // 补齐编译器推断出的依赖（`sessionId` 用于判定在飞 reload 是否属于当前会话）。
   }, [reload, scrollRegionRef, sessionId, setSnapshotError]);
 
-  // ─── 当 sessionId 变化时自动 reload ─────────────────────────────
+  // ─── 当 sessionId / 缓存作用域变化时恢复缓存并自动 reload ─────────────
   useEffect(() => {
-    if (previousSessionIdRef.current === sessionId) {
+    if (
+      previousSessionIdRef.current === sessionId &&
+      previousCacheScopeRef.current === cacheScope
+    ) {
       return;
     }
     const previousSessionId = previousSessionIdRef.current;
     previousSessionIdRef.current = sessionId;
+    previousCacheScopeRef.current = cacheScope;
     // 离开的会话不再需要作废窗口兜底（窗口只服务于当前视图；再次进入会拉权威快照），
     // 只清它自己的 scope，其它会话的窗口保持有效。
     if (previousSessionId) {
       clearRollbackScope(previousSessionId);
     }
-    hasRecoverySnapshotRef.current = false;
-    setMessages([]);
-    setChildSessions([]);
-    setSessionStateStatus(null);
-    setIsSessionSnapshotReady(false);
-    setPendingPermissions([]);
-    setPendingQuestions([]);
-    setRunEvents([]);
-    setRoleLayer(null);
-    setSubstate(null);
-    setServerTotalTurnCount(null);
-    setSessionMetadata(null);
-    setResolvedParentSessionId(null);
+    const cachedSnapshot =
+      cacheScope && sessionId && token && enabled
+        ? readTeamConversationSnapshotCache(cacheScope, sessionId)
+        : null;
+    hasRecoverySnapshotRef.current = Boolean(cachedSnapshot);
+    firstAuthoritativeApplyRef.current = Boolean(cachedSnapshot);
+    hasAuthoritativeSnapshotForCacheRef.current = false;
+    setSnapshotSource(cachedSnapshot ? 'cache' : 'live');
+    requestedTurnLimitRef.current =
+      cachedSnapshot?.requestedTurnLimit ?? TEAM_CONVERSATION_INITIAL_TURN_LIMIT;
+    setMessages(cachedSnapshot?.messages ?? []);
+    setSubagentNotices(cachedSnapshot?.subagentNotices ?? []);
+    setDispatchAnchors(cachedSnapshot?.dispatchAnchors ?? []);
+    setChildSessions(cachedSnapshot?.childSessions ?? []);
+    setSessionStateStatus(cachedSnapshot?.sessionStateStatus ?? null);
+    setIsSessionSnapshotReady(Boolean(cachedSnapshot));
+    setPendingPermissions(cachedSnapshot?.pendingPermissions ?? []);
+    setPendingQuestions(cachedSnapshot?.pendingQuestions ?? []);
+    setRecoveryActiveStream(cachedSnapshot?.recoveryActiveStream ?? null);
+    setRunEvents(cachedSnapshot?.runEvents ?? []);
+    setRoleLayer(cachedSnapshot?.roleLayer ?? null);
+    setSubstate(cachedSnapshot?.substate ?? null);
+    setServerTotalTurnCount(cachedSnapshot?.serverTotalTurnCount ?? null);
+    setSessionMetadata(cachedSnapshot?.sessionMetadata ?? null);
+    setResolvedParentSessionId(cachedSnapshot?.resolvedParentSessionId ?? null);
+    const cachedProviderModel = resolveTeamConversationProviderModel(
+      cachedSnapshot?.sessionMetadata ?? null,
+    );
+    if (cachedProviderModel) {
+      setActiveProviderId(cachedProviderModel.providerId);
+      setActiveModelId(cachedProviderModel.modelId);
+    }
     setSnapshotError(null);
+    latestCacheDataRef.current = cachedSnapshot
+      ? {
+          messages: cachedSnapshot.messages,
+          subagentNotices: cachedSnapshot.subagentNotices,
+          dispatchAnchors: cachedSnapshot.dispatchAnchors,
+          childSessions: cachedSnapshot.childSessions,
+          sessionStateStatus: cachedSnapshot.sessionStateStatus,
+          pendingPermissions: cachedSnapshot.pendingPermissions,
+          pendingQuestions: cachedSnapshot.pendingQuestions,
+          runEvents: cachedSnapshot.runEvents,
+          roleLayer: cachedSnapshot.roleLayer,
+          substate: cachedSnapshot.substate,
+          sessionMetadata: cachedSnapshot.sessionMetadata,
+          resolvedParentSessionId: cachedSnapshot.resolvedParentSessionId,
+          serverTotalTurnCount: cachedSnapshot.serverTotalTurnCount,
+          recoveryActiveStream: cachedSnapshot.recoveryActiveStream,
+          requestedTurnLimit: cachedSnapshot.requestedTurnLimit,
+        }
+      : null;
     // 重置流式状态：session 切换时旧 attach/stream 连接已由 useGatewayClient
     // 内部 closeExistingTransports 关闭，这里同步清理本地 streaming 标记。
     // streamingRef 由调用方创建后作为参数传入（跨 hook 边界的共享 ref 池），直接写 .current
@@ -646,8 +870,8 @@ export function useTeamConversationSnapshot(
     setInput('');
     setShowScrollToBottom(false);
     setHasPendingFollowContent(false);
-    setIsSessionLoading(Boolean(sessionId && token && enabled));
-  }, [enabled, sessionId, token]);
+    setIsSessionLoading(Boolean(sessionId && token && enabled) && !cachedSnapshot);
+  }, [cacheScope, enabled, sessionId, setActiveModelId, setActiveProviderId, token]);
 
   useEffect(() => {
     void reload();
@@ -780,6 +1004,82 @@ export function useTeamConversationSnapshot(
     snapshotPolling,
   ]);
 
+  // ─── 空闲期运行态探测：发现「页面先停在 idle、后台稍后才起轮」 ──────────
+  // `session.state.changed` 不持久化、不重放：页面刷新时首份 recovery 可能拿到
+  // idle（起流尚未注册运行线程），或 `/notification-events` WS 正在重连。此时上面的
+  // 轮询因 `sessionStateStatus` 非 running/paused 而不启动，自动 attach 也永远不会
+  // 触发——表现就是「刷新页面后会话不自动重连 / 看不到实时输出」。
+  // 与 chat 页 `use-session-recovery-polling` 的空闲探测同口径：只打轻量 `/status`，
+  // 事件通道正常时 15s 一次、通道断开时 3s 一次，命中 running/paused 或 activeStream
+  // 立即同步状态并 reload 全量快照，由自动 attach 接管实时流。
+  useEffect(() => {
+    if (
+      !sessionId ||
+      !token ||
+      !enabled ||
+      !snapshotPolling ||
+      !isSessionSnapshotReady ||
+      sessionStateStatus === 'running' ||
+      sessionStateStatus === 'paused' ||
+      streamingRef.current ||
+      pendingPermissions.length > 0 ||
+      pendingQuestions.length > 0
+    ) {
+      return undefined;
+    }
+    const targetSessionId = sessionId;
+    const authToken = token;
+    const idleProbeMs =
+      notificationEventsStatus === 'connected'
+        ? TEAM_CONVERSATION_IDLE_RUNTIME_PROBE_MS
+        : TEAM_CONVERSATION_IDLE_RUNTIME_PROBE_DEGRADED_MS;
+    const sessionsClient = createSessionsClient(gatewayUrl);
+    const polling = startSequentialPolling({
+      initialDelayMs: idleProbeMs,
+      intervalMs: idleProbeMs,
+      run: async (signal) => {
+        if (typeof document !== 'undefined' && document.hidden) return;
+        const status = await sessionsClient.getStatus(authToken, targetSessionId, { signal });
+        if (targetSessionId !== latestSessionIdRef.current) return;
+        if (status.activeStream) {
+          setRecoveryActiveStream(status.activeStream);
+        }
+        const detectedStatus: 'running' | 'paused' | null =
+          status.stateStatus === 'running' || status.stateStatus === 'paused'
+            ? status.stateStatus
+            : status.activeStream
+              ? 'running'
+              : null;
+        if (!detectedStatus) return;
+        setSessionStateStatus((current) =>
+          mergeSessionRunStateIntoStatus({
+            current,
+            next: detectedStatus,
+            streaming: streamingRef.current,
+          }),
+        );
+        void reloadRef.current?.();
+      },
+    });
+    return () => {
+      polling.cancel();
+    };
+  }, [
+    enabled,
+    gatewayUrl,
+    isSessionSnapshotReady,
+    notificationEventsStatus,
+    pendingPermissions.length,
+    pendingQuestions.length,
+    sessionId,
+    sessionStateStatus,
+    setRecoveryActiveStream,
+    setSessionStateStatus,
+    snapshotPolling,
+    streamingRef,
+    token,
+  ]);
+
   // 只读嵌入模式（snapshotPolling=false）：不再独立开定时轮询，改为监听外部活动信号
   // （主对话已收到同会话树的消息 / 流式更新），按与轮询相同的间隔节流刷新快照。
   useEffect(() => {
@@ -821,7 +1121,7 @@ export function useTeamConversationSnapshot(
   // 这里在会话加载出 roleLayer 后，主动把它 upsert 进 layer store，保证「层级」
   // 视图至少能看到当前这层的节点，handoff 链路一旦展开再由 WS/快照补全。
   useEffect(() => {
-    if (!sessionId || !enabled || !roleLayer) return;
+    if (!sessionId || !enabled || !roleLayer || snapshotSource === 'cache') return;
     const existingNode = useLayerStore.getState().nodes.get(sessionId);
     const metadataParentSessionId =
       typeof sessionMetadata?.['parentSessionId'] === 'string'
@@ -883,7 +1183,15 @@ export function useTeamConversationSnapshot(
         ? { title: sessionMetadata['title'] as string }
         : {}),
     });
-  }, [sessionId, enabled, roleLayer, resolvedParentSessionId, sessionMetadata, sessionStateStatus]);
+  }, [
+    sessionId,
+    enabled,
+    roleLayer,
+    resolvedParentSessionId,
+    sessionMetadata,
+    sessionStateStatus,
+    snapshotSource,
+  ]);
 
   return {
     messages,

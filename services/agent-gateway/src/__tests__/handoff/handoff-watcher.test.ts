@@ -1267,9 +1267,98 @@ describe('heartbeat helpers', () => {
     expect(row?.last_heartbeat).toBeNull();
   });
 
+  it('touchSessionHeartbeatIfStale 只在心跳陈旧时写入，不重复递增 sessions revision', () => {
+    seedSession('hb-stale', USER_ID);
+    dbModule.sqliteRun(`UPDATE sessions SET last_heartbeat = '2000-01-01 00:00:00' WHERE id = ?`, [
+      'hb-stale',
+    ]);
+    const readRevision = () =>
+      dbModule.sqliteGet<{ revision: number }>(
+        `SELECT revision FROM gateway_revisions WHERE name = 'sessions'`,
+      )?.revision ?? 0;
+    const before = readRevision();
+
+    expect(heartbeat.touchSessionHeartbeatIfStale('hb-stale')).toBe(true);
+    const afterFirst = readRevision();
+    expect(afterFirst).toBeGreaterThan(before);
+    expect(
+      dbModule.sqliteGet<{ last_heartbeat: string | null }>(
+        `SELECT last_heartbeat FROM sessions WHERE id = ?`,
+        ['hb-stale'],
+      )?.last_heartbeat,
+    ).not.toBeNull();
+
+    // 紧接着的第二次调用（模拟 100ms tick 重复进入）不得再写库/递增 revision。
+    expect(heartbeat.touchSessionHeartbeatIfStale('hb-stale')).toBe(false);
+    expect(readRevision()).toBe(afterFirst);
+  });
+
+  it('touchSessionHeartbeatIfStale 对新鲜心跳保持无写入', () => {
+    seedSession('hb-fresh', USER_ID);
+    heartbeat.touchSessionHeartbeat('hb-fresh');
+    const revisionBefore =
+      dbModule.sqliteGet<{ revision: number }>(
+        `SELECT revision FROM gateway_revisions WHERE name = 'sessions'`,
+      )?.revision ?? 0;
+    expect(heartbeat.touchSessionHeartbeatIfStale('hb-fresh')).toBe(false);
+    const revisionAfter =
+      dbModule.sqliteGet<{ revision: number }>(
+        `SELECT revision FROM gateway_revisions WHERE name = 'sessions'`,
+      )?.revision ?? 0;
+    expect(revisionAfter).toBe(revisionBefore);
+  });
+
   it('findStaleHeartbeatCutoffIso 返回 ISO-like 字符串', () => {
     const iso = heartbeat.findStaleHeartbeatCutoffIso(60_000);
     expect(iso).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
+  });
+});
+
+describe('HandoffWatcher quality review sweep cadence', () => {
+  it('tickOnce 高频重复调用不会每 100ms 跑一次 PM2 sweep / 递增 revision', async () => {
+    seedSession('s-pm2-cadence-parent', USER_ID);
+    seedSession('s-pm2-cadence-target', USER_ID);
+    const pm2 = store.createHandoff({
+      userId: USER_ID,
+      fromSessionId: 's-pm2-cadence-parent',
+      fromRoleLayer: 'pm1',
+      toRoleLayer: 'pm2',
+    });
+    store.claimHandoff({ handoffId: pm2.id, claimToken: 'tok-cadence' });
+    store.startHandoff({
+      handoffId: pm2.id,
+      claimToken: 'tok-cadence',
+      toSessionId: 's-pm2-cadence-target',
+    });
+
+    const watcher = new watcherModule.HandoffWatcher({
+      scheduler: new InProcessScheduler(),
+      qualityReviewIntervalMs: 60_000,
+    });
+
+    // 首次 tick 执行一次 sweep：补写该 PM2 会话的 last_heartbeat（此前为 NULL）。
+    await watcher.tickOnce();
+    const readRevision = () =>
+      dbModule.sqliteGet<{ revision: number }>(
+        `SELECT revision FROM gateway_revisions WHERE name = 'sessions'`,
+      )?.revision ?? 0;
+    const afterFirst = readRevision();
+    const heartbeatAfterFirst = dbModule.sqliteGet<{ last_heartbeat: string | null }>(
+      `SELECT last_heartbeat FROM sessions WHERE id = ?`,
+      ['s-pm2-cadence-target'],
+    )?.last_heartbeat;
+    expect(heartbeatAfterFirst).not.toBeNull();
+
+    // 60s 窗口内的后续 tick 不再进入 sweep，因此 shouldAttempt 之类只读查询外不产生写入。
+    await watcher.tickOnce();
+    await watcher.tickOnce();
+    expect(readRevision()).toBe(afterFirst);
+    expect(
+      dbModule.sqliteGet<{ last_heartbeat: string | null }>(
+        `SELECT last_heartbeat FROM sessions WHERE id = ?`,
+        ['s-pm2-cadence-target'],
+      )?.last_heartbeat,
+    ).toBe(heartbeatAfterFirst);
   });
 });
 

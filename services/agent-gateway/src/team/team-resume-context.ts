@@ -633,7 +633,7 @@ function listTeamResumeSessionScope(input: {
          FROM sessions child
          JOIN session_tree tree
            ON child.team_parent_session_id = tree.id
-        WHERE child.user_id = ?
+        WHERE +child.user_id = ?
           AND tree.depth < ?
           AND instr(tree.path, char(31) || child.id || char(31)) = 0
      )

@@ -98,7 +98,10 @@ export interface UpsertSSHDialogInput {
 }
 
 export interface SSHClient {
-  list(token: string, options?: { signal?: AbortSignal }): Promise<SSHConnectionEntry[]>;
+  list(
+    token: string,
+    options?: { signal?: AbortSignal; timeoutMs?: number },
+  ): Promise<SSHConnectionEntry[]>;
   create(token: string, input: CreateSSHConnectionInput): Promise<SSHConnectionEntry>;
   update(
     token: string,
@@ -214,6 +217,7 @@ export function createSshClient(baseUrl: string): SSHClient {
           fetchWithTimeout(`${baseUrl}/ssh/connections`, {
             headers: authHeader(token),
             signal: options?.signal,
+            ...(options?.timeoutMs ? { timeoutMs: options.timeoutMs } : {}),
           }),
       });
       return data.connections ?? [];

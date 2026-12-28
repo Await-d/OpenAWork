@@ -16,10 +16,21 @@
  *   - 心跳进程级守护——由 Watcher 自身的 setInterval 已经覆盖
  */
 
-import { sqliteRun } from '../../infra/db.js';
+import { sqliteRun, sqliteRunWithChanges } from '../../infra/db.js';
 
 /** 心跳超时阈值：60s（v3.11 D51）。超过该时长仍未刷新视为崩溃。 */
 export const HEARTBEAT_STALE_AFTER_MS = 60 * 1000;
+
+/**
+ * 非关键路径刷新心跳的最小间隔：只有 `last_heartbeat` 比这个窗口更旧才写库。
+ *
+ * watcher 的 100ms tick 会为 running 的 PM2 handoff 保活；若每次 tick 都无条件
+ * `UPDATE sessions`，`sessions` 上的 revision 触发器会以 10Hz 递增
+ * `gateway_revisions.sessions`，导致 `/sessions` 等列表的 ETag/304 持续失效，并在
+ * 3GB 级 SQLite 上持续产生写入。20s 远小于 60s 的超时阈值，既不会误判存活 handoff
+ * 为崩溃，又把该写入压到约原来的 1/200。
+ */
+export const HEARTBEAT_REFRESH_INTERVAL_MS = 20_000;
 
 /**
  * 为某个 session 刷一次心跳（写当前 UTC 时间到 last_heartbeat）。
@@ -27,6 +38,27 @@ export const HEARTBEAT_STALE_AFTER_MS = 60 * 1000;
  */
 export function touchSessionHeartbeat(sessionId: string): void {
   sqliteRun(`UPDATE sessions SET last_heartbeat = datetime('now') WHERE id = ?`, [sessionId]);
+}
+
+/**
+ * 仅在心跳已过期（早于 `freshWithinMs`）或从未写过时才刷新心跳。
+ *
+ * 返回是否真的执行了 UPDATE——高频轮询路径应优先使用本函数而不是无条件写库，
+ * 避免无意义的 `sessions` revision 递增与 WAL 写入。
+ */
+export function touchSessionHeartbeatIfStale(
+  sessionId: string,
+  freshWithinMs = HEARTBEAT_REFRESH_INTERVAL_MS,
+): boolean {
+  const freshCutoffIso = findStaleHeartbeatCutoffIso(Math.max(0, freshWithinMs));
+  const changes = sqliteRunWithChanges(
+    `UPDATE sessions
+        SET last_heartbeat = datetime('now')
+      WHERE id = ?
+        AND (last_heartbeat IS NULL OR last_heartbeat < ?)`,
+    [sessionId, freshCutoffIso],
+  );
+  return changes > 0;
 }
 
 /**

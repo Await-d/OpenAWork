@@ -26,6 +26,7 @@ import {
   makeSessionEventId,
 } from './session-event.js';
 import { aggregateSessionEntries, type SessionEntry } from './session-entry.js';
+import { mergeAdjacentSessionEntryDeltas } from './session-entry-delta-merge.js';
 import { logGatewayError, logGatewayWarn } from '../infra/gateway-logger.js';
 import { commitScopeEviction, noteScopeWrite, planScopeEviction } from './scope-recency-index.js';
 
@@ -266,7 +267,11 @@ function decodeRow(row: SessionEntryRow): SessionEvent | null {
 // stream for replay (`replaySessionEntries`) and are explicitly best-effort
 // (see persistStreamChunkAsSessionEvents' swallow-on-error contract).
 
-export const SESSION_ENTRY_FLUSH_INTERVAL_MS = 50;
+// 这是仅供重放聚合读取的镜像表（`listSessionEvents` 读取前会主动 flush 队列，
+// 不存在实时性要求）。窗口从 50ms 放宽到 200ms 后，一个窗口内的连续 delta 还能
+// 合并成一条行——实测 10 路并行流式时 `session_entry` 写入曾经达到 ~700 行/秒，
+// 是 WAL 写放大的主要来源。
+export const SESSION_ENTRY_FLUSH_INTERVAL_MS = 200;
 export const SESSION_ENTRY_FLUSH_BATCH_SIZE = 200;
 
 interface PendingSessionEntry {
@@ -335,13 +340,32 @@ function flushPendingSessionEntryQueue(sessionId: string): void {
   pendingSessionEntryQueues.delete(sessionId);
   if (queued.length === 0) return;
 
+  // 合并相邻 delta：同批次内连续 token 的 `reasoning.delta` / `text.delta` /
+  // `tool.input.delta` 语义是纯拼接，合为一行与逐条写入对重放等价。按作用域
+  // （session / user / clientRequestId）分成连续段，跨作用域不合并。
+  const mergedInputs: AppendSessionEventInput[] = [];
+  for (let start = 0; start < queued.length;) {
+    let end = start + 1;
+    while (end < queued.length && isSameAppendScope(queued[start]!.input, queued[end]!.input)) {
+      end += 1;
+    }
+    const scopeInput = queued[start]!.input;
+    const events = mergeAdjacentSessionEntryDeltas(
+      queued.slice(start, end).map((item) => item.input.event),
+    );
+    for (const event of events) {
+      mergedInputs.push({ ...scopeInput, event });
+    }
+    start = end;
+  }
+
   try {
     sqliteTransaction(() => {
       // One MAX(seq) lookup per batch; seq is internal to session_entry, so
       // it can safely be assigned at flush time.
       let nextSeqValue = nextSeq(sessionId);
-      for (const item of queued) {
-        insertSessionEventRow(item.input, nextSeqValue);
+      for (const input of mergedInputs) {
+        insertSessionEventRow(input, nextSeqValue);
         nextSeqValue += 1;
         maybePruneSessionEntries(sessionId);
       }
@@ -367,6 +391,14 @@ export interface AppendSessionEventInput {
   /** Bind the event to a request scope so replays can be filtered. */
   clientRequestId?: string | null;
   event: SessionEvent;
+}
+
+function isSameAppendScope(a: AppendSessionEventInput, b: AppendSessionEventInput): boolean {
+  return (
+    a.sessionId === b.sessionId &&
+    (a.userId ?? null) === (b.userId ?? null) &&
+    (a.clientRequestId ?? null) === (b.clientRequestId ?? null)
+  );
 }
 
 /**

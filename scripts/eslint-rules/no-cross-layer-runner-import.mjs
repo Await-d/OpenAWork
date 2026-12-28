@@ -38,6 +38,9 @@
 const RUNNER_LAYER = {
   'reception-orchestrator': 'reception',
   'reception-router': 'reception',
+  'reception-ack': 'reception',
+  'reception-resume': 'reception',
+  'reception-round-guards': 'reception',
   'pm1-runner': 'pm1',
   'artifact-chain': 'pm1',
   'pm2-runner': 'pm2',
@@ -48,7 +51,7 @@ const RUNNER_LAYER = {
  * 允许跨层引用其它 runner 的「编排器」白名单（文件名，不含扩展名）。
  * 这些文件是受控编排点，不是业务层 runner。
  */
-const ORCHESTRATOR_ALLOWLIST = new Set(['watcher', 'pm1-runner', 'scheduler']);
+const ORCHESTRATOR_ALLOWLIST = new Set(['watcher', 'watcher-sweeps', 'pm1-runner', 'scheduler']);
 
 /** 从 import 路径里抽出 runner 模块名（仅当它指向同目录下的 runner 文件时）。 */
 function resolveRunnerModuleName(importPath) {

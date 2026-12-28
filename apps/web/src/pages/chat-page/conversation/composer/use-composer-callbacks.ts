@@ -148,7 +148,7 @@ export function useComposerCallbacks(opts: ComposerCallbacksOptions): ComposerCa
       await item.onSelect();
       return;
     }
-    if (item.isDirectory === true) {
+    if (item.isDirectory === true || item.keepsMenuOpen === true) {
       replaceComposerToken(composerMenu.start, composerMenu.end, item.insertText, {
         keepMenuOpen: true,
       });

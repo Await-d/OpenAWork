@@ -8,7 +8,9 @@ import {
   type DesktopAutomationManager,
   type DesktopAutomationNetworkInput,
   type DesktopAutomationNetworkRequest,
+  type DesktopAutomationNetworkRequestDetail,
   type DesktopAutomationNetworkSnapshot,
+  type DesktopAutomationTargetInput,
   runDesktopAutomationTool,
 } from '../../tools/desktop-automation.js';
 
@@ -33,13 +35,21 @@ class FakeDesktopAutomationManager implements DesktopAutomationManager {
   readonly back = vi.fn(async () => {});
   readonly forward = vi.fn(async () => {});
   readonly reload = vi.fn(async () => {});
-  readonly click = vi.fn(async (_selector: string) => {});
-  readonly type = vi.fn(async (_selector: string, _text: string) => {});
-  readonly press = vi.fn(async (_selector: string | undefined, _key: string) => {});
-  readonly hover = vi.fn(async (_selector: string) => {});
-  readonly check = vi.fn(async (_selector: string, _checked: boolean) => {});
+  readonly click = vi.fn(async (_target: DesktopAutomationTargetInput) => {});
+  readonly dblclick = vi.fn(async (_target: DesktopAutomationTargetInput) => {});
+  readonly type = vi.fn(async (_target: DesktopAutomationTargetInput, _text: string) => {});
+  readonly fill = vi.fn(async (_target: DesktopAutomationTargetInput, _text: string) => {});
+  readonly paste = vi.fn(async (_text: string) => {});
+  readonly press = vi.fn(
+    async (_target: DesktopAutomationTargetInput | undefined, _key: string) => {},
+  );
+  readonly hover = vi.fn(async (_target: DesktopAutomationTargetInput) => {});
+  readonly check = vi.fn(async (_target: DesktopAutomationTargetInput, _checked: boolean) => {});
   readonly select = vi.fn(
-    async (_selector: string, _values: readonly string[]): Promise<string[]> => ['alpha'],
+    async (
+      _target: DesktopAutomationTargetInput,
+      _values: readonly string[],
+    ): Promise<string[]> => ['alpha'],
   );
   readonly find = vi.fn(
     async (_selector: string, _limit: number): Promise<DesktopAutomationElementMatch[]> => [
@@ -72,10 +82,29 @@ class FakeDesktopAutomationManager implements DesktopAutomationManager {
     }),
   );
   readonly networkRequest = vi.fn(
-    async (_id: string): Promise<DesktopAutomationNetworkRequest | null> => SAMPLE_NETWORK_REQUEST,
+    async (
+      _id: string,
+      _options?: { readonly includeBody?: boolean },
+    ): Promise<DesktopAutomationNetworkRequestDetail | null> => SAMPLE_NETWORK_REQUEST,
   );
-  readonly scroll = vi.fn(async (_direction: 'up' | 'down', _amount?: number) => {});
-  readonly wait = vi.fn(async (_input: { readonly ms?: number; readonly selector?: string }) => {});
+  readonly scroll = vi.fn(
+    async (
+      _direction: 'up' | 'down' | 'left' | 'right',
+      _amount?: number,
+      _options?: {
+        readonly target?: { readonly selector?: string; readonly ref?: string };
+        readonly intoView?: boolean;
+      },
+    ) => {},
+  );
+  readonly wait = vi.fn(
+    async (_input: {
+      readonly ms?: number;
+      readonly selector?: string;
+      readonly ref?: string;
+      readonly state?: 'visible' | 'hidden' | 'attached' | 'detached';
+    }) => {},
+  );
   readonly content = vi.fn(async () => '<html><body>ready</body></html>');
   readonly snapshot = vi.fn(async () => ({
     currentPageId: 'page-1',
@@ -83,6 +112,23 @@ class FakeDesktopAutomationManager implements DesktopAutomationManager {
     title: 'Ready',
     url: 'https://example.test/',
   }));
+  readonly a11ySnapshot = vi.fn(async () => ({
+    text: '[RootWebArea] "Ready"\n  @e1 [button] "Sign In"',
+    generation: 2,
+    refCount: 1,
+    nodeCount: 2,
+    truncated: false,
+  }));
+  readonly tabs = vi.fn(async () => ({
+    currentPageId: 'page-1',
+    openPages: ['page-1'],
+    url: 'https://example.test/',
+  }));
+  readonly boundingBox = vi.fn(async () => ({ x: 1, y: 2, width: 30, height: 40 }));
+  readonly drag = vi.fn(
+    async (_from: DesktopAutomationTargetInput, _to: DesktopAutomationTargetInput) => {},
+  );
+  readonly viewport = vi.fn(async (_width: number, _height: number) => {});
   readonly screenshot = vi.fn(async () => 'base64-image');
 }
 
@@ -118,9 +164,17 @@ describe('runDesktopAutomationTool', () => {
       JSON.stringify({ content: '<html><body>ready</body></html>' }),
     );
 
-    expect(manager.scroll).toHaveBeenCalledWith('down', 480);
-    expect(manager.wait).toHaveBeenCalledWith({ selector: '#ready', ms: 1000 });
-    expect(manager.press).toHaveBeenCalledWith('#search', 'Enter');
+    expect(manager.scroll).toHaveBeenCalledWith('down', 480, {
+      target: undefined,
+      intoView: false,
+    });
+    expect(manager.wait).toHaveBeenCalledWith({
+      ms: 1000,
+      selector: '#ready',
+      ref: undefined,
+      state: undefined,
+    });
+    expect(manager.press).toHaveBeenCalledWith({ selector: '#search' }, 'Enter');
     expect(manager.content).toHaveBeenCalledOnce();
   });
 
@@ -136,6 +190,96 @@ describe('runDesktopAutomationTool', () => {
           url: 'https://example.test/',
         },
       }),
+    );
+  });
+
+  it('a11y_snapshot 返回紧凑树与 generation，并透传上限参数', async () => {
+    const manager = new FakeDesktopAutomationManager();
+    const parsed = desktopAutomationToolDefinition.inputSchema.parse({
+      action: 'a11y_snapshot',
+      maxNodes: 120,
+      maxDepth: 8,
+    });
+
+    await expect(runDesktopAutomationTool(parsed, manager)).resolves.toBe(
+      JSON.stringify({
+        snapshot: {
+          text: '[RootWebArea] "Ready"\n  @e1 [button] "Sign In"',
+          generation: 2,
+          refCount: 1,
+          nodeCount: 2,
+          truncated: false,
+        },
+      }),
+    );
+    expect(manager.a11ySnapshot).toHaveBeenCalledWith({ maxNodes: 120, maxDepth: 8 });
+  });
+
+  it('tabs / bounding_box / drag / viewport / fill / paste / dblclick 透传新能力', async () => {
+    const manager = new FakeDesktopAutomationManager();
+
+    await expect(
+      runDesktopAutomationTool(
+        { action: 'tabs', op: 'open', url: 'https://example.test/a' },
+        manager,
+      ),
+    ).resolves.toContain('"currentPageId":"page-1"');
+    expect(manager.tabs).toHaveBeenCalledWith({
+      op: 'open',
+      url: 'https://example.test/a',
+    });
+
+    await expect(
+      runDesktopAutomationTool({ action: 'bounding_box', ref: '@e1' }, manager),
+    ).resolves.toBe(JSON.stringify({ box: { x: 1, y: 2, width: 30, height: 40 } }));
+    expect(manager.boundingBox).toHaveBeenCalledWith({ ref: '@e1' });
+
+    await expect(
+      runDesktopAutomationTool(
+        { action: 'drag', from: { ref: '@e1' }, to: { selector: '#drop' } },
+        manager,
+      ),
+    ).resolves.toBe(JSON.stringify({ ok: true }));
+    expect(manager.drag).toHaveBeenCalledWith({ ref: '@e1' }, { selector: '#drop' });
+
+    await expect(
+      runDesktopAutomationTool({ action: 'viewport', width: 390, height: 844 }, manager),
+    ).resolves.toBe(JSON.stringify({ ok: true }));
+    expect(manager.viewport).toHaveBeenCalledWith(390, 844);
+
+    await expect(
+      runDesktopAutomationTool({ action: 'fill', ref: '@e2', text: 'hello' }, manager),
+    ).resolves.toBe(JSON.stringify({ ok: true }));
+    expect(manager.fill).toHaveBeenCalledWith({ ref: '@e2' }, 'hello');
+
+    await expect(
+      runDesktopAutomationTool({ action: 'paste', text: 'pasted' }, manager),
+    ).resolves.toBe(JSON.stringify({ ok: true }));
+    expect(manager.paste).toHaveBeenCalledWith('pasted');
+
+    await expect(
+      runDesktopAutomationTool({ action: 'dblclick', selector: '#row' }, manager),
+    ).resolves.toBe(JSON.stringify({ ok: true }));
+    expect(manager.dblclick).toHaveBeenCalledWith({ selector: '#row' });
+  });
+
+  it('ref 可直接用于各类元素动作，且与 selector 互斥', async () => {
+    const manager = new FakeDesktopAutomationManager();
+
+    await expect(runDesktopAutomationTool({ action: 'click', ref: '@e3' }, manager)).resolves.toBe(
+      JSON.stringify({ ok: true }),
+    );
+    expect(manager.click).toHaveBeenCalledWith({ ref: '@e3' });
+    await expect(
+      runDesktopAutomationTool({ action: 'press', ref: '@e4', key: 'Enter' }, manager),
+    ).resolves.toBe(JSON.stringify({ ok: true }));
+    expect(manager.press).toHaveBeenCalledWith({ ref: '@e4' }, 'Enter');
+
+    await expect(
+      runDesktopAutomationTool({ action: 'click', ref: '@e1', selector: '#a' }, manager),
+    ).rejects.toThrow(/只能二选一/);
+    await expect(runDesktopAutomationTool({ action: 'click' }, manager)).rejects.toThrow(
+      /必须提供 selector 或 ref/,
     );
   });
 
@@ -162,7 +306,7 @@ describe('runDesktopAutomationTool', () => {
       JSON.stringify({ ok: true }),
     );
 
-    expect(manager.press).toHaveBeenCalledWith('#x', 'Enter');
+    expect(manager.press).toHaveBeenCalledWith({ selector: '#x' }, 'Enter');
   });
 
   it('执行 hover / check / select / find / frames 检查类动作', async () => {
@@ -206,9 +350,9 @@ describe('runDesktopAutomationTool', () => {
       }),
     );
 
-    expect(manager.hover).toHaveBeenCalledWith('#menu');
-    expect(manager.check).toHaveBeenCalledWith('#agree', true);
-    expect(manager.select).toHaveBeenCalledWith('#color', ['red']);
+    expect(manager.hover).toHaveBeenCalledWith({ selector: '#menu' });
+    expect(manager.check).toHaveBeenCalledWith({ selector: '#agree' }, true);
+    expect(manager.select).toHaveBeenCalledWith({ selector: '#color' }, ['red']);
     expect(manager.find).toHaveBeenCalledWith('.row', 20);
     expect(manager.frames).toHaveBeenCalledOnce();
   });
@@ -223,7 +367,7 @@ describe('runDesktopAutomationTool', () => {
 
     await runDesktopAutomationTool(parsed, manager);
 
-    expect(manager.check).toHaveBeenCalledWith('#agree', false);
+    expect(manager.check).toHaveBeenCalledWith({ selector: '#agree' }, false);
   });
 
   it('evaluate 透传脚本与参数并返回 JSON 可序列化结果', async () => {
@@ -295,7 +439,7 @@ describe('runDesktopAutomationTool', () => {
     expect(schema.safeParse({ action: 'console', level: 'trace' }).success).toBe(false);
   });
 
-  it('select / find 的输入校验拒绝空数组与越界 limit', () => {
+  it('select / find 的输入校验拒绝空数组与越界 limit，且 ref 必须符合 @eN 格式', () => {
     const schema = desktopAutomationToolDefinition.inputSchema;
 
     expect(schema.safeParse({ action: 'select', selector: '#color', values: [] }).success).toBe(
@@ -303,6 +447,8 @@ describe('runDesktopAutomationTool', () => {
     );
     expect(schema.safeParse({ action: 'find', selector: '.row', limit: 101 }).success).toBe(false);
     expect(schema.safeParse({ action: 'find', selector: '' }).success).toBe(false);
+    expect(schema.safeParse({ action: 'click', ref: '#submit' }).success).toBe(false);
+    expect(schema.safeParse({ action: 'click', ref: '@e0' }).success).toBe(false);
   });
 
   it('network_list 透传过滤参数并返回有界请求列表', async () => {
@@ -334,7 +480,7 @@ describe('runDesktopAutomationTool', () => {
     expect(schema.safeParse({ action: 'network_list', urlContains: '' }).success).toBe(false);
   });
 
-  it('network_get 按 requestId 返回单条详情', async () => {
+  it('network_get 按 requestId 返回单条详情，includeBody 缺省为 false', async () => {
     const manager = new FakeDesktopAutomationManager();
     const parsed = desktopAutomationToolDefinition.inputSchema.parse({
       action: 'network_get',
@@ -345,7 +491,23 @@ describe('runDesktopAutomationTool', () => {
       JSON.stringify({ request: SAMPLE_NETWORK_REQUEST }),
     );
 
-    expect(manager.networkRequest).toHaveBeenCalledWith('req-1');
+    expect(manager.networkRequest).toHaveBeenCalledWith('req-1', { includeBody: false });
+  });
+
+  it('network_get includeBody=true 时向 manager 请求按需响应体', async () => {
+    const manager = new FakeDesktopAutomationManager();
+    manager.networkRequest.mockResolvedValueOnce({
+      ...SAMPLE_NETWORK_REQUEST,
+      body: { body: '{"ok":true}', truncated: false, base64Encoded: false },
+    });
+
+    await expect(
+      runDesktopAutomationTool(
+        { action: 'network_get', requestId: 'req-1', includeBody: true },
+        manager,
+      ),
+    ).resolves.toContain('"body":"{\\"ok\\":true}"');
+    expect(manager.networkRequest).toHaveBeenCalledWith('req-1', { includeBody: true });
   });
 
   it('network_get 未命中时抛出明确错误，且拒绝空 requestId', async () => {
@@ -353,11 +515,50 @@ describe('runDesktopAutomationTool', () => {
     manager.networkRequest.mockResolvedValueOnce(null);
 
     await expect(
-      runDesktopAutomationTool({ action: 'network_get', requestId: 'req-404' }, manager),
+      runDesktopAutomationTool(
+        { action: 'network_get', requestId: 'req-404', includeBody: false },
+        manager,
+      ),
     ).rejects.toThrow(/未找到网络请求：req-404/);
 
     const schema = desktopAutomationToolDefinition.inputSchema;
     expect(schema.safeParse({ action: 'network_get', requestId: '' }).success).toBe(false);
     expect(schema.safeParse({ action: 'network_get' }).success).toBe(false);
+  });
+
+  it('scroll 支持水平滚动与元素滚入视口，screenshot 透传元素与格式选项', async () => {
+    const manager = new FakeDesktopAutomationManager();
+
+    await expect(
+      runDesktopAutomationTool(
+        {
+          action: 'scroll',
+          direction: 'right',
+          amount: 300,
+          target: { ref: '@e5', intoView: true },
+        },
+        manager,
+      ),
+    ).resolves.toBe(JSON.stringify({ ok: true }));
+    expect(manager.scroll).toHaveBeenCalledWith('right', 300, {
+      target: { ref: '@e5' },
+      intoView: true,
+    });
+
+    const screenshotInput = desktopAutomationToolDefinition.inputSchema.parse({
+      action: 'screenshot',
+      ref: '@e6',
+      type: 'jpeg',
+      quality: 80,
+    });
+    await expect(runDesktopAutomationTool(screenshotInput, manager)).resolves.toBe(
+      JSON.stringify({ screenshotBase64: 'base64-image' }),
+    );
+    expect(manager.screenshot).toHaveBeenCalledWith({
+      target: { ref: '@e6' },
+      fullPage: false,
+      type: 'jpeg',
+      quality: 80,
+    });
   });
 });

@@ -53,6 +53,24 @@ export const TEAM_CONVERSATION_POLL_INTERVAL_MS = 2_500;
 export const TEAM_CONVERSATION_ACTIVE_POLL_INTERVAL_MS = 5_000;
 
 /**
+ * 空闲期的运行态低频探测间隔（事件通道正常时）。
+ *
+ * 与 chat 页 `use-session-recovery-polling` 同口径：`session.state.changed` 是亚秒级
+ * 通道，但它不持久化、不重放——WS 重连窗口内（或刷新页面后快照拿到 idle、后台流稍后
+ * 才注册运行线程的竞态里）本端收不到 running 事件。空闲时仍定期打一次轻量 `/status`
+ * 才能在「页面先停在 idle」的情况下发现会话已经跑起来并触发自动 attach。
+ */
+export const TEAM_CONVERSATION_IDLE_RUNTIME_PROBE_MS = 15_000;
+
+/**
+ * 空闲期探测间隔（`/notification-events` 事件通道未连接时）。
+ *
+ * 通道断开时收不到 `session.state.changed`，探测就是唯一发现后台起轮的手段，
+ * 退到与忙时轮询同级的 3s 节拍；连接恢复后自动回到 15s。
+ */
+export const TEAM_CONVERSATION_IDLE_RUNTIME_PROBE_DEGRADED_MS = 3_000;
+
+/**
  * 子会话收到「内容类但非正文」事件（工具调用 / 工具结果 / 进度）后，合并刷新快照的窗口。
  *
  * 这类事件一条回合里可能上百条，逐条 `reload()` 会把 `/recovery` 打成热点；

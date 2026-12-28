@@ -94,6 +94,11 @@ export interface EditorBrowserWorkspaceProps {
    */
   hidePaneTabs?: boolean;
   /**
+   * 仅渲染浏览器内容（不渲染代码编辑器与「代码 / 预览」切换条）。
+   * 团队页「浏览器」入口使用：浏览器面板只做调试预览，文件编辑走独立入口。
+   */
+  browserOnly?: boolean;
+  /**
    * 空态里用户提交预览地址时的回调（已补全 scheme）。缺省时不渲染地址输入 ——
    * 主内容区 / 移动端的空态行为因此保持原样；停靠面板把它写回当前 workspace 的
    * 预览 URL。
@@ -136,6 +141,7 @@ export function EditorBrowserWorkspace({
   browserSurface = 'editor',
   alwaysShowBrowserTab = false,
   hidePaneTabs = false,
+  browserOnly = false,
   onBrowserPreviewUrlChange,
   fullScreen = false,
   onToggleFullScreen,
@@ -168,7 +174,9 @@ export function EditorBrowserWorkspace({
   const activeBrowserSurface = useUIStateStore((s) => s.browserPreviewSurface);
   const ownsBrowserSurface = browserSurface === activeBrowserSurface;
   const showBrowserTab =
-    (!!browserPreviewUrl || browserMounted || alwaysShowBrowserTab) && ownsBrowserSurface;
+    !browserOnly &&
+    (!!browserPreviewUrl || browserMounted || alwaysShowBrowserTab) &&
+    ownsBrowserSurface;
 
   // Auto-switch to browser tab only when browserPreviewUrl is *newly* set
   // (e.g. dev-server detect 推入或用户主动打开)。挂载时 url 已存在(刷新后从持久化
@@ -188,8 +196,11 @@ export function EditorBrowserWorkspace({
 
   // 当浏览器 tab 不可用(无 URL 且从未挂载)时,工作区只剩代码视图;
   // 此时即便外部 activeTab 仍记着 'browser' 也回落到 'code',避免空白。
-  const effectiveTab: EditorPaneTab =
-    currentTab === 'browser' && !showBrowserTab ? 'code' : currentTab;
+  const effectiveTab: EditorPaneTab = browserOnly
+    ? 'browser'
+    : currentTab === 'browser' && !showBrowserTab
+      ? 'code'
+      : currentTab;
 
   // 无地址时的预览入口：只有宿主提供了写回回调才渲染（主内容区 / 移动端缺省不渲染）。
   const showBrowserEmptyState =
@@ -197,8 +208,16 @@ export function EditorBrowserWorkspace({
 
   // 停靠面板（`hidePaneTabs`）把子 tab 与全屏入口都移到面板一级 tab 条上，本组件
   // 完全不渲染内部工具条，避免在 tab 条与内容之间残留一条只有图标的空行；主内容区 /
-  // 移动端保持原工具条（子 tab + 内建全屏按钮）。
-  const showToolbar = !hidePaneTabs && (showBrowserTab || !!onToggleFullScreen);
+  // 移动端保持原工具条（子 tab + 内建全屏按钮）。浏览器专用模式也不渲染工具条。
+  const showToolbar = !browserOnly && !hidePaneTabs && (showBrowserTab || !!onToggleFullScreen);
+
+  const shouldMountBrowser = browserOnly
+    ? !!browserPreviewUrl && ownsBrowserSurface
+    : browserMounted &&
+      ownsBrowserSurface &&
+      // 提供空态回调的宿主（停靠面板）在无地址时用空态替代浏览器，避免出现
+      // 一个没有地址栏来源的空白浏览器；主内容区 / 移动端保持原行为。
+      (!!browserPreviewUrl || !onBrowserPreviewUrlChange);
 
   // 「关闭预览」只在浏览器 tab 真的有地址时出现：清空 URL 桶即回到空态，
   // 这是预览唯一能被用户主动收掉的出口（预览宿主是 keep-alive，不会自动卸载）。
@@ -402,100 +421,98 @@ export function EditorBrowserWorkspace({
         </div>
       )}
 
-      {/* Code editor */}
-      <div
-        style={{
-          flex: 1,
-          minHeight: 0,
-          display: effectiveTab === 'code' ? 'flex' : 'none',
-          flexDirection: 'row',
-          overflow: 'hidden',
-        }}
-      >
-        {fileTree && (
+      {/* Code editor — 浏览器专用模式不渲染，避免与文件编辑入口重复 */}
+      {!browserOnly ? (
+        <div
+          style={{
+            flex: 1,
+            minHeight: 0,
+            display: effectiveTab === 'code' ? 'flex' : 'none',
+            flexDirection: 'row',
+            overflow: 'hidden',
+          }}
+        >
+          {fileTree && (
+            <div
+              style={{
+                width: fileTreeWidth,
+                flexShrink: 0,
+                minWidth: 0,
+                display: 'flex',
+                flexDirection: 'column',
+                overflow: 'hidden',
+              }}
+            >
+              {fileTree}
+            </div>
+          )}
+          {fileTree && (
+            <div
+              style={{
+                width: 4,
+                flexShrink: 0,
+                cursor: 'col-resize',
+                background: 'var(--border-subtle)',
+                position: 'relative',
+                zIndex: 5,
+              }}
+            >
+              <ResizeHandle
+                width={fileTreeWidth}
+                bounds={{ ...treeBounds, default: fileTreeInitialWidth ?? FILE_TREE_WIDTH_DEFAULT }}
+                clamp={(width) => clampWidthToBounds(width, treeBounds)}
+                ariaLabel="调整文件树宽度"
+                onWidthChange={setFileTreeWidth}
+                onWidthCommit={setFileTreeWidth}
+              />
+            </div>
+          )}
           <div
             style={{
-              width: fileTreeWidth,
-              flexShrink: 0,
+              flex: 1,
               minWidth: 0,
               display: 'flex',
               flexDirection: 'column',
               overflow: 'hidden',
             }}
           >
-            {fileTree}
-          </div>
-        )}
-        {fileTree && (
-          <div
-            style={{
-              width: 4,
-              flexShrink: 0,
-              cursor: 'col-resize',
-              background: 'var(--border-subtle)',
-              position: 'relative',
-              zIndex: 5,
-            }}
-          >
-            <ResizeHandle
-              width={fileTreeWidth}
-              bounds={{ ...treeBounds, default: fileTreeInitialWidth ?? FILE_TREE_WIDTH_DEFAULT }}
-              clamp={(width) => clampWidthToBounds(width, treeBounds)}
-              ariaLabel="调整文件树宽度"
-              onWidthChange={setFileTreeWidth}
-              onWidthCommit={setFileTreeWidth}
+            <FileEditorPanel
+              files={fileEditor.openFiles}
+              activeFile={fileEditor.activeFile}
+              activeFilePath={fileEditor.activeFilePath}
+              isDirty={fileEditor.isDirty}
+              saving={saving}
+              saveError={fileEditor.saveError}
+              saveConflictPath={fileEditor.saveConflictPath ?? null}
+              onForceSave={fileEditor.forceSaveFile}
+              onActivate={fileEditor.setActiveFilePath}
+              onClose={fileEditor.closeFile}
+              onChange={fileEditor.updateContent}
+              onSave={handleSaveFile}
+              onReload={fileEditor.reloadFile}
+              onReorder={fileEditor.reorderFiles}
+              revealTarget={fileEditor.revealTarget ?? null}
+              onRevealConsumed={fileEditor.clearRevealTarget}
+              workspacePath={workspacePath ?? null}
             />
           </div>
-        )}
-        <div
-          style={{
-            flex: 1,
-            minWidth: 0,
-            display: 'flex',
-            flexDirection: 'column',
-            overflow: 'hidden',
-          }}
-        >
-          <FileEditorPanel
-            files={fileEditor.openFiles}
-            activeFile={fileEditor.activeFile}
-            activeFilePath={fileEditor.activeFilePath}
-            isDirty={fileEditor.isDirty}
-            saving={saving}
-            saveError={fileEditor.saveError}
-            saveConflictPath={fileEditor.saveConflictPath ?? null}
-            onForceSave={fileEditor.forceSaveFile}
-            onActivate={fileEditor.setActiveFilePath}
-            onClose={fileEditor.closeFile}
-            onChange={fileEditor.updateContent}
-            onSave={handleSaveFile}
-            onReload={fileEditor.reloadFile}
-            onReorder={fileEditor.reorderFiles}
-            revealTarget={fileEditor.revealTarget ?? null}
-            onRevealConsumed={fileEditor.clearRevealTarget}
-            workspacePath={workspacePath ?? null}
-          />
         </div>
-      </div>
+      ) : null}
 
       {/* Browser preview — stays mounted once activated */}
-      {browserMounted &&
-        ownsBrowserSurface &&
-        // 提供空态回调的宿主（停靠面板）在无地址时用空态替代浏览器，避免出现
-        // 一个没有地址栏来源的空白浏览器；主内容区 / 移动端保持原行为。
-        (!!browserPreviewUrl || !onBrowserPreviewUrlChange) && (
-          <BuiltInBrowser
-            style={{
-              flex: 1,
-              minHeight: 0,
-              display: effectiveTab === 'browser' ? 'flex' : 'none',
-            }}
-            previewUrl={browserPreviewUrl}
-            workspacePath={workspacePath}
-            browserScopeKey={previewScopeKey}
-            hidden={effectiveTab !== 'browser'}
-          />
-        )}
+      {shouldMountBrowser && (
+        <BuiltInBrowser
+          style={{
+            flex: 1,
+            minHeight: 0,
+            display: browserOnly || effectiveTab === 'browser' ? 'flex' : 'none',
+          }}
+          previewUrl={browserPreviewUrl}
+          workspacePath={workspacePath}
+          browserScopeKey={previewScopeKey}
+          hidden={!browserOnly && effectiveTab !== 'browser'}
+        />
+      )}
 
       {showBrowserEmptyState ? (
         // 与浏览器新标签页共用同一条开始页：没有预览地址时给输入提示与快捷入口，

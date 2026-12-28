@@ -19,7 +19,38 @@
  *   - recoverInterruptedHandoffs 是**启动时**一次性恢复所有非终态 handoff
  */
 
-import { sqliteAll, sqliteRun } from '../../infra/db.js';
+import { getAppMetaValue, setAppMetaValue, sqliteAll, sqliteRun } from '../../infra/db.js';
+
+export const HANDOFF_GRACEFUL_SHUTDOWN_META_KEY = 'handoff.graceful_shutdown_v1';
+
+/**
+ * 在网关优雅关闭（SIGTERM / SIGINT / deploy / watch reload）的最早阶段写入标记；
+ * 下次启动恢复时据此区分「正常重启」与「进程崩溃」。
+ * 写库失败绝不阻断关闭流程。
+ */
+export function markHandoffGracefulShutdown(): void {
+  try {
+    setAppMetaValue(HANDOFF_GRACEFUL_SHUTDOWN_META_KEY, new Date().toISOString());
+  } catch (err) {
+    console.warn(
+      `[checkpoint-v2] 写入优雅关闭标记失败（不影响关闭）：${
+        err instanceof Error ? err.message : String(err)
+      }`,
+    );
+  }
+}
+
+function consumeGracefulShutdownMarker(): boolean {
+  try {
+    if (getAppMetaValue(HANDOFF_GRACEFUL_SHUTDOWN_META_KEY) === undefined) {
+      return false;
+    }
+    sqliteRun('DELETE FROM app_meta WHERE key = ?', [HANDOFF_GRACEFUL_SHUTDOWN_META_KEY]);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export interface InterruptedHandoffRow {
   id: string;
@@ -94,6 +125,10 @@ function resolveDefaultMaxRetry(): number {
  * 任务失败而级联取消整批下游任务。
  */
 export function recoverInterruptedHandoffs(maxRetry = resolveDefaultMaxRetry()): RecoveryResult {
+  // 上一次退出是优雅关闭（SIGTERM/SIGINT）时，中断属于正常重启而非崩溃：
+  // 不累计 crash_retry_count（并清零历史连续崩溃计数），避免开发热重载 / 正常重启
+  // 把同一个 handoff 的 crash_retry_count 累加到上限后转入暂停。
+  const gracefulRestart = consumeGracefulShutdownMarker();
   // 查找所有非终态的 handoff（claimed/running）
   const interrupted = sqliteAll<InterruptedHandoffRow>(
     `SELECT id, state, retry_count, crash_retry_count, to_session_id, to_role_layer, result_json
@@ -120,7 +155,7 @@ export function recoverInterruptedHandoffs(maxRetry = resolveDefaultMaxRetry()):
       preservedRunningPm2Ids.push(row.id);
       continue;
     }
-    if (row.crash_retry_count >= maxRetry) {
+    if (!gracefulRestart && row.crash_retry_count >= maxRetry) {
       // 重启恢复次数达到上限：不再判 failed（否则一个上游失败会沿依赖链
       // blocked-by-dependency 级联污染整批下游）。改为 pending + paused，
       // 让任务停在「暂停待恢复」，等待用户点恢复或下一轮恢复策略接管；
@@ -146,8 +181,8 @@ export function recoverInterruptedHandoffs(maxRetry = resolveDefaultMaxRetry()):
       pausedIds.push(row.id);
     } else {
       // 回退到 pending，等待 watcher 重新 claim。
-      // 保留 `retry_count` 递增（生成新的执行 attempt id，避免消息/工具结果 replay），
-      // 另用 `crash_retry_count` 统计连续重启恢复次数，避免消耗任务重试语义。
+      // 保留 `retry_count` 递增（生成新的执行 attempt id，避免消息/工具结果 replay）；
+      // 只有非优雅重启才累计 `crash_retry_count`（优雅重启顺手清零连续崩溃计数）。
       sqliteRun(
         `UPDATE handoff_records
            SET state = 'pending',
@@ -155,10 +190,10 @@ export function recoverInterruptedHandoffs(maxRetry = resolveDefaultMaxRetry()):
                claimed_at = NULL,
                started_at = NULL,
                retry_count = retry_count + 1,
-               crash_retry_count = crash_retry_count + 1,
+               crash_retry_count = ?,
                updated_at = datetime('now')
          WHERE id = ? AND state IN ('claimed', 'running')`,
-        [row.id],
+        [gracefulRestart ? 0 : row.crash_retry_count + 1, row.id],
       );
       recoveredIds.push(row.id);
     }
@@ -180,7 +215,7 @@ export function recoverInterruptedHandoffs(maxRetry = resolveDefaultMaxRetry()):
     preservedRunningPm2Ids.length > 0
   ) {
     console.info(
-      `[checkpoint-v2] Gateway 重启恢复：${result.recoveredCount} 个 handoff 回退到 pending，` +
+      `[checkpoint-v2] Gateway 重启恢复${gracefulRestart ? '（优雅关闭）' : ''}：${result.recoveredCount} 个 handoff 回退到 pending，` +
         `${result.pausedCount} 个因超过最大重启恢复次数转入暂停待恢复，` +
         `${result.failedCount} 个因超过最大重试被标记为 failed，` +
         `${preservedRunningPm2Ids.length} 个已派发的 PM2 父 handoff 保留 running 继续等待子任务`,

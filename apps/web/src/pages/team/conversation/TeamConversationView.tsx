@@ -422,6 +422,7 @@ export function TeamConversationView({
     typeof window === 'undefined' ? false : window.innerWidth < 900,
   );
 
+  const snapshotCacheScope = `${gatewayUrl}\u0000${currentUserEmail}`;
   const state = useTeamConversationState({
     sessionId,
     currentUserEmail,
@@ -429,6 +430,7 @@ export function TeamConversationView({
     token,
     enableWriters: composerEnabled,
     snapshotPolling,
+    snapshotCacheScope,
   });
 
   // chat search overlay（共享 atom，与 chat 同一份实现）。

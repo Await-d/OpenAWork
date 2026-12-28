@@ -601,6 +601,17 @@ export interface TeamRuntimeLoadResult {
   status?: number;
 }
 
+/**
+ * `GET /team/runtime` 的在途请求去重表。
+ *
+ * 团队页会同时由多个消费者发起同一快照请求（侧栏会话列表 / 团队协作 hook /
+ * 只读嵌入面板），它们各自 `createTeamClient` 却共享同一浏览器 Tab。该接口在
+ * 后端是最贵的同步聚合之一（平均 1.6s，最大 9s）；并发打到网关只会把同步
+ * SQLite / JSON 工作排成一串。按 `baseUrl + token + teamWorkspaceId` 合并**在途**
+ * 请求（请求结束即删，不做 TTL 缓存，下一次仍拉最新快照），避免重复计算。
+ */
+const teamRuntimeRequestsInFlight = new Map<string, Promise<TeamRuntimeLoadResult>>();
+
 export interface TeamWorkspaceListLoadResult {
   errorMessage?: string;
   ok: boolean;
@@ -1272,33 +1283,48 @@ export function createTeamClient(baseUrl: string): TeamClient {
       params.set('teamWorkspaceId', options.teamWorkspaceId);
     }
     const suffix = params.toString();
-    try {
-      const response = await fetchWithTimeout(
-        `${baseUrl}/team/runtime${suffix ? `?${suffix}` : ''}`,
-        {
-          headers: buildAuthHeaders(token),
-        },
-      );
-      if (!response.ok) {
-        const data = await readJsonErrorData<TeamErrorData>(response);
+    const requestKey = `${baseUrl}\u0000${token}\u0000${options?.teamWorkspaceId ?? ''}`;
+    const existingRequest = teamRuntimeRequestsInFlight.get(requestKey);
+    if (existingRequest) {
+      return existingRequest;
+    }
+    const request = (async (): Promise<TeamRuntimeLoadResult> => {
+      try {
+        const response = await fetchWithTimeout(
+          `${baseUrl}/team/runtime${suffix ? `?${suffix}` : ''}`,
+          {
+            headers: buildAuthHeaders(token),
+          },
+        );
+        if (!response.ok) {
+          const data = await readJsonErrorData<TeamErrorData>(response);
+          return {
+            ok: false,
+            retryable: isRetryableTeamRuntimeStatus(response.status),
+            errorMessage: buildTeamRuntimeErrorMessage(response.status, data),
+            status: response.status,
+          };
+        }
+        return {
+          ok: true,
+          retryable: false,
+          runtime: (await response.json()) as TeamRuntimeReadModel,
+        };
+      } catch (error) {
         return {
           ok: false,
-          retryable: isRetryableTeamRuntimeStatus(response.status),
-          errorMessage: buildTeamRuntimeErrorMessage(response.status, data),
-          status: response.status,
+          retryable: true,
+          errorMessage: normalizeTeamResultErrorMessage('加载团队运行时快照', error),
         };
       }
-      return {
-        ok: true,
-        retryable: false,
-        runtime: (await response.json()) as TeamRuntimeReadModel,
-      };
-    } catch (error) {
-      return {
-        ok: false,
-        retryable: true,
-        errorMessage: normalizeTeamResultErrorMessage('加载团队运行时快照', error),
-      };
+    })();
+    teamRuntimeRequestsInFlight.set(requestKey, request);
+    try {
+      return await request;
+    } finally {
+      if (teamRuntimeRequestsInFlight.get(requestKey) === request) {
+        teamRuntimeRequestsInFlight.delete(requestKey);
+      }
     }
   };
 

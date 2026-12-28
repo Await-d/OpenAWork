@@ -10,6 +10,7 @@
  */
 
 import type { InputImageContent, Message, MessageContent, MessageRole } from '@openAwork/shared';
+import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
 import { sqliteAll, sqliteGet, sqliteRun } from '../infra/db.js';
 import { buildSqlitePlaceholders, chunkSqliteBindValues } from '../infra/sqlite-batch.js';
 import type { SqliteBindableValue } from '../infra/sqlite-bind-params.js';
@@ -40,6 +41,8 @@ import {
   getPart,
   listMessagesWithParts,
   listMessagesWithPartsByTurnLimit,
+  listMessagesWithPartsCooperative,
+  listMessagesWithPartsByTurnLimitCooperative,
   listPartRowsByMessageIds,
   findToolPartByCallID,
   streamMessagesWithParts,
@@ -1055,6 +1058,8 @@ export function listSessionMessagesV2(input: {
   statuses?: string[];
   limit?: number;
   turnLimit?: number;
+  /** 仅 turnLimit 分支生效：在最近 N 轮窗口内再限制最多返回最新的 N 条消息。 */
+  maxMessages?: number;
 }): Message[] {
   // V2 is now the authoritative read source
   const statusSet = input.statuses ? new Set(input.statuses) : null;
@@ -1064,6 +1069,7 @@ export function listSessionMessagesV2(input: {
           sessionId: input.sessionId,
           userId: input.userId,
           turnLimit: input.turnLimit,
+          ...(input.maxMessages !== undefined ? { maxMessages: input.maxMessages } : {}),
         })
       : listMessagesWithParts({
           sessionId: input.sessionId,
@@ -1079,6 +1085,56 @@ export function listSessionMessagesV2(input: {
     })
     .map((message) => v2ToV1Message(message))
     .filter((message) => message.content.length > 0);
+}
+
+const MESSAGE_CONVERSION_CHUNK_SIZE = 16;
+
+/**
+ * `listSessionMessagesV2` 的合作式版本：用于 `/recovery` 这类大读模型。
+ *
+ * 同步版在大团队会话树上（22 个子会话 / 75 MB part 正文）会把「读 part + JSON
+ * 解析 + V1 转换」一次性压在事件循环上（实测 >1 秒），期间所有请求排队。
+ * 这里把 part 读取与消息转换都切成小块并在块间 `setImmediate` 让出，返回值
+ * 与同步版完全一致。
+ */
+export async function listSessionMessagesV2Cooperative(input: {
+  sessionId: string;
+  userId: string;
+  statuses?: string[];
+  limit?: number;
+  turnLimit?: number;
+  maxMessages?: number;
+}): Promise<Message[]> {
+  const statusSet = input.statuses ? new Set(input.statuses) : null;
+  const rawMessages =
+    typeof input.turnLimit === 'number' && input.turnLimit > 0
+      ? await listMessagesWithPartsByTurnLimitCooperative({
+          sessionId: input.sessionId,
+          userId: input.userId,
+          turnLimit: input.turnLimit,
+          ...(input.maxMessages !== undefined ? { maxMessages: input.maxMessages } : {}),
+        })
+      : await listMessagesWithPartsCooperative({
+          sessionId: input.sessionId,
+          userId: input.userId,
+          limit: input.limit,
+        });
+
+  const messages: Message[] = [];
+  for (let index = 0; index < rawMessages.length; index += 1) {
+    const message = rawMessages[index]!;
+    const status = message.info.status ?? 'final';
+    if (!statusSet || statusSet.has(status)) {
+      const converted = v2ToV1Message(message);
+      if (converted.content.length > 0) {
+        messages.push(converted);
+      }
+    }
+    if ((index + 1) % MESSAGE_CONVERSION_CHUNK_SIZE === 0) {
+      await yieldToEventLoop();
+    }
+  }
+  return messages;
 }
 
 /**

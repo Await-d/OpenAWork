@@ -11,7 +11,12 @@ import { BaseSessionRow, DeleteIcon, RenameIcon } from '../sidebar/BaseSessionRo
 import { useUIStateStore } from '../../../stores/ui/uiState.js';
 import type { TeamWorkspaceGroup } from '../../../hooks/workspace/useTeamSidebarSessions.js';
 import { buildTeamSessionRoute } from '../../../utils/session/team-session-route.js';
-import { isSessionBusyState } from '../../../utils/session/session-state-label.js';
+import {
+  formatSessionBusyLabel,
+  formatSessionStatusDotLabel,
+  isSessionBusyState,
+  resolveSessionStatusDot,
+} from '../../../utils/session/session-state-label.js';
 import '../sidebar/sidebar-interactions.css';
 
 // ─── Icons ───────────────────────────────────────────────────────────────────
@@ -307,7 +312,10 @@ export function AppSidebarTeamGroupSection({
         {group.sessions.map((ts) => {
           const isActive = activeTeamSessionId === ts.id;
           const isRunning = ts.stateStatus === 'running';
-          const isPaused = ts.stateStatus === 'paused';
+          const dotTone = resolveSessionStatusDot(
+            ts.stateStatus,
+            ts.stateStatus === 'failed' ? 'error' : null,
+          );
 
           return (
             <BaseSessionRow
@@ -315,10 +323,12 @@ export function AppSidebarTeamGroupSection({
               sessionId={ts.id}
               title={ts.title}
               timeValue={ts.updatedAt}
-              running={isRunning}
+              running={isSessionBusyState(ts.stateStatus)}
+              stateLabel={formatSessionBusyLabel(ts.stateStatus)}
               active={isActive}
               hovered={hoveredSessionId === ts.id}
               density="compact"
+              dataState={ts.stateStatus === 'failed' ? 'error' : ts.stateStatus}
               onSelect={() => {
                 preloadRoute('/team');
                 if (ts.teamWorkspaceId) {
@@ -414,9 +424,9 @@ export function AppSidebarTeamGroupSection({
                     <path d="M23 21v-2a4 4 0 0 0-3-3.87" />
                     <path d="M16 3.13a4 4 0 0 1 0 7.75" />
                   </svg>
-                  {isRunning ? (
+                  {dotTone === 'running' ? (
                     <span
-                      aria-label="运行中"
+                      aria-label={formatSessionStatusDotLabel('running')}
                       style={{
                         position: 'absolute',
                         bottom: -1,
@@ -430,9 +440,25 @@ export function AppSidebarTeamGroupSection({
                       }}
                     />
                   ) : null}
-                  {isPaused ? (
+                  {dotTone === 'error' ? (
                     <span
-                      aria-label="已暂停"
+                      aria-label={formatSessionStatusDotLabel('error')}
+                      title={formatSessionStatusDotLabel('error')}
+                      style={{
+                        position: 'absolute',
+                        bottom: -1,
+                        right: -1,
+                        width: 7,
+                        height: 7,
+                        borderRadius: '50%',
+                        background: 'var(--danger)',
+                        boxShadow: '0 0 5px var(--danger)',
+                      }}
+                    />
+                  ) : null}
+                  {dotTone === 'paused' ? (
+                    <span
+                      aria-label={formatSessionStatusDotLabel('paused')}
                       style={{
                         position: 'absolute',
                         bottom: -1,

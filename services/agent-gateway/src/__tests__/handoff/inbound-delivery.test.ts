@@ -200,6 +200,52 @@ describe('持久入站投递', () => {
     expect(read(deferredItem.record.id)?.state).toBe('delivered');
   });
 
+  it('下游子树仍有活跃 handoff 时，deferred 消息保持等待而不提前重投', async () => {
+    const { createHandoff } = await import('../../handoff/store/handoff-store.js');
+    // 先制造一条待重投的 deferred 记录
+    const active = createHandoff({
+      userId,
+      fromSessionId: sessionId,
+      fromRoleLayer: 'reception',
+      toRoleLayer: 'pm1',
+      payload: { sourceIntent: '后台任务' },
+    });
+    const deferredItem = submit(sessionId, 'deferred-downstream');
+    mocks.orchestrate.mockResolvedValueOnce({
+      triggered: false,
+      reason: 'deferred-until-handoff-free',
+    });
+    await delivery.dispatchInboundDeliveries();
+    expect(read(deferredItem.record.id)?.state).toBe('deferred');
+    db.sqliteRun("UPDATE handoff_records SET state = 'completed' WHERE id = ?", [active.id]);
+
+    // 接待层自身 handoff 已完成，但下游子会话仍有活跃 handoff
+    const childSessionId = 's-delivery-pm1-child';
+    db.sqliteRun(
+      `INSERT INTO sessions(id,user_id,title,role_layer,state_status,metadata_json,team_parent_session_id)
+       VALUES (?,?,'pm1','pm1','idle','{}',?)`,
+      [childSessionId, userId, sessionId],
+    );
+    const childHandoff = createHandoff({
+      userId,
+      fromSessionId: childSessionId,
+      fromRoleLayer: 'pm1',
+      toRoleLayer: 'pm2',
+      payload: { goal: '下游仍在执行' },
+    });
+    mocks.orchestrate.mockClear();
+    mocks.orchestrate.mockResolvedValue({ triggered: false, reason: 'direct-answer' });
+    await delivery.dispatchInboundDeliveries();
+    expect(mocks.orchestrate).not.toHaveBeenCalled();
+    expect(read(deferredItem.record.id)?.state).toBe('deferred');
+
+    // 下游链结束后才允许自动重投
+    db.sqliteRun("UPDATE handoff_records SET state = 'completed' WHERE id = ?", [childHandoff.id]);
+    await delivery.dispatchInboundDeliveries();
+    expect(mocks.orchestrate).toHaveBeenCalledTimes(1);
+    expect(read(deferredItem.record.id)?.state).toBe('delivered');
+  });
+
   it('快重启旧心跳过期后，pending输入不需访问前端即可恢复', async () => {
     const item = submit();
     const { upsertSessionRuntimeThread } =

@@ -699,6 +699,44 @@ describe('sessions route error contracts', () => {
     }
   });
 
+  it('GET /sessions/:sessionId/recovery 沿 metadata.parentSessionId 与 team_parent_session_id 混合父链返回全部后代', async () => {
+    const sameUpdatedAt = '2026-01-01 00:00:00';
+    dbModule.sqliteRun(
+      `INSERT INTO sessions (id, user_id, title, metadata_json, state_status, role_layer, updated_at)
+       VALUES ('mixed-tree-root', ?, 'reception', '{}', 'idle', 'reception', ?)`,
+      [USER_ID, sameUpdatedAt],
+    );
+    dbModule.sqliteRun(
+      `INSERT INTO sessions (id, user_id, title, metadata_json, state_status, role_layer, updated_at)
+       VALUES ('mixed-tree-meta-child', ?, 'pm1', ?, 'idle', 'pm1', ?)`,
+      [USER_ID, JSON.stringify({ parentSessionId: 'mixed-tree-root' }), sameUpdatedAt],
+    );
+    dbModule.sqliteRun(
+      `INSERT INTO sessions (id, user_id, title, metadata_json, state_status, role_layer, team_parent_session_id, updated_at)
+       VALUES ('mixed-tree-team-grandchild', ?, 'executor', '{}', 'idle', 'executor', 'mixed-tree-meta-child', ?)`,
+      [USER_ID, sameUpdatedAt],
+    );
+
+    const app = await buildApp();
+    try {
+      const response = await app.inject({
+        method: 'GET',
+        url: '/sessions/mixed-tree-root/recovery',
+        headers: { authorization: bearer(app) },
+      });
+
+      expect(response.statusCode).toBe(200);
+      const children = response.json().recovery.children as Array<{ id: string }>;
+      // 同一 updated_at 下按 rowid 升序（与旧 SQL 走 idx_sessions_user_updated 的返回顺序一致）。
+      expect(children.map((child) => child.id)).toEqual([
+        'mixed-tree-meta-child',
+        'mixed-tree-team-grandchild',
+      ]);
+    } finally {
+      await app.close();
+    }
+  });
+
   it('GET /sessions/:sessionId/recovery 为 team 子会话显式透传 parentSessionId', async () => {
     dbModule.sqliteRun(
       `INSERT INTO sessions (id, user_id, title, metadata_json, state_status, role_layer)

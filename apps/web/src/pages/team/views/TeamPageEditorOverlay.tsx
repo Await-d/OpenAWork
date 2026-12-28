@@ -14,17 +14,25 @@ export interface TeamPageEditorOverlayProps {
 }
 
 export function TeamPageEditorOverlay({ controls }: TeamPageEditorOverlayProps) {
+  const isBrowserPane = controls.paneTab === 'browser';
   return (
     <WorkspaceEditorOverlay
+      // pane 切换时重置工作区内部状态（浏览器 / 代码视图互斥，不保留上一个 pane 的挂载态）。
+      key={controls.paneTab}
       open={controls.open}
       onClose={controls.closeOverlay}
       workspacePath={controls.workspacePath}
       fileEditor={controls.fileEditor}
       saving={controls.savingFile}
       onSave={controls.saveFile}
-      browserPreviewUrl={controls.browserPreviewUrl}
+      // 浏览器面板只渲染浏览器；文件浮层不渲染浏览器入口，避免与「文件」功能重复。
+      browserOnly={isBrowserPane}
+      browserPreviewUrl={isBrowserPane ? controls.browserPreviewUrl : null}
+      browserScopeKey={controls.browserScopeKey}
+      onBrowserPreviewUrlChange={isBrowserPane ? controls.onBrowserPreviewUrlChange : undefined}
       activeTab={controls.paneTab}
       onTabChange={controls.setPaneTab}
+      title={isBrowserPane ? '浏览器预览' : '文件编辑器'}
       mode={controls.mode}
       splitPos={controls.splitPos}
       onSplitPosChange={controls.setSplitPos}

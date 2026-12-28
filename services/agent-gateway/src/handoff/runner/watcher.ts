@@ -22,10 +22,8 @@
 
 import { randomUUID } from 'node:crypto';
 import { resolveSessionPermissionMode } from '@openAwork/agent-core';
-import { cleanUserFacingResultSummary, cleanUserFacingTaskTitle } from '@openAwork/shared';
-import { sqliteAll, sqliteGet, sqliteRun } from '../../infra/db.js';
+import { sqliteAll, sqliteGet } from '../../infra/db.js';
 import { resolveInheritedRunCodeDisabled } from '../../session/session-runtime-policy.js';
-import { buildSqlitePlaceholders, chunkSqliteBindValues } from '../../infra/sqlite-batch.js';
 import {
   autoDismissFailedHandoffs,
   claimHandoff,
@@ -34,7 +32,6 @@ import {
   failHandoff,
   getHandoff,
   isRecoverableFailedHandoff,
-  listPendingHandoffs,
   reclaimAbandonedHandoffs,
   startHandoff,
   type HandoffRecord,
@@ -61,11 +58,24 @@ import {
   resolveMemberSystemPrompt,
 } from '../bus/resolve-member-model.js';
 import { reconcilePm2QualityReview } from './pm2-quality-review-reconciler.js';
+import {
+  createPm2QualityReviewSweeper,
+  DEFAULT_PM2_QUALITY_REVIEW_SWEEP_INTERVAL_MS,
+  reconcileStuckReceptionSessions,
+} from './watcher-sweeps.js';
+import {
+  cancelPendingHandoffDueToDependency,
+  evaluatePendingHandoffDependencies,
+  failPendingHandoffDueToDependency,
+  formatCompletedMessage,
+  readAssignedMemberSessionSummary,
+  readPendingHandoffBatch,
+  resolveRecoveredHandoffSession,
+  resolveRunningTooLongMs,
+} from './watcher-support.js';
 import { logGatewayError, logGatewayWarn } from '../../infra/gateway-logger.js';
 
 const DEFAULT_WATCHER_INTERVAL_MS = 100;
-/** 每 tick 有界扫描的待执行记录条数（T-21，配合游标滚动推进）。 */
-const PENDING_SCAN_BATCH = 50;
 const DEFAULT_RECOVERY_INTERVAL_MS = 5_000;
 const DEFAULT_HEARTBEAT_STALE_MS = HEARTBEAT_STALE_AFTER_MS;
 /**
@@ -77,232 +87,6 @@ const DEFAULT_HEARTBEAT_STALE_MS = HEARTBEAT_STALE_AFTER_MS;
  * 崩溃恢复仍应有限次重试，超过 30 次才收敛为终态。
  */
 const DEFAULT_MAX_RETRY = 30;
-/**
- * #8 doom-loop wall-clock cutoff：handoff 进入 running/claimed 后超过这个时长
- * 仍未结束的，即使心跳新鲜也强制 failed。
- *
- * 多任务 Rust 项目的 executor 单任务就可能 20–40 分钟，pm2 父 handoff 要等
- * 全部子任务完成后才收口，30 分钟上限会把正常推进中的链路误杀为
- * `doom-loop-wallclock-timeout`。默认放宽到 6 小时，并支持
- * `OPENAWORK_HANDOFF_RUNNING_TOO_LONG_MS` 覆盖（0 表示关闭该守卫）。
- */
-const DEFAULT_RUNNING_TOO_LONG_MS = 6 * 60 * 60 * 1000;
-
-function resolveRunningTooLongMs(): number {
-  const raw = globalThis.process?.env['OPENAWORK_HANDOFF_RUNNING_TOO_LONG_MS'];
-  if (raw === undefined || raw.trim().length === 0) return DEFAULT_RUNNING_TOO_LONG_MS;
-  const parsed = Number.parseInt(raw, 10);
-  return Number.isFinite(parsed) && parsed >= 0 ? parsed : DEFAULT_RUNNING_TOO_LONG_MS;
-}
-
-function readHandoffTaskTitle(payload: unknown): string {
-  if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) return '任务';
-  const record = payload as Record<string, unknown>;
-  for (const key of ['goal', 'taskTitle', 'title', 'rewrittenIntent', 'sourceIntent', 'summary']) {
-    const value = record[key];
-    if (typeof value === 'string') {
-      const title = cleanUserFacingTaskTitle(value);
-      if (title) return title;
-    }
-  }
-  return '任务';
-}
-
-/**
- * 判断被重新 claim 的 handoff 是否能沿用上次的执行会话。
- *
- * 仅当 `to_session_id` 仍指向同一用户的现存会话时复用；正常失败重试
- * （retryFailedHandoff）会把 `to_session_id` 置空，因此不会命中。
- */
-function resolveRecoveredHandoffSession(record: HandoffRecord): string | null {
-  if (!record.toSessionId) return null;
-  const row = sqliteGet<{ id: string; user_id: string }>(
-    `SELECT id, user_id FROM sessions WHERE id = ? LIMIT 1`,
-    [record.toSessionId],
-  );
-  if (!row || row.user_id !== record.userId) return null;
-  return row.id;
-}
-
-function readCompletedHandoffSummary(handoffId: string): string | null {
-  const row = sqliteGet<{ result_json: string | null }>(
-    `SELECT result_json FROM handoff_records WHERE id = ? LIMIT 1`,
-    [handoffId],
-  );
-  if (!row?.result_json) return null;
-  try {
-    const parsed = JSON.parse(row.result_json) as unknown;
-    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return null;
-    const summary = (parsed as Record<string, unknown>)['summary'];
-    return cleanUserFacingResultSummary(summary);
-  } catch {
-    return null;
-  }
-}
-
-function formatCompletedMessage(input: {
-  handoffId: string;
-  toRoleLayer: string;
-  payload: unknown;
-}): string {
-  const title = readHandoffTaskTitle(input.payload);
-  const result = readCompletedHandoffSummary(input.handoffId);
-  const prefix = input.toRoleLayer === 'reviewer' ? '评审已完成' : '已完成';
-  if (result && result !== title && !title.includes(result)) {
-    return `✅ ${prefix}：${title}\n${result}`;
-  }
-  return `✅ ${prefix}：${title}`;
-}
-
-interface AssignedMemberSessionSummary {
-  id?: string;
-  personaKey?: string;
-  displayName?: string;
-}
-
-interface PendingHandoffDependencyState {
-  reason?: string;
-  status: 'cancelled' | 'failed' | 'ready' | 'waiting';
-}
-
-function readAssignedMemberSessionSummary(payload: unknown): AssignedMemberSessionSummary | null {
-  if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) {
-    return null;
-  }
-  const assignedMember = (payload as Record<string, unknown>)['assignedMember'];
-  if (
-    typeof assignedMember !== 'object' ||
-    assignedMember === null ||
-    Array.isArray(assignedMember)
-  ) {
-    return null;
-  }
-  const record = assignedMember as Record<string, unknown>;
-  const id = typeof record['id'] === 'string' && record['id'].trim() ? record['id'].trim() : null;
-  const personaKey =
-    typeof record['personaKey'] === 'string' && record['personaKey'].trim()
-      ? record['personaKey'].trim()
-      : null;
-  const displayName =
-    typeof record['displayName'] === 'string' && record['displayName'].trim()
-      ? record['displayName'].trim()
-      : null;
-  if (!id && !personaKey && !displayName) {
-    return null;
-  }
-  return {
-    ...(id ? { id } : {}),
-    ...(personaKey ? { personaKey } : {}),
-    ...(displayName ? { displayName } : {}),
-  };
-}
-
-function readDependencyHandoffIds(payload: unknown): string[] {
-  if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) {
-    return [];
-  }
-  const raw = (payload as Record<string, unknown>)['dependencyHandoffIds'];
-  if (!Array.isArray(raw)) {
-    return [];
-  }
-  return raw.filter(
-    (value): value is string => typeof value === 'string' && value.trim().length > 0,
-  );
-}
-
-function evaluatePendingHandoffDependencies(record: HandoffRecord): PendingHandoffDependencyState {
-  const dependencyHandoffIds = readDependencyHandoffIds(record.payload);
-  if (dependencyHandoffIds.length === 0) {
-    return { status: 'ready' };
-  }
-
-  const byId = new Map<string, { id: string; state: string; failure_reason: string | null }>();
-  for (const batchIds of chunkSqliteBindValues(dependencyHandoffIds, 1)) {
-    const rows = sqliteAll<{ id: string; state: string; failure_reason: string | null }>(
-      `SELECT id, state, failure_reason
-         FROM handoff_records
-        WHERE user_id = ?
-          AND id IN (${buildSqlitePlaceholders(batchIds.length)})`,
-      [record.userId, ...batchIds],
-    );
-    for (const row of rows) {
-      if (!byId.has(row.id)) {
-        byId.set(row.id, row);
-      }
-    }
-  }
-
-  for (const dependencyHandoffId of dependencyHandoffIds) {
-    const row = byId.get(dependencyHandoffId);
-    if (!row) {
-      return {
-        status: 'failed',
-        reason: `dependency-missing:${dependencyHandoffId}`,
-      };
-    }
-    if (row.state === 'completed') {
-      continue;
-    }
-    if (row.state === 'cancelled') {
-      return {
-        status: 'cancelled',
-        reason: `dependency-cancelled:${dependencyHandoffId}${
-          row.failure_reason ? `:${row.failure_reason}` : ''
-        }`,
-      };
-    }
-    if (row.state === 'failed') {
-      return {
-        status: 'failed',
-        reason: `dependency-failed:${dependencyHandoffId}${
-          row.failure_reason ? `:${row.failure_reason}` : ''
-        }`,
-      };
-    }
-    return { status: 'waiting' };
-  }
-
-  return { status: 'ready' };
-}
-
-function failPendingHandoffDueToDependency(record: HandoffRecord, reason: string): boolean {
-  sqliteRun(
-    `UPDATE handoff_records
-        SET state = 'failed',
-            failure_reason = ?,
-            completed_at = datetime('now'),
-            updated_at = datetime('now')
-      WHERE id = ? AND state = 'pending' AND paused = 0`,
-    [reason, record.id],
-  );
-  const updated = sqliteGet<{ state: string }>(
-    `SELECT state FROM handoff_records WHERE id = ? LIMIT 1`,
-    [record.id],
-  );
-  return updated?.state === 'failed';
-}
-
-/**
- * 上游 handoff 被主动取消时，后继 pending 也应随链接取消（而不是记为 failed）：
- * 「依赖被取消」不是执行失败，记 failed 会让旧链路失败持续污染 health / 可重试队列。
- */
-function cancelPendingHandoffDueToDependency(record: HandoffRecord, reason: string): boolean {
-  sqliteRun(
-    `UPDATE handoff_records
-        SET state = 'cancelled',
-            failure_reason = ?,
-            completed_at = datetime('now'),
-            updated_at = datetime('now')
-      WHERE id = ? AND state = 'pending' AND paused = 0`,
-    [reason, record.id],
-  );
-  const updated = sqliteGet<{ state: string }>(
-    `SELECT state FROM handoff_records WHERE id = ? LIMIT 1`,
-    [record.id],
-  );
-  return updated?.state === 'cancelled';
-}
-
 /**
  * 单条 handoff 的"真正执行体"类型。
  *
@@ -327,6 +111,8 @@ export interface HandoffWatcherOptions {
   watcherIntervalMs?: number;
   /** 崩溃恢复扫描间隔，默认 5s */
   recoveryIntervalMs?: number;
+  /** PM2 质量评审扫描间隔，默认 2s（不再跟随 100ms 主 tick） */
+  qualityReviewIntervalMs?: number;
   /** 心跳超时阈值，默认 60s（D51） */
   heartbeatStaleAfterMs?: number;
   /** 最大重试次数，默认 3（达到后改 fail 而不是无限重试） */
@@ -355,6 +141,7 @@ export class HandoffWatcher {
    * 依赖等待 / 满额阻塞的记录永久遮挡。
    */
   private pendingScanCursor: { createdAt: string; id: string } | null = null;
+  private readonly sweepPm2QualityReviews: () => Promise<void>;
   private readonly options: Required<Omit<HandoffWatcherOptions, 'taskRunner' | 'scheduler'>> & {
     taskRunner: HandoffTaskRunner;
     scheduler: BackgroundTaskScheduler;
@@ -364,12 +151,17 @@ export class HandoffWatcher {
     this.options = {
       watcherIntervalMs: options.watcherIntervalMs ?? DEFAULT_WATCHER_INTERVAL_MS,
       recoveryIntervalMs: options.recoveryIntervalMs ?? DEFAULT_RECOVERY_INTERVAL_MS,
+      qualityReviewIntervalMs:
+        options.qualityReviewIntervalMs ?? DEFAULT_PM2_QUALITY_REVIEW_SWEEP_INTERVAL_MS,
       heartbeatStaleAfterMs: options.heartbeatStaleAfterMs ?? DEFAULT_HEARTBEAT_STALE_MS,
       maxRetry: options.maxRetry ?? DEFAULT_MAX_RETRY,
       runningTooLongMs: options.runningTooLongMs ?? resolveRunningTooLongMs(),
       taskRunner: options.taskRunner ?? defaultStubRunner,
       scheduler: options.scheduler ?? getBackgroundTaskScheduler(),
     };
+    this.sweepPm2QualityReviews = createPm2QualityReviewSweeper(
+      this.options.qualityReviewIntervalMs,
+    );
   }
 
   start(): void {
@@ -422,27 +214,6 @@ export class HandoffWatcher {
   }
 
   /**
-   * 读取本 tick 的待执行批（T-21）。
-   *
-   * 从游标处向后取一批；若游标已到队尾（该位置之后没有 pending），回绕到队首重新开始，
-   * 使被前一批阻塞的任务在后续 tick 仍有机会被看到。一批不足 `PENDING_SCAN_BATCH`
-   * 说明已扫到队尾，游标复位，下一 tick 从队首开始。
-   */
-  private readPendingBatch(): HandoffRecord[] {
-    let pending = listPendingHandoffs(PENDING_SCAN_BATCH, this.pendingScanCursor ?? undefined);
-    if (pending.length === 0 && this.pendingScanCursor) {
-      this.pendingScanCursor = null;
-      pending = listPendingHandoffs(PENDING_SCAN_BATCH);
-    }
-    const last = pending.at(-1);
-    this.pendingScanCursor =
-      last && pending.length === PENDING_SCAN_BATCH
-        ? { createdAt: last.createdAt, id: last.id }
-        : null;
-    return pending;
-  }
-
-  /**
    * 主轮询 tick：拉取 pending → claim → 创建子 session → 排队执行体。
    * 暴露为 public 方便测试 / 手动触发。
    */
@@ -452,7 +223,8 @@ export class HandoffWatcher {
     }
     this.tickInFlight = true;
     try {
-      const pending = this.readPendingBatch();
+      const { pending, nextCursor } = readPendingHandoffBatch(this.pendingScanCursor);
+      this.pendingScanCursor = nextCursor;
       let claimed = 0;
       let skipped = 0;
       for (const record of pending) {
@@ -723,7 +495,7 @@ export class HandoffWatcher {
           );
         }
       }
-      await this.reconcilePendingPm2QualityReviews();
+      await this.sweepPm2QualityReviews();
       return { claimed, skipped };
     } finally {
       this.tickInFlight = false;
@@ -888,7 +660,7 @@ export class HandoffWatcher {
     // 检测「reception 处于 awaiting_downstream 且其下游子树已无任何存活 handoff」，
     // 重置 substate 并写一条 assistant 反馈，避免无限等待。
     try {
-      await this.reconcileStuckReceptionSessions();
+      await reconcileStuckReceptionSessions();
     } catch (err) {
       logGatewayWarn(
         `[watcher] reception awaiting_downstream sweep failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -899,194 +671,6 @@ export class HandoffWatcher {
   }
 
   // ─── Internal ────────────────────────────────────────────────────────────
-
-  private async reconcilePendingPm2QualityReviews(): Promise<void> {
-    const candidates = sqliteAll<{ id: string; user_id: string; to_session_id: string | null }>(
-      `SELECT id, user_id, to_session_id
-         FROM handoff_records
-        WHERE state = 'running' AND to_role_layer = 'pm2'`,
-    ).map((row) => ({
-      handoffId: row.id,
-      userId: row.user_id,
-      toSessionId: row.to_session_id,
-    }));
-    for (const candidate of candidates) {
-      // §0.148: a pm2 handoff stays `running` while its e/f/g children work,
-      // but the pm2 runner's own `run` has already returned — so nothing else
-      // refreshes the pm2 session heartbeat. Only the streaming path writes
-      // heartbeats; pm2 uses non-streaming LLM calls. Without this touch the
-      // crash-recovery reclaim (which treats a stale / NULL last_heartbeat as
-      // abandoned) re-pends a perfectly healthy pm2 that is merely awaiting its
-      // children — duplicating the whole d→e/f/g dispatch. A genuine
-      // watcher/process crash stops these ticks, so the heartbeat then goes
-      // stale and recovery correctly reclaims on restart.
-      if (candidate.toSessionId) {
-        try {
-          touchSessionHeartbeat(candidate.toSessionId);
-        } catch {
-          /* best-effort liveness ping */
-        }
-      }
-      // Per-candidate resilience: reconcilePm2QualityReview can reject (its
-      // own catch handler does SQLite + audit work that may throw). This loop
-      // runs at the tail of tickOnce, so one poison pm2 review used to abort
-      // the whole sweep — starving every other pending quality review AND
-      // rejecting the entire tick. Isolate per candidate so the rest of the
-      // pending pm2 reviews still reconcile this tick.
-      try {
-        await reconcilePm2QualityReview({
-          pm2HandoffId: candidate.handoffId,
-          userId: candidate.userId,
-        });
-      } catch (err) {
-        logGatewayError(
-          `[watcher] pm2 质量评审 ${candidate.handoffId} 协调失败，跳过该条继续本轮：${
-            err instanceof Error ? err.message : String(err)
-          }`,
-        );
-      }
-    }
-  }
-
-  /**
-   * Reception awaiting_downstream 死锁兜底扫描。
-   *
-   * 找出所有 substate='awaiting_downstream' 的 reception session，检查其下游子树
-   * （沿 team_parent_session_id 递归）是否还有任何**存活**（非终止）的 handoff：
-   *   - 还有存活 handoff → 下游仍在跑，跳过（正常）。
-   *   - 无任何存活 handoff（全 completed/failed/cancelled，或压根没派生出 handoff）
-   *     → 下游链已彻底结束却没驱动 reception 复位 → 死锁。重置 substate 为 idle，
-   *     并写一条 assistant 消息告知用户最终结果（若有失败/取消则提示可重试）。
-   *
-   * 每条 reception 独立 try/catch，单条出错不影响其余。
-   */
-  private async reconcileStuckReceptionSessions(): Promise<void> {
-    // 年龄护栏：只处理已在 awaiting_downstream 停留超过 15 秒的 reception。
-    // pm1→pm2 等自动链切换之间存在「上游已 completed、下游尚未创建」的
-    // 微秒级窗口；15 秒已远超链切换延迟，但不会让用户在下游全部终止后等太久。
-    // 原为 60s（heartbeatStaleAfterMs），但实际体验中太长导致用户看到卡顿。
-    const RECEPTION_STUCK_CUTOFF_MS = 15_000;
-    const cutoffIso = findStaleHeartbeatCutoffIso(RECEPTION_STUCK_CUTOFF_MS);
-    const stuck = sqliteAll<{ id: string; user_id: string }>(
-      `SELECT id, user_id
-         FROM sessions
-        WHERE role_layer = 'reception'
-          AND substate = 'awaiting_downstream'
-          AND (substate_updated_at IS NULL OR substate_updated_at < ?)`,
-      [cutoffIso],
-    );
-    if (stuck.length === 0) return;
-
-    const { setSubstate } = await import('../store/substate-store.js');
-
-    for (const reception of stuck) {
-      try {
-        // 子树里（不含 reception 自身）所有存活 handoff 计数。reception 自己不会有
-        // to/from 之外的 handoff；这里用 session 树覆盖 pm1/pm2/executor/reviewer。
-        const liveRow = sqliteGet<{ c: number }>(
-          `WITH RECURSIVE session_tree(id) AS (
-             SELECT id FROM sessions WHERE id = ? AND user_id = ?
-             UNION ALL
-             SELECT child.id FROM sessions child
-               JOIN session_tree tree ON child.team_parent_session_id = tree.id
-              WHERE child.user_id = ?
-           )
-           SELECT COUNT(*) AS c
-             FROM handoff_records h
-            WHERE h.user_id = ?
-              AND h.state NOT IN ('completed', 'failed', 'cancelled')
-              AND (
-                h.from_session_id IN (SELECT id FROM session_tree)
-                OR h.to_session_id IN (SELECT id FROM session_tree)
-              )`,
-          [reception.id, reception.user_id, reception.user_id, reception.user_id],
-        );
-        const liveCount = liveRow?.c ?? 0;
-        if (liveCount > 0) {
-          // 下游仍在跑，正常等待。
-          continue;
-        }
-
-        // 子树是否产生过 handoff（用于区分「从未派发」与「派发后全终止」）。
-        const terminalRow = sqliteGet<{ total: number; failedOrCancelled: number }>(
-          `WITH RECURSIVE session_tree(id) AS (
-             SELECT id FROM sessions WHERE id = ? AND user_id = ?
-             UNION ALL
-             SELECT child.id FROM sessions child
-               JOIN session_tree tree ON child.team_parent_session_id = tree.id
-              WHERE child.user_id = ?
-           )
-           SELECT
-             COUNT(*) AS total,
-             SUM(CASE WHEN h.state IN ('failed', 'cancelled') THEN 1 ELSE 0 END) AS failedOrCancelled
-           FROM handoff_records h
-          WHERE h.user_id = ?
-            AND (
-              h.from_session_id IN (SELECT id FROM session_tree)
-              OR h.to_session_id IN (SELECT id FROM session_tree)
-            )`,
-          [reception.id, reception.user_id, reception.user_id, reception.user_id],
-        );
-        const total = terminalRow?.total ?? 0;
-        const failedOrCancelled = terminalRow?.failedOrCancelled ?? 0;
-
-        // 重置 reception substate，解除前端死锁。
-        setSubstate({
-          sessionId: reception.id,
-          substate: 'idle',
-          userId: reception.user_id,
-          roleLayer: 'reception',
-        });
-        sqliteRun(
-          `UPDATE sessions
-              SET state_status = 'idle',
-                  updated_at = datetime('now')
-            WHERE id = ? AND user_id = ?`,
-          [reception.id, reception.user_id],
-        );
-
-        // 写一条用户可见反馈（只在「派发过但全部终止」且含失败/取消时提示重试，
-        // 避免对正常完成的任务也刷无谓提示）。
-        if (total > 0 && failedOrCancelled > 0) {
-          try {
-            const { appendSessionMessageV2 } = await import('../../message/message-v2-adapter.js');
-            appendSessionMessageV2({
-              sessionId: reception.id,
-              userId: reception.user_id,
-              role: 'assistant',
-              agentId: 'interaction-agent',
-              content: [
-                {
-                  type: 'text',
-                  text: '团队的下游任务已全部结束，但其中有失败或被取消的环节，任务未能正常完成。你可以查看详情后重试或调整需求。',
-                },
-              ],
-              clientRequestId: null,
-            });
-          } catch (ackErr) {
-            logGatewayWarn(
-              `[watcher] reception 死锁兜底反馈写入失败（${reception.id}）：${ackErr instanceof Error ? ackErr.message : String(ackErr)}`,
-            );
-          }
-          recordTeamRuntimeIncident({
-            category: 'handoff_failure',
-            code: 'reception-awaiting-downstream-deadlock',
-            context: { receptionSessionId: reception.id, totalHandoffs: total, failedOrCancelled },
-            message: 'reception 停在 awaiting_downstream 但下游链已全部终止',
-            severity: 'warning',
-            timestamp: Date.now(),
-            userId: reception.user_id,
-          });
-        }
-      } catch (err) {
-        logGatewayWarn(
-          `[watcher] reception ${reception.id} awaiting_downstream 兜底失败，跳过：${
-            err instanceof Error ? err.message : String(err)
-          }`,
-        );
-      }
-    }
-  }
 
   private scheduleHandoffTask(input: {
     handoff: HandoffRecord;
@@ -1702,10 +1286,10 @@ export class HandoffWatcher {
                     type: 'text',
                     text: retryable
                       ? [
-                          '⚠️ PM1 规划遇到可重试的瞬时失败，本轮未生成完整方案。',
+                          '⚠️ PM1 规划遇到可重试的失败，本轮未生成完整方案或产物未通过校验。',
                           '',
                           `**原因**：${humanizePlanningFailureReason(reason)}`,
-                          '**下一步**：可点击「一键重试」重新规划，或直接重新发送该需求。',
+                          '**下一步**：可点击「一键重试」只重试失败的规划阶段（若已有通过校验的 spec/plan 会保留复用），或直接重新发送该需求。',
                           '（系统不会自动重试——补救重试由用户/客户端触发。）',
                           '',
                           `_技术详情：${reason}_`,

@@ -373,6 +373,31 @@ describe('orchestrateReceptionInput', () => {
     expect(substateStore.getSubstate(SESSION_ID)?.substate).toBe('awaiting_downstream');
   });
 
+  it('下游子树仍有活跃 handoff 时，新工作意图也转 deferred，不并行建第二条链', async () => {
+    const children = seedResumeChildSessions('downstream-active');
+    createCompletedReceptionHandoff({
+      payload: { sourceIntent: '实现 X', rewrittenIntent: '实现 X' },
+      toSessionId: children.pm1,
+    });
+    createRunningExecutorHandoff({
+      fromSessionId: children.pm2,
+      goal: '子任务：还在运行',
+      toSessionId: children.exec,
+    });
+
+    const result = await orchestrator.orchestrateReceptionInput({
+      userId: USER_ID,
+      receptionSessionId: SESSION_ID,
+      userIntent: '帮我实现一个登录页面',
+      persistUserMessage: false,
+      persistAckMessage: true,
+    });
+    expect(result).toMatchObject({ triggered: false, reason: 'deferred-until-handoff-free' });
+    // 只保留原有的 reception→pm1 完成记录，没有新建第二条 reception→pm1 链
+    expect(listHandoffsFor(SESSION_ID)).toHaveLength(1);
+    expect(listSessionTextParts(SESSION_ID).join('\n')).toContain('当前已有任务在后台执行中');
+  });
+
   it('reception 会话已有活跃 handoff 时，新工作意图回执并转 deferred，不并行建链', async () => {
     handoffStore.createHandoff({
       userId: USER_ID,
@@ -1101,6 +1126,62 @@ describe('orchestrateReceptionInput', () => {
     expect(rewritePrompt).toContain('workspace-knowledge:reception');
     expect(rewritePrompt).toContain('接待层改写模型必须使用的工作区知识。');
     expect(rewritePrompt).not.toContain('PM1 专用知识不应进入接待层改写模型。');
+  }, 10_000);
+
+  it('意图改写被历史任务线带偏时回退为原始意图，仍走执行型轻量路径', async () => {
+    process.env['AI_API_BASE_URL'] = 'https://example.test/v1';
+    process.env['AI_API_KEY'] = 'sk-test';
+    process.env['AI_DEFAULT_MODEL'] = 'gpt-test';
+    llmCompletion.mockImplementationOnce(async () => {
+      return '【改写结果】续接工作区已有部署任务线，补齐门禁脚本与证据矩阵归档\n【推荐角色】planner\n【下一步】派发旧任务线';
+    });
+
+    const result = await orchestrator.orchestrateReceptionInput({
+      userId: USER_ID,
+      receptionSessionId: SESSION_ID,
+      userIntent: '本地docker部署',
+      teamWorkspaceId: TEAM_WORKSPACE_ID,
+      persistUserMessage: false,
+      persistAckMessage: false,
+      autoRunInit: false,
+    });
+
+    expect(result.triggered).toBe(true);
+    const handoffs = listHandoffsFor(SESSION_ID);
+    expect(handoffs).toHaveLength(1);
+    const payload = readHandoffPayload(handoffs[0]!.id);
+    expect(payload['rewrittenIntent']).toBe('本地docker部署');
+    expect(payload['recommendedRole']).toBe('executor');
+    expect(String(payload['recommendedNextStep'])).not.toContain('旧任务线');
+    expect(payload['executionFastPath']).toBe(true);
+  }, 10_000);
+
+  it('原始意图未命中但改写结果收敛为执行操作时也标记 executionFastPath', async () => {
+    process.env['AI_API_BASE_URL'] = 'https://example.test/v1';
+    process.env['AI_API_KEY'] = 'sk-test';
+    process.env['AI_DEFAULT_MODEL'] = 'gpt-test';
+    llmCompletion.mockImplementation(async ({ prompt }: { prompt: string }) => {
+      if (prompt.includes('团队协作交互代理')) {
+        return '【改写结果】在测试环境执行 docker compose up 部署服务并验证结果\n【推荐角色】planner\n【下一步】派发执行';
+      }
+      return '【改写结果】创建一个任务看板\n【推荐角色】planner\n【下一步】拆解任务并派发执行';
+    });
+
+    const result = await orchestrator.orchestrateReceptionInput({
+      userId: USER_ID,
+      receptionSessionId: SESSION_ID,
+      userIntent: '部署到测试环境',
+      teamWorkspaceId: TEAM_WORKSPACE_ID,
+      persistUserMessage: false,
+      persistAckMessage: false,
+      autoRunInit: false,
+    });
+
+    expect(result.triggered).toBe(true);
+    const handoffs = listHandoffsFor(SESSION_ID);
+    expect(handoffs).toHaveLength(1);
+    const payload = readHandoffPayload(handoffs[0]!.id);
+    expect(payload['executionFastPath']).toBe(true);
   }, 10_000);
 
   it('直接执行型需求（本地 docker 部署）在 handoff payload 标记 executionFastPath', async () => {

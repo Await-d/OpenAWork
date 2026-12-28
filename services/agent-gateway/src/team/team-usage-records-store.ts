@@ -12,6 +12,7 @@
  */
 
 import { sqliteAll, sqliteRun, sqliteRunWithChanges } from '../infra/db.js';
+import { deleteRowsBeyondMostRecent } from '../infra/sqlite-retention.js';
 import { buildSqlitePlaceholders, chunkSqliteBindValues } from '../infra/sqlite-batch.js';
 import { isSqliteMalformedError } from '../infra/sqlite-error-utils.js';
 import { normalizeTokenCount } from '@openAwork/agent-core';
@@ -38,6 +39,74 @@ let usageRetentionOverride: number | null = null;
 let usagePruneCheckInterval = TEAM_USAGE_PRUNE_CHECK_INTERVAL;
 const usageInsertsSincePruneByUser = new Map<string, number>();
 let usageStoreDisabled = false;
+
+/**
+ * team_tool_call_records 的按用户有界裁剪。明细表按工具调用逐行增长，不能只依赖
+ * team_usage_records 的聚合裁剪，否则长期运行会持续占用磁盘并放大 /team/runtime 的
+ * 同步读取和 JS 聚合成本。默认与 usage 记录保持同量级；可用
+ * OPENAWORK_TEAM_TOOL_CALL_MAX_ROWS_PER_USER 覆盖，非正数 / NaN 关闭裁剪。
+ */
+const DEFAULT_TEAM_TOOL_CALL_MAX_ROWS_PER_USER = 20000;
+export const TEAM_TOOL_CALL_PRUNE_CHECK_INTERVAL = 200;
+
+let toolCallRetentionOverride: number | null = null;
+let toolCallPruneCheckInterval = TEAM_TOOL_CALL_PRUNE_CHECK_INTERVAL;
+const toolCallInsertsSincePruneByUser = new Map<string, number>();
+let toolCallStoreDisabled = false;
+
+function resolveToolCallRetention(): number {
+  if (toolCallRetentionOverride !== null) {
+    return toolCallRetentionOverride;
+  }
+  const raw = globalThis.process?.env['OPENAWORK_TEAM_TOOL_CALL_MAX_ROWS_PER_USER'];
+  if (raw === undefined || raw === null || raw.trim() === '') {
+    return DEFAULT_TEAM_TOOL_CALL_MAX_ROWS_PER_USER;
+  }
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return 0;
+  }
+  return Math.floor(parsed);
+}
+
+function pruneTeamToolCallRecords(userId: string, limit: number): void {
+  deleteRowsBeyondMostRecent({
+    table: 'team_tool_call_records',
+    idColumn: 'id',
+    limit,
+    scope: { column: 'user_id', value: userId },
+  });
+}
+
+function maybePruneTeamToolCallRecords(userId: string): void {
+  if (toolCallStoreDisabled) {
+    return;
+  }
+  const limit = resolveToolCallRetention();
+  if (limit <= 0) {
+    toolCallInsertsSincePruneByUser.delete(userId);
+    return;
+  }
+  const pending = (toolCallInsertsSincePruneByUser.get(userId) ?? 0) + 1;
+  if (pending < toolCallPruneCheckInterval) {
+    toolCallInsertsSincePruneByUser.set(userId, pending);
+    return;
+  }
+  toolCallInsertsSincePruneByUser.set(userId, 0);
+  try {
+    pruneTeamToolCallRecords(userId, limit);
+  } catch (error) {
+    if (isSqliteMalformedError(error)) {
+      toolCallStoreDisabled = true;
+      return;
+    }
+    logGatewayWarn(
+      `[team-usage-records-store] 裁剪 team_tool_call_records 失败（user=${userId}）：${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+  }
+}
 
 function resolveUsageRetention(): number {
   if (usageRetentionOverride !== null) {
@@ -115,6 +184,21 @@ export function __setTeamUsageRetentionForTesting(
 /** 测试用：清空摊销计数状态。 */
 export function __resetTeamUsagePruneStateForTesting(): void {
   usageInsertsSincePruneByUser.clear();
+  toolCallInsertsSincePruneByUser.clear();
+}
+
+/** 测试用：覆盖工具调用明细的每用户保留上限与检查间隔。 */
+export function __setTeamToolCallRetentionForTesting(
+  limit: number | null,
+  checkInterval?: number,
+): void {
+  toolCallRetentionOverride = limit;
+  toolCallPruneCheckInterval =
+    typeof checkInterval === 'number' && checkInterval > 0
+      ? Math.floor(checkInterval)
+      : TEAM_TOOL_CALL_PRUNE_CHECK_INTERVAL;
+  toolCallInsertsSincePruneByUser.clear();
+  toolCallStoreDisabled = false;
 }
 
 export interface TeamUsagePersistInput {
@@ -389,6 +473,7 @@ export function persistTeamToolCallRecord(input: TeamToolCallPersistInput): void
     ],
   );
   maybePruneTeamUsageRecords(input.userId);
+  maybePruneTeamToolCallRecords(input.userId);
 }
 
 /**

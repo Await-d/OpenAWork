@@ -355,3 +355,54 @@ describe('EditorBrowserWorkspace 浏览器入口', () => {
     expect(rule).toMatch(/min-width:\s*0/);
   });
 });
+
+describe('EditorBrowserWorkspace browserOnly（浏览器专用面板）', () => {
+  it('只渲染浏览器：不渲染代码编辑器与「代码 / 预览」切换条', () => {
+    renderWorkspace({
+      activeTab: 'browser',
+      browserOnly: true,
+      browserPreviewUrl: PREVIEW_URL,
+      onTabChange: vi.fn(),
+    });
+
+    expect(screen.queryByTestId('editor-browser-workspace-toolbar')).toBeNull();
+    expect(screen.queryByRole('button', { name: '代码' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '预览' })).toBeNull();
+    expect(screen.queryByTestId('file-editor-panel-mock')).toBeNull();
+
+    expect(screen.getAllByTestId('built-in-browser-mock')).toHaveLength(1);
+    expect(screen.getByTestId('built-in-browser-mock').getAttribute('data-hidden')).toBe('false');
+  });
+
+  it('无地址时展示开始页，提交地址后挂载浏览器且不出现代码视图', () => {
+    function Harness() {
+      const [url, setUrl] = useState<string | null>(null);
+      return (
+        <EditorBrowserWorkspace
+          activeTab="browser"
+          browserOnly
+          browserPreviewUrl={url}
+          fileEditor={createFileEditor()}
+          handleSaveFile={async () => undefined}
+          onBrowserPreviewUrlChange={setUrl}
+          saving={false}
+          workspacePath={WORKSPACE_PATH}
+        />
+      );
+    }
+
+    render(<Harness />);
+
+    expect(screen.queryByTestId('editor-browser-workspace-toolbar')).toBeNull();
+    expect(screen.queryByTestId('file-editor-panel-mock')).toBeNull();
+    expect(screen.getByTestId('editor-browser-empty-state')).not.toBeNull();
+
+    fireEvent.change(screen.getByLabelText('预览地址'), { target: { value: 'localhost:4173' } });
+    fireEvent.click(screen.getByRole('button', { name: '前往' }));
+
+    expect(screen.queryByTestId('file-editor-panel-mock')).toBeNull();
+    expect(screen.queryByRole('button', { name: '代码' })).toBeNull();
+    expect(screen.getAllByTestId('built-in-browser-mock')).toHaveLength(1);
+    expect(screen.getByTestId('built-in-browser-mock').getAttribute('data-hidden')).toBe('false');
+  });
+});

@@ -191,6 +191,59 @@ describe('createTeamClient.getRuntimeResult', () => {
       errorMessage: 'socket reset',
     });
   });
+
+  it('并发请求同一运行时快照时共享一个在途请求，完成后恢复重新拉取', async () => {
+    let resolveFetch: ((response: Response) => void) | undefined;
+    const fetchMock = vi.fn(
+      (_input: RequestInfo | URL) =>
+        new Promise<Response>((resolve) => {
+          resolveFetch = resolve;
+        }),
+    );
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+    const makeRuntime = (sessionCount: number) =>
+      ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          auditLogs: [],
+          clarifications: [],
+          handoffs: [],
+          members: [],
+          messages: [],
+          notifications: [],
+          runtimeTaskGroups: [],
+          sessionShares: [],
+          sessions: Array.from({ length: sessionCount }, (_, index) => ({
+            id: `s-${index}`,
+          })),
+          sharedSessions: [],
+          tasks: [],
+        }),
+      }) as unknown as Response;
+
+    const firstClient = createTeamClient('http://localhost:3000');
+    const secondClient = createTeamClient('http://localhost:3000');
+    const first = firstClient.getRuntimeResult('token-1', { teamWorkspaceId: 'tw-1' });
+    const second = secondClient.getRuntimeResult('token-1', { teamWorkspaceId: 'tw-1' });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    resolveFetch?.(makeRuntime(2));
+    const [firstResult, secondResult] = await Promise.all([first, second]);
+    expect(firstResult.ok).toBe(true);
+    expect(secondResult).toEqual(firstResult);
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(
+      'http://localhost:3000/team/runtime?teamWorkspaceId=tw-1',
+    );
+
+    // 在途请求完成后必须释放去重条目：下一次调用重新请求网关拿最新快照。
+    const third = firstClient.getRuntimeResult('token-1', { teamWorkspaceId: 'tw-1' });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    resolveFetch?.(makeRuntime(3));
+    const thirdResult = await third;
+    expect(thirdResult.ok).toBe(true);
+    expect(thirdResult.runtime?.sessions).toHaveLength(3);
+  });
 });
 
 describe('createTeamClient runtime alert control actions', () => {

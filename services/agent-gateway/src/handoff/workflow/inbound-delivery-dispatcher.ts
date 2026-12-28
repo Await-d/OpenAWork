@@ -7,6 +7,7 @@ import { getAnyInFlightStreamRequestForSession } from '../../routes/stream-cance
 import { logGatewayWarn } from '../../infra/gateway-logger.js';
 import { reconcileSessionStateStatus } from '../../session/session-runtime-state.js';
 import { orchestrateReceptionInput } from '../runner/reception-orchestrator.js';
+import { listReceptionSessionsWithActiveTeamWork } from '../runner/reception-round-guards.js';
 
 const LEASE_MS = 60_000;
 const MAX_ATTEMPTS = 5;
@@ -161,6 +162,15 @@ export async function dispatchInboundDeliveries(
     }
   }
 
+  const hasDeferredRow =
+    (sqliteGet<{ c: number }>(
+      `SELECT COUNT(*) AS c FROM team_inbound_outbox WHERE state = 'deferred' LIMIT 1`,
+    )?.c ?? 0) > 0;
+  const activeReceptionSessionIds = hasDeferredRow ? listReceptionSessionsWithActiveTeamWork() : [];
+  const deferredActiveGuard =
+    activeReceptionSessionIds.length > 0
+      ? `AND (o.state <> 'deferred' OR i.to_session_id NOT IN (${activeReceptionSessionIds.map(() => '?').join(', ')}))`
+      : '';
   const rows = sqliteAll<DeliveryRow>(
     `SELECT o.*, i.user_id, i.to_session_id, i.payload_json, s.state_status, s.metadata_json
     FROM team_inbound_outbox o JOIN session_inbound_messages i ON i.id = o.inbound_id
@@ -177,16 +187,12 @@ export async function dispatchInboundDeliveries(
         AND NOT EXISTS (SELECT 1 FROM session_inbound_messages control WHERE control.to_session_id = i.to_session_id AND control.state = 'pending' AND control.message_type IN ('cancel_signal','pause_signal','resume_signal'))))
       -- 主对话是同步前台：普通 pending 输入不受后台 handoff 阻塞，是否真的能
       -- 分流由 reception-orchestrator 决定（只读问题即时回答；工作意图转 deferred）。
-      -- deferred 项只在当前 reception 已无活跃 handoff 时重新投递。
-      AND (o.state <> 'deferred' OR NOT EXISTS (
-        SELECT 1 FROM handoff_records h
-        WHERE h.from_session_id = i.to_session_id
-          AND h.state IN ('pending','claimed','running')
-      ))
+      -- deferred 项只在当前 reception 的整棵团队子树已无活跃 handoff 时重新投递。
+      ${deferredActiveGuard}
       AND NOT EXISTS (SELECT 1 FROM team_inbound_outbox previous JOIN session_inbound_messages pi ON pi.id = previous.inbound_id
         WHERE pi.to_session_id = i.to_session_id AND previous.state IN ('pending','processing') AND pi.rowid < i.rowid)
     ORDER BY o.available_at_ms, i.rowid LIMIT 16`,
-    [now, now, now, input.sessionId ?? null, input.sessionId ?? null],
+    [now, now, now, input.sessionId ?? null, input.sessionId ?? null, ...activeReceptionSessionIds],
   );
   const started: Promise<void>[] = [];
   for (const row of rows) {

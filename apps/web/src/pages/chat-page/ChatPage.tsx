@@ -2566,8 +2566,13 @@ export default function ChatPage() {
   const dockOwnsWorkspacePanels = isFusionLayout && !isMobileViewport;
 
   // 浏览器宿主面由「谁可见」派生（见 hook 注释）：提升 / 分屏态归主内容区，
-  // 否则归停靠面板。面板 pane 常驻挂载，因此互斥不能依赖挂载 / 卸载副作用。
-  useFusionWorkspaceBrowserSurface({ enabled: dockOwnsWorkspacePanels, editorMode });
+  // 否则归停靠面板。面板 pane 常驻挂载，因此互斥不能依赖挂载 / 卸载副作用；
+  // 页面失活（CachedRouteOutlet 缓存）时必须归还 'editor'，否则切到 Team 后
+  // 残留的 'dock' 会让团队页浏览器实例永远拿不到宿主面。
+  useFusionWorkspaceBrowserSurface({
+    enabled: dockOwnsWorkspacePanels && pageActivation,
+    editorMode,
+  });
 
   const openWorkspacePanelTab = (tab: 'code' | 'preview') => {
     setSidePanelActiveTab(tab);

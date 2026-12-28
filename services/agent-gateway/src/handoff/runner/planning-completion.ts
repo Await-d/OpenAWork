@@ -105,11 +105,8 @@ export async function requestPlanningCompletion(
 ): Promise<string> {
   const budgets = PLANNING_OUTPUT_TOKEN_BUDGETS;
   const floor = options.minMaxOutputTokens ?? 0;
-  const startIndex = Math.max(
-    0,
-    budgets.findIndex((budget) => budget >= floor),
-  );
-  const effectiveStartIndex = startIndex === -1 ? budgets.length - 1 : startIndex;
+  const foundIndex = budgets.findIndex((budget) => budget >= floor);
+  const effectiveStartIndex = foundIndex === -1 ? budgets.length - 1 : foundIndex;
   const timeoutMs = input.timeoutMs ?? resolvePlanningLlmTimeoutMs();
   for (let index = effectiveStartIndex; index < budgets.length; index += 1) {
     const maxOutputTokens = budgets[index]!;
@@ -129,11 +126,14 @@ export async function requestPlanningCompletion(
       }
       if (!(error instanceof WorkflowOutputError)) throw error;
       if (index === budgets.length - 1) {
-        throw new PlanningFailure(`${error.message}；模型未交付完整正文`, 'recoverable');
+        throw new PlanningFailure(
+          `模型输出被截断（finishReason=${error.finishReason}，outputTokens=${error.outputTokens}），达到最大输出预算 ${maxOutputTokens} 仍无法交付完整正文`,
+          'recoverable',
+        );
       }
       const nextBudget = budgets[index + 1]!;
       logGatewayWarn(`[planning] ${error.message}；将输出预算提高到 ${nextBudget} 后重试一次`);
     }
   }
-  throw new PlanningFailure('规划输出预算耗尽');
+  throw new PlanningFailure('规划输出预算耗尽', 'recoverable');
 }

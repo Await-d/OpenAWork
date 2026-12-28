@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { CommandDescriptor } from '@openAwork/shared';
-import { createBotsClient, type BotView } from '@openAwork/web-client';
+import { createBotsClient, type BotView, type SSHConnectionEntry } from '@openAwork/web-client';
 import type { ComposerWorkspaceCatalog } from '../../../../hooks/chat/useComposerWorkspaceCatalog.js';
 import {
   buildMentionItemsFromSearch,
@@ -13,6 +13,8 @@ import { useAuthStore } from '../../../../stores/auth/auth.js';
 import { logger } from '../../../../utils/log/logger.js';
 import { buildBotMentionItems } from './bot-mention-items.js';
 import { buildComposerSlashItems } from './composer-slash-items.js';
+import { buildSshCategoryMentionItem, buildSshMentionItems } from './ssh-mention-items.js';
+import { getCachedSshConnections, loadSshConnections } from './ssh-connections-cache.js';
 import { requestStartDispatch } from '../../../../utils/session/dispatch-events.js';
 
 export interface ComposerMenuItemsDeps {
@@ -39,6 +41,9 @@ export function useComposerMenuItems(deps: ComposerMenuItemsDeps): ComposerMenuI
   const gatewayUrl = useAuthStore((state) => state.gatewayUrl);
   const mentionMenuOpen = composerMenu?.type === 'mention';
   const [mentionBots, setMentionBots] = useState<BotView[]>([]);
+  const [mentionSshConnections, setMentionSshConnections] = useState<SSHConnectionEntry[]>(
+    () => getCachedSshConnections(gatewayUrl) ?? [],
+  );
 
   const slashCommandCatalog = useMemo<SlashCommandItem[]>(() => {
     const allItems = buildComposerSlashItems({
@@ -154,14 +159,44 @@ export function useComposerMenuItems(deps: ComposerMenuItemsDeps): ComposerMenuI
     };
   }, [gatewayUrl, mentionMenuOpen, token]);
 
+  // `@` 菜单打开时按需拉取当前用户的 SSH 连接配置：连接配置与 Bot / 文件候选
+  // 并列展示。走短时缓存 + 在途合并，反复开关菜单不再重复请求；拉取失败只记日志
+  // 并保持其余提及可用，不阻断输入。
+  useEffect(() => {
+    if (!token) {
+      setMentionSshConnections([]);
+      return;
+    }
+    if (!mentionMenuOpen) {
+      return;
+    }
+    let cancelled = false;
+    void loadSshConnections(gatewayUrl, token)
+      .then((connections) => {
+        if (cancelled) return;
+        setMentionSshConnections(connections);
+      })
+      .catch((error: unknown) => {
+        if (cancelled) return;
+        logger.warn('读取 @ 提及 SSH 连接候选失败', error);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [gatewayUrl, mentionMenuOpen, token]);
+
   const mentionItems = useMemo<MentionItem[]>(() => {
     if (!composerMenu || composerMenu.type !== 'mention') {
       return [];
     }
+    const sshCategoryItem = buildSshCategoryMentionItem(mentionSshConnections, composerMenu.query);
     const botItems = buildBotMentionItems(mentionBots, composerMenu.query);
+    const sshItems = buildSshMentionItems(mentionSshConnections, composerMenu.query);
     const fileItems = buildMentionItemsFromSearch(mentionSearch);
-    return [...botItems, ...fileItems];
-  }, [composerMenu, mentionBots, mentionSearch]);
+    // 顺序必须与 `groupMentionItems` 的分组顺序一致（SSH 配置 → Bot → 目录 → 文件），
+    // 否则键盘导航 / 悬浮高亮的下标会与视觉顺序错位。
+    return [...(sshCategoryItem ? [sshCategoryItem] : sshItems), ...botItems, ...fileItems];
+  }, [composerMenu, mentionBots, mentionSshConnections, mentionSearch]);
 
   return { slashCommandItems, slashCommandCatalog, mentionItems };
 }

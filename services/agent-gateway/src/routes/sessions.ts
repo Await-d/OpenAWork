@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
 import { withTaskGraphMutex } from '../task/task-graph-mutex.js';
 import { makeOrderedMessageId } from '../infra/ordered-id.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
@@ -70,7 +71,7 @@ import { registerSessionComposerQueueRoutes } from './session-composer-queue.js'
 import { buildSessionTaskProjection, type SessionTaskResponse } from './session-task-projection.js';
 import { resolveTaskGraphProjectRoot } from '../task/task-graph-root.js';
 import {
-  slimMessagesForRecovery,
+  slimMessagesForRecoveryCooperative,
   toPublicSessionResponse,
   validateImportedMessagesPayload,
 } from './session-route-helpers.js';
@@ -168,6 +169,7 @@ import {
 } from '../session/session-runtime-state.js';
 import {
   listSessionMessagesV2,
+  listSessionMessagesV2Cooperative,
   readSessionMessagesWithRuntimeSplit,
   v2ToV1Message,
 } from '../message/message-v2-adapter.js';
@@ -991,6 +993,19 @@ function resolveExistingSessionColumns(): Set<string> {
   return cachedExistingSessionColumns;
 }
 
+let cachedExistingSessionIndexes: Set<string> | null = null;
+
+function resolveExistingSessionIndexes(): Set<string> {
+  if (cachedExistingSessionIndexes === null) {
+    cachedExistingSessionIndexes = new Set(
+      sqliteAll<{ name: string }>(
+        "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'sessions'",
+      ).map((row) => row.name),
+    );
+  }
+  return cachedExistingSessionIndexes;
+}
+
 function buildSafeSessionColumns(
   baseColumns: string[],
   optionalColumns: string[],
@@ -1037,57 +1052,131 @@ function collectAncestorSessionIds(
   return collectedSessionIds;
 }
 
+/**
+ * 读取会话树（根 + 子孙，可选祖先链）。
+ *
+ * 旧实现用 `WITH RECURSIVE ... JOIN ... ON (team_parent_session_id = tree.id OR
+ * json_extract(metadata_json, '$.parentSessionId') = tree.id)`：`OR` 谓词让 SQLite
+ * 无法用两条父链各自的索引做递归查找，退化成每一步都扫该用户全部会话；祖先 CTE
+ * 还会把「用户全部会话 × 祖先树」做交叉连接。实测 154 个会话的库上单条语句 186ms，
+ * 且全程阻塞同步事件循环。
+ *
+ * 改为按层 BFS：每层按父 id 分别走
+ *   - `idx_sessions_metadata_parent(user_id, CASE WHEN json_valid(...) THEN json_extract(...) END)`
+ *   - `idx_sessions_team_parent(team_parent_session_id)`（`INDEXED BY` 强制走部分索引，
+ *     否则无统计信息时 planner 会选 user_id 前导索引扫全用户会话）
+ * 两条索引点查子行；祖先链按主键点查父行。`CASE WHEN json_valid(...)` 必须与索引
+ * 表达式逐字一致，写成 `json_valid(...) = 1 AND json_extract(...)` 无法命中表达式索引。
+ */
+type SessionTreeRow = SessionRow & { _rowid?: number };
+
 function listSessionTreeRows(input: {
   includeAncestors?: boolean;
   rootSessionId: string;
   userId: string;
 }): SessionRow[] {
   const safeSessionCols = buildSafeSessionSelectColumns({ includeMessages: false });
-  // 复用进程内缓存的列集合：/recovery 会被 1s / 2.5s 轮询，这里有 PRAGMA 就等于
-  // 每拍多一次 schema 查询（buildSafeSessionSelectColumns 早已缓存同一份结果）。
+  // 带 `rowid` 仅用于同 `updated_at` 时的稳定排序：旧 SQL 走
+  // `idx_sessions_user_updated(user_id, updated_at)`，同一时间戳按索引内的 rowid 升序返回。
+  const treeCols = `${safeSessionCols}, rowid AS _rowid`;
+  // 复用进程内缓存的列/索引集合：/recovery 会被 1s / 2.5s 轮询，这里查 PRAGMA 就等于
+  // 每拍多一次 schema 查询。
   const hasTeamParentColumn = resolveExistingSessionColumns().has('team_parent_session_id');
-  const parentPredicates = [
-    ...(hasTeamParentColumn ? ['s.team_parent_session_id = tree.id'] : []),
-    "(json_valid(s.metadata_json) = 1 AND json_extract(s.metadata_json, '$.parentSessionId') = tree.id)",
-  ];
-  const ancestorPredicates = [
-    ...(hasTeamParentColumn ? ['child.team_parent_session_id = parent.id'] : []),
-    "(json_valid(child.metadata_json) = 1 AND json_extract(child.metadata_json, '$.parentSessionId') = parent.id)",
-  ];
-  const query = input.includeAncestors
-    ? `WITH RECURSIVE descendants(id) AS (
-         SELECT ?
-         UNION
-         SELECT s.id FROM sessions s
-         JOIN descendants tree ON ${parentPredicates.join(' OR ')}
-         WHERE s.user_id = ?
-       ), ancestors(id) AS (
-         SELECT ?
-         UNION
-         SELECT parent.id FROM sessions parent
-         JOIN sessions child ON child.user_id = parent.user_id
-         JOIN ancestors tree ON tree.id = child.id
-         WHERE parent.user_id = ? AND (${ancestorPredicates.join(' OR ')})
-       )
-       SELECT ${safeSessionCols} FROM sessions
-       WHERE user_id = ? AND id IN (SELECT id FROM descendants UNION SELECT id FROM ancestors)
-       ORDER BY updated_at DESC`
-    : `WITH RECURSIVE session_tree(id) AS (
-         SELECT ?
-         UNION
-         SELECT s.id FROM sessions s
-         JOIN session_tree tree ON ${parentPredicates.join(' OR ')}
-         WHERE s.user_id = ?
-       )
-       SELECT ${safeSessionCols} FROM sessions
-       WHERE user_id = ? AND id IN (SELECT id FROM session_tree)
-       ORDER BY updated_at DESC`;
-  return sqliteAll<SessionRow>(
-    query,
-    input.includeAncestors
-      ? [input.rootSessionId, input.userId, input.rootSessionId, input.userId, input.userId]
-      : [input.rootSessionId, input.userId, input.userId],
+  const relations: Array<'metadata' | 'team'> = hasTeamParentColumn
+    ? ['metadata', 'team']
+    : ['metadata'];
+  const teamIndexHint =
+    hasTeamParentColumn && resolveExistingSessionIndexes().has('idx_sessions_team_parent')
+      ? ' INDEXED BY idx_sessions_team_parent'
+      : '';
+
+  const rowsById = new Map<string, SessionTreeRow>();
+  const root = sqliteGet<SessionTreeRow>(
+    `SELECT ${treeCols} FROM sessions WHERE id = ? AND user_id = ? LIMIT 1`,
+    [input.rootSessionId, input.userId],
   );
+  if (root) {
+    rowsById.set(root.id, root);
+  }
+
+  const buildChildQuery = (relation: 'metadata' | 'team', parentCount: number): string => {
+    const placeholders = buildSqlitePlaceholders(parentCount, ', ');
+    if (relation === 'team') {
+      return `SELECT ${treeCols} FROM sessions${teamIndexHint}
+              WHERE user_id = ? AND team_parent_session_id IN (${placeholders})`;
+    }
+    return `SELECT ${treeCols} FROM sessions
+            WHERE user_id = ? AND (CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.parentSessionId') END) IN (${placeholders})`;
+  };
+
+  const visited = new Set<string>([input.rootSessionId]);
+  let frontier: string[] = [input.rootSessionId];
+  while (frontier.length > 0) {
+    const next: string[] = [];
+    for (const parentIds of chunkSqliteBindValues(frontier, 1)) {
+      for (const relation of relations) {
+        const children = sqliteAll<SessionTreeRow>(buildChildQuery(relation, parentIds.length), [
+          input.userId,
+          ...parentIds,
+        ]);
+        for (const child of children) {
+          if (visited.has(child.id)) continue;
+          visited.add(child.id);
+          rowsById.set(child.id, child);
+          next.push(child.id);
+        }
+      }
+    }
+    frontier = next;
+  }
+
+  if (input.includeAncestors && root) {
+    let upFrontier: SessionTreeRow[] = [root];
+    const ancestorVisited = new Set<string>([root.id]);
+    while (upFrontier.length > 0) {
+      const parentIds = new Set<string>();
+      for (const child of upFrontier) {
+        for (const parentId of getSessionParentIds(child)) {
+          if (!ancestorVisited.has(parentId)) {
+            parentIds.add(parentId);
+          }
+        }
+      }
+      if (parentIds.size === 0) break;
+      const next: SessionTreeRow[] = [];
+      for (const batchIds of chunkSqliteBindValues([...parentIds], 1)) {
+        const placeholders = buildSqlitePlaceholders(batchIds.length, ', ');
+        const parents = sqliteAll<SessionTreeRow>(
+          `SELECT ${treeCols} FROM sessions WHERE user_id = ? AND id IN (${placeholders})`,
+          [input.userId, ...batchIds],
+        );
+        for (const parent of parents) {
+          if (ancestorVisited.has(parent.id)) continue;
+          ancestorVisited.add(parent.id);
+          if (!rowsById.has(parent.id)) {
+            rowsById.set(parent.id, parent);
+          }
+          // 即使该祖先同时也是后代（异常环/共享父节点），也要继续向上追溯它的父链。
+          next.push(parent);
+        }
+      }
+      upFrontier = next;
+    }
+  }
+
+  return [...rowsById.values()]
+    .sort((left, right) => {
+      const leftUpdated = typeof left.updated_at === 'string' ? left.updated_at : null;
+      const rightUpdated = typeof right.updated_at === 'string' ? right.updated_at : null;
+      if (leftUpdated !== rightUpdated) {
+        // 与 SQLite `ORDER BY updated_at DESC` 一致：NULL 排在最后。
+        if (leftUpdated === null) return 1;
+        if (rightUpdated === null) return -1;
+        return leftUpdated < rightUpdated ? 1 : -1;
+      }
+      return (left._rowid ?? 0) - (right._rowid ?? 0);
+    })
+    .map(({ _rowid: _ignored, ...row }) => row);
 }
 
 function getSessionParentIds(session: SessionRow): string[] {
@@ -1140,9 +1229,18 @@ function loadSessionDeletionRows(rootSessionId: string, userId: string): Session
  * 不牵连会话预览。真正需要任务数据的**写操作**走 `findVisibleTaskEntry`，
  * 那里仍以 `ApiError.badRequest` 明确拒绝。
  */
-async function loadTaskGraphForRead(
-  graphSessionId: string,
-): Promise<Awaited<ReturnType<AgentTaskManagerImpl['loadOrCreate']>> | null> {
+type SessionTaskGraph = Awaited<ReturnType<AgentTaskManagerImpl['loadOrCreate']>>;
+
+/**
+ * 同一请求内共享的任务图加载缓存（按 graph sessionId 去重）。
+ *
+ * 团队运行时会为每个会话构建一次任务投影，而每次投影都会读取该工作区下
+ * 全部会话的任务图；不共享缓存时 130 个会话就是 130×130 次文件读取 + JSON 解析。
+ * 缓存的是 Promise，并发调用也只触发一次加载。
+ */
+export type SessionTaskGraphCache = Map<string, Promise<SessionTaskGraph | null>>;
+
+async function loadTaskGraphForRead(graphSessionId: string): Promise<SessionTaskGraph | null> {
   try {
     return await taskManager.loadOrCreate(
       resolveTaskGraphProjectRoot(graphSessionId),
@@ -1192,6 +1290,7 @@ export async function buildMergedSessionTaskProjection(input: {
   includedSessionIds: ReadonlySet<string>;
   sessions: ReadonlyArray<SessionRow>;
   sessionId: string;
+  graphCache?: SessionTaskGraphCache;
 }): Promise<{ tasks: SessionTaskResponse[]; updatedAt: number }> {
   const sessionsById = new Map(input.sessions.map((session) => [session.id, session]));
   const visibleSessionIds = new Set<string>([
@@ -1217,9 +1316,23 @@ export async function buildMergedSessionTaskProjection(input: {
     graphSessionIds.add(sessionId);
   });
 
+  const loadGraph = (graphSessionId: string): Promise<SessionTaskGraph | null> => {
+    const cache = input.graphCache;
+    if (!cache) {
+      return loadTaskGraphForRead(graphSessionId);
+    }
+    const cached = cache.get(graphSessionId);
+    if (cached) {
+      return cached;
+    }
+    const pending = loadTaskGraphForRead(graphSessionId);
+    cache.set(graphSessionId, pending);
+    return pending;
+  };
+
   const loadedGraphs = await Promise.all(
     Array.from(graphSessionIds).map(async (graphSessionId) => ({
-      graph: await loadTaskGraphForRead(graphSessionId),
+      graph: await loadGraph(graphSessionId),
       graphSessionId,
     })),
   );
@@ -1229,7 +1342,7 @@ export async function buildMergedSessionTaskProjection(input: {
     (
       entry,
     ): entry is {
-      graph: Awaited<ReturnType<AgentTaskManagerImpl['loadOrCreate']>>;
+      graph: SessionTaskGraph;
       graphSessionId: string;
     } => entry.graph !== null,
   );
@@ -1681,9 +1794,12 @@ async function buildSessionRecoveryReadModel(input: {
   const descendantSessionIds = [...collectDescendantSessionIds(sessions, sessionId)].filter(
     (candidateSessionId) => candidateSessionId !== sessionId,
   );
+  const sessionsByIdForChildren = new Map(
+    sessions.map((session) => [session.id, session] as const),
+  );
   const childRows = await reconcileSessionRuntimeRowsForResponse(
     descendantSessionIds
-      .map((childSessionId) => sessions.find((session) => session.id === childSessionId) ?? null)
+      .map((childSessionId) => sessionsByIdForChildren.get(childSessionId) ?? null)
       .filter((session): session is SessionRow => session !== null),
     input.userId,
     { releaseStaleDeciding: false },
@@ -1705,31 +1821,39 @@ async function buildSessionRecoveryReadModel(input: {
       : typeof input.messageLimit === 'number' && input.messageLimit > 0
         ? input.messageLimit
         : undefined;
+  // 子会话预览的绝对条数上限（完整转录走 `GET /sessions/:id`）。`turnLimit` 只数
+  // user 消息：工具型子会话常年只有 1~5 条 user 消息却挂着上百条 tool 消息，turns
+  // 不足时 `listMessagesByTurnLimit` 会退化成整段历史（实测 87 个子会话里 73 个命中，
+  // 单轮响应要读完 ~1.5 万条消息 / ~292MB parts 后 slim，导致 `/recovery` 单次
+  // 1.6–2.4s 同步阻塞）。20 条覆盖卡片折叠/展开需要的最新上下文，把读取量压到
+  // ~22MB 并显著降低 JSON 解析 + slim + 序列化成本。
+  const TEAM_RECOVERY_CHILD_MAX_MESSAGES = 20;
+  const childMessageLimit =
+    typeof childTurnLimit === 'number' && childTurnLimit > 0
+      ? TEAM_RECOVERY_CHILD_MAX_MESSAGES
+      : undefined;
   // 条数一次批量取（`GROUP BY`），不要在每个子会话里各跑一次 COUNT：会话树上几十个
   // 子会话时那是几十次索引扫描，而它只为给 UI 显示「N 条消息」。
   const childMessageCounts = countMessagesBySessionIds({
     sessionIds: childRows.map((session) => session.id),
     userId: input.userId,
   });
-  const children = childRows.map((session) => ({
-    ...toPublicSessionResponse(
-      {
-        ...session,
-        parentSessionId: readRuntimeSessionParentSessionId(session),
-        metadata_json: sanitizeSessionMetadataJson(session.metadata_json),
-      },
+  const children: Array<ReturnType<typeof toPublicSessionResponse>> = [];
+  for (const session of childRows) {
+    const childMessages =
       childTurnLimit === 0
         ? []
-        : slimMessagesForRecovery(
+        : await slimMessagesForRecoveryCooperative(
             filterVisibleSessionMessages(
               mergeRuntimeSafeSessionMessages({
                 // 子会话消息同样跟随 turnLimit：`/recovery` 只把子会话当预览，
                 // 未加限时每个子会话都要全量读消息（N 个子会话 × 全历史），大任务树
                 // 上会成为同步阻塞。需要子会话完整转录的入口走 `/sessions/:id`。
-                legacyMessages: listSessionMessagesV2({
+                legacyMessages: await listSessionMessagesV2Cooperative({
                   sessionId: session.id,
                   userId: input.userId,
                   turnLimit: childTurnLimit,
+                  ...(childMessageLimit !== undefined ? { maxMessages: childMessageLimit } : {}),
                 }),
                 // runtime 集恒为 legacy 的同窗子集(二者读同一张 message_v2,仅多一道
                 // `isRuntimeSafeV2Message` 过滤),而 merge 又以 legacy 优先 —— 它不贡献任何
@@ -1742,12 +1866,23 @@ async function buildSessionRecoveryReadModel(input: {
             // 拿到几 MB 未裁剪的工具输出。`slim:false`（要把历史写回存储的调用方）时
             // 子会话同样保持完整。
             input.slim !== false,
-          ),
-    ),
-    // 子会话消息被裁到 0 条时，UI 仍要显示「N 条消息」——`messages.length` 那时恒为 0，
-    // 所以条数单独由一次 `COUNT(*)`（走 `idx_message_v2_session_user_time`）给出。
-    messageCount: childMessageCounts.get(session.id) ?? 0,
-  }));
+          );
+    children.push({
+      ...toPublicSessionResponse(
+        {
+          ...session,
+          parentSessionId: readRuntimeSessionParentSessionId(session),
+          metadata_json: sanitizeSessionMetadataJson(session.metadata_json),
+        },
+        childMessages,
+      ),
+      // 子会话消息被裁到 0 条时，UI 仍要显示「N 条消息」——`messages.length` 那时恒为 0，
+      // 所以条数单独由一次 `COUNT(*)`（走 `idx_message_v2_session_user_time`）给出。
+      messageCount: childMessageCounts.get(session.id) ?? 0,
+    });
+    // 每个子会话（读 part + 转换 + 瘦身）之后让出事件循环，避免整棵树串成一次长阻塞。
+    await yieldToEventLoop();
+  }
 
   const relevantSessionIds = [sessionId, ...children.map((child) => child.id)];
 
@@ -1796,7 +1931,7 @@ async function buildSessionRecoveryReadModel(input: {
   const hasTurnLimit = typeof input.messageLimit === 'number' && input.messageLimit > 0;
   const allVisibleMessages = filterVisibleSessionMessages(
     mergeRuntimeSafeSessionMessages({
-      legacyMessages: listSessionMessagesV2({
+      legacyMessages: await listSessionMessagesV2Cooperative({
         sessionId,
         userId: input.userId,
         turnLimit: hasTurnLimit ? input.messageLimit : undefined,
@@ -1888,7 +2023,10 @@ async function buildSessionRecoveryReadModel(input: {
   // 瘦身默认生效，与 `messageLimit` 解耦（见 `slimMessagesForRecovery` 注释）：
   // 是否瘦身不该取决于调用方顺手传了哪个参数。确需完整输出（要把历史写回存储的
   // 入口）显式传 `slim: false`；完整转录的正规通道是 `GET /sessions/:id`。
-  const slimmedMessages = slimMessagesForRecovery(allVisibleMessages, input.slim !== false);
+  const slimmedMessages = await slimMessagesForRecoveryCooperative(
+    allVisibleMessages,
+    input.slim !== false,
+  );
 
   const sessionResponse = toPublicSessionResponse(
     {

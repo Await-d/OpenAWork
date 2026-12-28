@@ -1,4 +1,5 @@
 import { useEffect } from 'react';
+import { usePageActivation } from '../../../components/common/routing/CachedRouteOutlet.js';
 import { BuiltInBrowser } from '../../../components/chat/misc/BuiltInBrowser.js';
 import { BrowserPreviewStartPage } from '../../../components/chat/misc/browser/BrowserPreviewStartPage.js';
 import { requestBrowserOpen } from '../../../components/chat/misc/browser/browser-open-request.js';
@@ -37,13 +38,17 @@ export function FusionBrowserTab({
   const setBrowserPreviewUrlForSession = useUIStateStore((s) => s.setBrowserPreviewUrlForSession);
   const browserPreviewSurface = useUIStateStore((s) => s.browserPreviewSurface);
   const setBrowserPreviewSurface = useUIStateStore((s) => s.setBrowserPreviewSurface);
+  const pageActive = usePageActivation();
 
   useEffect(() => {
+    // 非活动缓存页不占用浏览器宿主面：Chat 被 CachedRouteOutlet 缓存时组件不卸载，
+    // 若仍持有 'dock'，切到 Team 后团队页浏览器实例会拿不到宿主面。
+    if (!pageActive) return;
     setBrowserPreviewSurface('dock');
     return () => {
       setBrowserPreviewSurface('editor');
     };
-  }, [setBrowserPreviewSurface]);
+  }, [pageActive, setBrowserPreviewSurface]);
 
   const browserPreviewUrl = browserPreviewUrlBySession[browserScopeKey] ?? null;
   const ownsBrowserSurface = browserPreviewSurface === 'dock';

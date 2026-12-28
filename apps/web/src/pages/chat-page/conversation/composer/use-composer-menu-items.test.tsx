@@ -1,11 +1,12 @@
 // @vitest-environment jsdom
 import { cleanup, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { BotView } from '@openAwork/web-client';
+import type { BotView, SSHConnectionEntry } from '@openAwork/web-client';
 import type { CommandDescriptor } from '@openAwork/shared';
 import { useAuthStore } from '../../../../stores/auth/auth.js';
 import { buildBotMentionItems } from './bot-mention-items.js';
 import { useComposerMenuItems } from './use-composer-menu-items.js';
+import { invalidateSshConnectionsCache } from './ssh-connections-cache.js';
 
 const originalFetch = globalThis.fetch;
 
@@ -36,6 +37,34 @@ function makeResponse(payload: unknown, status = 200): Response {
   } as unknown as Response;
 }
 
+function makeSshConnection(overrides: Partial<SSHConnectionEntry> = {}): SSHConnectionEntry {
+  return {
+    id: 'conn-1',
+    name: '生产服务器',
+    host: 'prod.example.com',
+    port: 22,
+    username: 'deploy',
+    status: 'connected',
+    ...overrides,
+  };
+}
+
+function mockGatewayFetch(payload: { bots?: BotView[]; connections?: SSHConnectionEntry[] }) {
+  const requests: Array<{ url: string; init?: RequestInit }> = [];
+  globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    requests.push({ url, ...(init ? { init } : {}) });
+    return Promise.resolve(
+      makeResponse(
+        url.includes('/ssh/connections')
+          ? { connections: payload.connections ?? [] }
+          : { ok: true, bots: payload.bots ?? [] },
+      ),
+    );
+  }) as typeof fetch;
+  return requests;
+}
+
 const EMPTY_CATALOG = {
   agents: [],
   agentTools: [],
@@ -53,6 +82,7 @@ const MENTION_MENU = {
 
 afterEach(() => {
   cleanup();
+  invalidateSshConnectionsCache();
   globalThis.fetch = originalFetch;
   useAuthStore.setState({ accessToken: null });
   vi.restoreAllMocks();
@@ -87,16 +117,9 @@ describe('buildBotMentionItems', () => {
   });
 });
 
-describe('useComposerMenuItems @ 提及 Bot 候选', () => {
+describe('useComposerMenuItems @ 提及候选', () => {
   it('@ 菜单打开时拉取当前用户 Bot，并与文件候选并列展示', async () => {
-    const requests: Array<{ url: string; init?: RequestInit }> = [];
-    globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-      requests.push({ url, ...(init ? { init } : {}) });
-      return Promise.resolve(
-        makeResponse({ ok: true, bots: [makeBot({ id: 'bot-1', name: '值班助手' })] }),
-      );
-    }) as typeof fetch;
+    const requests = mockGatewayFetch({ bots: [makeBot({ id: 'bot-1', name: '值班助手' })] });
     useAuthStore.setState({
       accessToken: 'token-1',
       gatewayUrl: 'http://gateway.test',
@@ -121,8 +144,10 @@ describe('useComposerMenuItems @ 提及 Bot 候选', () => {
       'src/a.ts',
     ]);
     expect(result.current.mentionItems[0]?.insertText).toBe('@值班助手 ');
-    expect(requests).toHaveLength(1);
-    expect(requests[0]?.url).toBe('http://gateway.test/bots');
+    expect(requests.map((request) => request.url)).toEqual([
+      'http://gateway.test/bots',
+      'http://gateway.test/ssh/connections',
+    ]);
     expect(requests[0]?.init?.headers).toMatchObject({ Authorization: 'Bearer token-1' });
   });
 
@@ -168,6 +193,158 @@ describe('useComposerMenuItems @ 提及 Bot 候选', () => {
       expect(fetchSpy).toHaveBeenCalled();
     });
     expect(result.current.mentionItems.map((item) => item.id)).toEqual(['dir:src', 'src/a.ts']);
+  });
+
+  it('@ 菜单打开时拉取 SSH 连接配置：空查询展示 SSH 分类入口，下钻后列出连接', async () => {
+    const requests = mockGatewayFetch({
+      bots: [makeBot({ id: 'bot-1', name: '值班助手' })],
+      connections: [makeSshConnection()],
+    });
+    useAuthStore.setState({
+      accessToken: 'token-1',
+      gatewayUrl: 'http://gateway.test',
+    });
+
+    const { result, rerender } = renderHook(
+      ({ query }) =>
+        useComposerMenuItems({
+          composerMenu: { ...MENTION_MENU, query },
+          composerCommandDescriptors: [],
+          composerWorkspaceCatalog: EMPTY_CATALOG,
+          mentionSearch: { files: ['src/a.ts'], directories: ['src'] },
+        }),
+      { initialProps: { query: '' } },
+    );
+
+    await waitFor(() => {
+      expect(result.current.mentionItems.some((item) => item.id === 'ssh-category')).toBe(true);
+    });
+
+    expect(result.current.mentionItems.map((item) => item.id)).toEqual([
+      'ssh-category',
+      'bot:bot-1',
+      'dir:src',
+      'src/a.ts',
+    ]);
+    expect(result.current.mentionItems[0]).toMatchObject({
+      source: 'ssh-category',
+      insertText: '@ssh:',
+      keepsMenuOpen: true,
+    });
+
+    rerender({ query: 'ssh:' });
+    await waitFor(() => {
+      expect(result.current.mentionItems.map((item) => item.id)).toEqual([
+        'ssh:conn-1',
+        'dir:src',
+        'src/a.ts',
+      ]);
+    });
+    expect(result.current.mentionItems[0]).toMatchObject({
+      source: 'ssh',
+      insertText: '@ssh:生产服务器 (deploy@prod.example.com:22) ',
+    });
+    expect(
+      requests.find((request) => request.url.includes('/ssh/connections'))?.init?.headers,
+    ).toMatchObject({
+      Authorization: 'Bearer token-1',
+    });
+  });
+
+  it('SSH 连接列表按 @ 查询过滤，ssh: 前缀可筛出全部 SSH 配置', async () => {
+    mockGatewayFetch({
+      connections: [
+        makeSshConnection(),
+        makeSshConnection({ id: 'conn-2', name: 'Staging Host', host: '10.0.0.2' }),
+      ],
+    });
+    useAuthStore.setState({
+      accessToken: 'token-1',
+      gatewayUrl: 'http://gateway.test',
+    });
+
+    const { result, rerender } = renderHook(
+      ({ query }) =>
+        useComposerMenuItems({
+          composerMenu: { ...MENTION_MENU, query },
+          composerCommandDescriptors: [],
+          composerWorkspaceCatalog: EMPTY_CATALOG,
+          mentionSearch: null,
+        }),
+      { initialProps: { query: 'ssh:' } },
+    );
+
+    await waitFor(() => {
+      expect(result.current.mentionItems).toHaveLength(2);
+    });
+    rerender({ query: 'staging' });
+    expect(result.current.mentionItems.map((item) => item.id)).toEqual(['ssh:conn-2']);
+  });
+
+  it('SSH 连接列表在缓存有效期内复用，重新打开菜单不重复请求', async () => {
+    const requests = mockGatewayFetch({ connections: [makeSshConnection()] });
+    useAuthStore.setState({
+      accessToken: 'token-1',
+      gatewayUrl: 'http://gateway.test',
+    });
+
+    const first = renderHook(() =>
+      useComposerMenuItems({
+        composerMenu: MENTION_MENU,
+        composerCommandDescriptors: [],
+        composerWorkspaceCatalog: EMPTY_CATALOG,
+        mentionSearch: null,
+      }),
+    );
+    await waitFor(() => {
+      expect(first.result.current.mentionItems.some((item) => item.id === 'ssh-category')).toBe(
+        true,
+      );
+    });
+    first.unmount();
+
+    const second = renderHook(() =>
+      useComposerMenuItems({
+        composerMenu: MENTION_MENU,
+        composerCommandDescriptors: [],
+        composerWorkspaceCatalog: EMPTY_CATALOG,
+        mentionSearch: null,
+      }),
+    );
+    await waitFor(() => {
+      expect(second.result.current.mentionItems.some((item) => item.id === 'ssh-category')).toBe(
+        true,
+      );
+    });
+
+    expect(requests.filter((request) => request.url.includes('/ssh/connections'))).toHaveLength(1);
+  });
+
+  it('SSH 连接列表拉取失败时保留 Bot 与文件提及候选', async () => {
+    globalThis.fetch = ((input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes('/ssh/connections')) {
+        return Promise.reject(new Error('Failed to fetch'));
+      }
+      return Promise.resolve(makeResponse({ ok: true, bots: [] }));
+    }) as typeof fetch;
+    useAuthStore.setState({
+      accessToken: 'token-1',
+      gatewayUrl: 'http://gateway.test',
+    });
+
+    const { result } = renderHook(() =>
+      useComposerMenuItems({
+        composerMenu: MENTION_MENU,
+        composerCommandDescriptors: [],
+        composerWorkspaceCatalog: EMPTY_CATALOG,
+        mentionSearch: { files: ['src/a.ts'], directories: [] },
+      }),
+    );
+
+    await waitFor(() => {
+      expect(result.current.mentionItems.map((item) => item.id)).toEqual(['src/a.ts']);
+    });
   });
 });
 

@@ -65,6 +65,17 @@ describe('ChatComposerMenu 空列表状态', () => {
     renderMenu({ hasWorkspaceFiles: false });
     expect(screen.getByText('暂无可引用的文件')).toBeTruthy();
   });
+
+  it('@ssh 查询无候选时给出 SSH 连接配置引导', () => {
+    renderMenu({
+      composerMenu: { ...MENTION_MENU, query: 'ssh' },
+      hasWorkspaceFiles: true,
+    });
+
+    expect(screen.getByText('暂无可引用的 SSH 配置')).toBeTruthy();
+    expect(screen.getByText(/设置 → 工作区 → SSH 连接/)).toBeTruthy();
+    expect(screen.queryByText(/未找到匹配/)).toBeNull();
+  });
 });
 
 const DIRECTORY_ITEM: MentionItem = {
@@ -119,6 +130,46 @@ describe('ChatComposerMenu 提及行图标', () => {
 
     expect(container.querySelector('[data-file-icon-path="src/main.ts"]')).toBeTruthy();
     expect(container.querySelector('[data-folder-icon-name]')).toBeNull();
+  });
+
+  it('SSH 配置提及行展示 SSH 徽标，且不把描述当父目录路径', () => {
+    const { container } = renderMenu({
+      currentItems: [
+        {
+          id: 'ssh:conn-1',
+          kind: 'mention',
+          source: 'ssh',
+          label: '生产服务器',
+          description: 'SSH · deploy@prod.example.com:22',
+          insertText: '@ssh:生产服务器 (deploy@prod.example.com:22) ',
+        },
+      ],
+    });
+
+    expect(screen.getByText('SSH')).toBeTruthy();
+    expect(container.querySelector('[data-folder-icon-name]')).toBeNull();
+  });
+
+  it('SSH 分类入口展示下钻箭头，不复用文件或文件夹图标', () => {
+    const { container } = renderMenu({
+      currentItems: [
+        {
+          id: 'ssh-category',
+          kind: 'mention',
+          source: 'ssh-category',
+          label: 'SSH 连接',
+          description: '选择已保存的 SSH 连接作为上下文',
+          insertText: '@ssh:',
+          keepsMenuOpen: true,
+        },
+      ],
+    });
+
+    expect(screen.getByText('SSH 连接')).toBeTruthy();
+    expect(screen.getByText('SSH 配置')).toBeTruthy();
+    expect(screen.getByText('›')).toBeTruthy();
+    expect(container.querySelector('[data-folder-icon-name]')).toBeNull();
+    expect(container.querySelector('[data-file-icon-path]')).toBeNull();
   });
 });
 
@@ -255,9 +306,59 @@ describe('ChatComposerMenu 斜杠命令分组', () => {
     expect(onApplyComposerSelection).toHaveBeenCalledWith(GROUPED_SLASH_ITEMS[3]);
   });
 
-  it('mention 菜单保持扁平列表，不渲染分组容器', () => {
-    const { container } = renderMenu({ currentItems: [FILE_ITEM] });
+  it('mention 菜单与斜杠菜单同样按来源分组展示', () => {
+    const sshCategory: MentionItem = {
+      id: 'ssh-category',
+      kind: 'mention',
+      source: 'ssh-category',
+      label: 'SSH 连接',
+      description: '选择已保存的 SSH 连接作为上下文',
+      insertText: '@ssh:',
+      keepsMenuOpen: true,
+    };
+    const botItem: MentionItem = {
+      id: 'bot:bot-1',
+      kind: 'mention',
+      source: 'bot',
+      label: '值班助手',
+      description: 'Bot · 巡检构建',
+      insertText: '@值班助手 ',
+    };
+    const { container } = renderMenu({
+      currentItems: [sshCategory, botItem, DIRECTORY_ITEM, FILE_ITEM],
+    });
 
+    const groups = Array.from(container.querySelectorAll<HTMLElement>('[data-mention-group]'));
+    expect(groups.map((group) => group.getAttribute('data-mention-group'))).toEqual([
+      'ssh',
+      'bot',
+      'directory',
+      'file',
+    ]);
+    expect(groups.map((group) => group.getAttribute('aria-label'))).toEqual([
+      'SSH 配置',
+      'Bot',
+      '目录',
+      '文件',
+    ]);
     expect(container.querySelector('[data-slash-group]')).toBeNull();
+  });
+
+  it('mention 分组保留扁平下标：点击条目仍按原始列表位置回调', () => {
+    const onApplyComposerSelection = vi.fn();
+    const onComposerHover = vi.fn();
+    renderMenu({
+      currentItems: [FILE_ITEM, DIRECTORY_ITEM],
+      onApplyComposerSelection,
+      onComposerHover,
+    });
+
+    const fileButton = screen.getByText('main.ts').closest('button');
+    expect(fileButton).toBeTruthy();
+    fireEvent.mouseEnter(fileButton!);
+    fireEvent.click(fileButton!);
+
+    expect(onComposerHover).toHaveBeenCalledWith(0);
+    expect(onApplyComposerSelection).toHaveBeenCalledWith(FILE_ITEM);
   });
 });

@@ -2,11 +2,13 @@ import { describe, expect, it } from 'vitest';
 import {
   hasPlanChangeIntent,
   isDirectExecutionOperationIntent,
+  isIntentRewriteDriftedFromSource,
   isTaskExecutionCommandIntent,
   routeByRules,
   routeByLlm,
   shouldAdoptWorkspaceArtifactsForIntent,
   shouldGrillIntent,
+  shouldUseExecutionFastPath,
   type RouteLlmContext,
 } from '../../handoff/runner/reception-router.js';
 
@@ -698,8 +700,14 @@ describe('reception-router — 直接执行型操作识别', () => {
     'docker部署',
     '本地 docker 部署',
     'docker compose up -d',
+    'docker compose build',
+    'docker-compose down',
+    'systemctl restart blog',
     '重启服务',
     '帮我部署这个项目到本地',
+    '把容器起一下',
+    '重新起服务',
+    '再跑一次部署',
   ])('直接执行操作 %j 判为 true', (intent) => {
     expect(isDirectExecutionOperationIntent(intent)).toBe(true);
   });
@@ -711,7 +719,55 @@ describe('reception-router — 直接执行型操作识别', () => {
     '修复部署流程中的 bug',
     'docker 容器为什么没有启动？',
     '优化一下部署配置',
+    '把服务重启逻辑写进脚本',
+    '重新设计部署架构',
+    '重新构建用户登录功能',
+    '把项目跑通测试',
   ])('提问 / 研发改造 %j 判为 false', (intent) => {
     expect(isDirectExecutionOperationIntent(intent)).toBe(false);
+  });
+
+  it.each(['本地docker部署', 'docker compose up -d', '把容器起一下'])(
+    '直接执行型操作 %j 规则直接路由到 orchestrate',
+    (intent) => {
+      expect(routeByRules(intent)).toMatchObject({
+        decision: 'orchestrate',
+        decisionSource: 'rule',
+      });
+    },
+  );
+
+  it('意图改写漂移判定：执行型需求丢失动作词或被历史任务线替换', () => {
+    expect(
+      isIntentRewriteDriftedFromSource(
+        '本地docker部署',
+        '续接工作区已有部署任务线，完成部署前门禁校验并更新证据矩阵',
+      ),
+    ).toBe(true);
+    expect(isIntentRewriteDriftedFromSource('本地docker部署', '补全部署文档与验收归档')).toBe(true);
+    expect(
+      isIntentRewriteDriftedFromSource('本地docker部署', '在本地执行 docker compose up 部署服务'),
+    ).toBe(false);
+    expect(isIntentRewriteDriftedFromSource('修复登录 bug', '修复登录接口参数校验问题')).toBe(
+      false,
+    );
+  });
+
+  it('轻量路径兜底：原始意图未命中但改写结果明确收敛为执行操作时命中', () => {
+    expect(
+      shouldUseExecutionFastPath('部署到测试环境', '在测试环境执行 docker compose up 部署服务'),
+    ).toBe(true);
+    expect(shouldUseExecutionFastPath('本地docker部署', '在本地用 docker compose 部署服务')).toBe(
+      true,
+    );
+    expect(
+      shouldUseExecutionFastPath('为什么部署失败', '在测试环境执行 docker compose up 部署服务'),
+    ).toBe(false);
+    expect(
+      shouldUseExecutionFastPath('实现部署脚本', '在测试环境执行 docker compose up 部署服务'),
+    ).toBe(false);
+    expect(
+      shouldUseExecutionFastPath('帮我补全部署文档', '在测试环境执行 docker compose up 部署服务'),
+    ).toBe(false);
   });
 });

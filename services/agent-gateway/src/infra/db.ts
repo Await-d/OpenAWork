@@ -28,6 +28,10 @@ import { buildToolOutputReferenceIdentity } from '../message/tool-output-referen
 import { makeOrderedPartId } from './ordered-id.js';
 import { logGatewayWarn } from '../infra/gateway-logger.js';
 import {
+  startWalCheckpointScheduler,
+  type WalCheckpointScheduler,
+} from './wal-checkpoint-scheduler.js';
+import {
   applyJournalMode,
   describeJournalDecision,
   logJournalDecisionOnce,
@@ -170,6 +174,8 @@ function resolveEffectiveDbPath(): string {
 let currentDbPath = resolveEffectiveDbPath();
 let dbClosed = false;
 let sqliteTransactionDepth = 0;
+/** 周期性 WAL checkpoint 的句柄；关闭库时停止定时器，避免对已关闭的库继续调用。 */
+let periodicWalCheckpoint: WalCheckpointScheduler | null = null;
 
 export let db = createDatabase(resolveDbPath());
 
@@ -330,6 +336,8 @@ export async function connectDb(): Promise<void> {
 }
 
 export async function closeDb(): Promise<void> {
+  periodicWalCheckpoint?.stop();
+  periodicWalCheckpoint = null;
   if (!dbClosed) {
     db.close();
     dbClosed = true;
@@ -1342,6 +1350,9 @@ export async function migrate(): Promise<void> {
   db.exec(
     'CREATE INDEX IF NOT EXISTS idx_team_messages_session ON team_messages(user_id, session_id)',
   );
+  db.exec(
+    'CREATE INDEX IF NOT EXISTS idx_team_messages_user_created ON team_messages(user_id, created_at ASC, id ASC)',
+  );
   ensureColumn(
     'team_messages',
     'recipient_member_id',
@@ -1558,7 +1569,6 @@ export async function migrate(): Promise<void> {
   db.exec(
     'CREATE INDEX IF NOT EXISTS idx_team_usage_records_user_session ON team_usage_records(user_id, session_id)',
   );
-
   // team_tool_call_records · 工具调用明细事件持久化。
   // team_usage_records 只保留总量，无法恢复 toolName / agent / 时延分位 / 错误类型
   // 等细项排行；这里按事件逐条落库，再由 /team/runtime 聚合成前端所需快照。
@@ -1582,7 +1592,9 @@ export async function migrate(): Promise<void> {
   db.exec(
     'CREATE INDEX IF NOT EXISTS idx_team_tool_call_records_user_session_tool ON team_tool_call_records(user_id, session_id, tool_name)',
   );
-
+  db.exec(
+    'CREATE INDEX IF NOT EXISTS idx_team_tool_call_records_user_id ON team_tool_call_records(user_id, id DESC)',
+  );
   db.exec(`
     CREATE TABLE IF NOT EXISTS shared_session_comments (
       id TEXT PRIMARY KEY,
@@ -3999,7 +4011,13 @@ function migrateTeamTurnDimension(): void {
       'CREATE INDEX IF NOT EXISTS idx_team_usage_records_session_request ON team_usage_records(session_id, client_request_id)',
     );
     db.exec(
+      'CREATE INDEX IF NOT EXISTS idx_team_usage_records_user_session_request ON team_usage_records(user_id, session_id, client_request_id)',
+    );
+    db.exec(
       'CREATE INDEX IF NOT EXISTS idx_team_tool_call_records_session_request ON team_tool_call_records(session_id, client_request_id)',
+    );
+    db.exec(
+      'CREATE INDEX IF NOT EXISTS idx_team_tool_call_records_user_session_request ON team_tool_call_records(user_id, session_id, client_request_id)',
     );
     db.exec(
       'CREATE INDEX IF NOT EXISTS idx_team_audit_logs_session_request ON team_audit_logs(session_id, client_request_id)',
@@ -4631,6 +4649,62 @@ export function sqliteAll<T>(query: string, params: readonly SqliteBindableValue
   const rows = stmt.all(...normalizeSqliteBindParams(params)) as T[];
   if (startedAt > 0) reportSlowSql('all', query, startedAt);
   return rows;
+}
+
+const DEFAULT_WAL_CHECKPOINT_INTERVAL_MS = 1000;
+
+/**
+ * 周期性小步 WAL checkpoint 的间隔（毫秒，`0` = 关闭）。
+ *
+ * 默认 1s：在写入活跃时每次只回写这 1s 内新增的少量 WAL 帧，把原本「攒够
+ * `wal_autocheckpoint` 页后在某次 COMMIT 里一次性同步 checkpoint」的几十~几百
+ * 毫秒停顿摊成毫秒级；空闲（无新帧）时 PASSIVE checkpoint 快速空返，开销可忽略。
+ */
+export function resolveWalCheckpointIntervalMs(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env['OPENAWORK_SQLITE_WAL_CHECKPOINT_INTERVAL_MS'];
+  if (raw === undefined || raw.trim().length === 0) {
+    return DEFAULT_WAL_CHECKPOINT_INTERVAL_MS;
+  }
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : DEFAULT_WAL_CHECKPOINT_INTERVAL_MS;
+}
+
+/**
+ * 启动周期性 PASSIVE checkpoint（仅 WAL 模式生效）。
+ *
+ * 自动 checkpoint（`wal_autocheckpoint`）仍保留为突发写入的兜底；这里负责在
+ * 它被触发之前就把 WAL 摊薄。网络文件系统降级成 TRUNCATE 模式时直接跳过。
+ * 不依赖写路径打脏标记：网关里部分写入直接走 `db.prepare().run()` / `db.exec()`，
+ * 而空闲时一次 PASSIVE checkpoint 几乎无成本（见 `wal-checkpoint-scheduler.ts`）。
+ */
+export function startPeriodicWalCheckpoint(
+  env: NodeJS.ProcessEnv = process.env,
+): WalCheckpointScheduler {
+  const noop: WalCheckpointScheduler = { stop: () => undefined };
+  const intervalMs = resolveWalCheckpointIntervalMs(env);
+  if (intervalMs <= 0) return noop;
+
+  let journalMode = '';
+  try {
+    const row = db.prepare('PRAGMA journal_mode').get() as { journal_mode?: unknown } | undefined;
+    journalMode = typeof row?.journal_mode === 'string' ? row.journal_mode.toLowerCase() : '';
+  } catch (error) {
+    logGatewayWarn('[sqlite] 读取 journal_mode 失败，跳过周期性 WAL checkpoint', {
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return noop;
+  }
+  if (journalMode !== 'wal') return noop;
+
+  periodicWalCheckpoint?.stop();
+  periodicWalCheckpoint = startWalCheckpointScheduler({
+    intervalMs,
+    runCheckpoint: () => {
+      db.prepare('PRAGMA wal_checkpoint(PASSIVE)').all();
+    },
+    logWarn: (message, detail) => logGatewayWarn(message, detail),
+  });
+  return periodicWalCheckpoint;
 }
 
 let afterCommitCallbacks: Array<() => void> = [];

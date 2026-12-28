@@ -179,6 +179,39 @@ describe('recoverInterruptedHandoffs', () => {
     });
   });
 
+  it('优雅关闭后的恢复不计 crash_retry_count 并清零历史崩溃计数、消费标记', () => {
+    const runningId = createRunningHandoff();
+    dbModule.sqliteRun(`UPDATE handoff_records SET crash_retry_count = 3 WHERE id = ?`, [
+      runningId,
+    ]);
+
+    recovery.markHandoffGracefulShutdown();
+    const graceful = recovery.recoverInterruptedHandoffs(3);
+    expect(graceful.recoveredIds).toEqual([runningId]);
+    expect(graceful.pausedIds).toEqual([]);
+    const afterGraceful = store.getHandoff({ userId: USER_ID, handoffId: runningId });
+    expect(afterGraceful).toMatchObject({ state: 'pending', retryCount: 1 });
+    const rowAfterGraceful = dbModule.sqliteGet<{ crash_retry_count: number }>(
+      `SELECT crash_retry_count FROM handoff_records WHERE id = ?`,
+      [runningId],
+    );
+    expect(rowAfterGraceful?.crash_retry_count).toBe(0);
+    expect(dbModule.getAppMetaValue(recovery.HANDOFF_GRACEFUL_SHUTDOWN_META_KEY)).toBeUndefined();
+
+    // 标记已消费：下一次（模拟真正崩溃）仍按崩溃累计并达到上限暂停
+    store.claimHandoff({ handoffId: runningId, claimToken: 'tok-after-graceful' });
+    store.startHandoff({
+      handoffId: runningId,
+      claimToken: 'tok-after-graceful',
+      toSessionId: TO_SESSION_ID,
+    });
+    dbModule.sqliteRun(`UPDATE handoff_records SET crash_retry_count = 3 WHERE id = ?`, [
+      runningId,
+    ]);
+    const crash = recovery.recoverInterruptedHandoffs(3);
+    expect(crash.pausedIds).toEqual([runningId]);
+  });
+
   it('默认重启恢复上限放宽（retry_count=4 不再被 3 轮旧上限判死）', () => {
     const runningId = createRunningHandoff();
     dbModule.sqliteRun(`UPDATE handoff_records SET retry_count = 4 WHERE id = ?`, [runningId]);

@@ -72,6 +72,7 @@ import {
   extractParentSessionIdFromMetadata,
   normalizeImportedMessages,
   type SessionRow,
+  type SessionTaskGraphCache,
   validateParentSessionBinding,
 } from './sessions.js';
 import { validateImportedMessagesPayload } from './session-route-helpers.js';
@@ -1213,6 +1214,27 @@ export async function teamRoutes(app: FastifyInstance): Promise<void> {
     );
 
     const sessionById = new Map(input.sessionRows.map((row) => [row.id, row]));
+    // 工作区路径只按会话解析一次：resolveSessionWorkspacePath 会解析并归一化
+    // metadata JSON（单条可达 10KB）。原实现在「手递记录 × 会话」双重循环里
+    // 逐条调用，退化成 O(handoffs × sessions) 的 JSON 解析（130 会话 × 200 记录
+    // ≈ 1.3s），阻塞事件循环并拖慢所有并发请求（含 /team/workspaces）。
+    const sessionWorkspacePathById = new Map<string, string | null>();
+    const sessionIdsByWorkspaceKey = new Map<string, string[]>();
+    for (const sessionRow of input.sessionRows) {
+      const workspacePath = getWorkspacePathFromMetadataJson({
+        metadataJson: sessionRow.metadata_json,
+        sessionId: sessionRow.id,
+        userId: input.userId,
+      });
+      sessionWorkspacePathById.set(sessionRow.id, workspacePath);
+      const workspaceKey = workspacePath ?? '__unbound_workspace__';
+      const existingIds = sessionIdsByWorkspaceKey.get(workspaceKey);
+      if (existingIds) {
+        existingIds.push(sessionRow.id);
+      } else {
+        sessionIdsByWorkspaceKey.set(workspaceKey, [sessionRow.id]);
+      }
+    }
     const groupsByWorkspace = new Map<
       string,
       {
@@ -1223,6 +1245,12 @@ export async function teamRoutes(app: FastifyInstance): Promise<void> {
       }
     >();
     const projectedTaskIdByLegacyTaskId = new Map<string, string>();
+    const parsedRows: Array<{
+      payload: Record<string, unknown>;
+      priority: 'low' | 'medium' | 'high';
+      row: RuntimeDispatchTaskHandoffRow;
+      taskMarkerId: string;
+    }> = [];
 
     for (const row of rows) {
       const payload = parseRecordPayload(row.payload_json);
@@ -1242,55 +1270,30 @@ export async function teamRoutes(app: FastifyInstance): Promise<void> {
         `handoff:${row.from_session_id}:${taskMarkerId}`,
         `handoff:${row.id}:${taskMarkerId}`,
       );
+      parsedRows.push({
+        payload,
+        priority: readDispatchTaskPriority(taskMarkers?.['priority']),
+        row,
+        taskMarkerId,
+      });
     }
 
-    for (const row of rows) {
-      const payload = parseRecordPayload(row.payload_json);
-      if (!payload) {
-        continue;
-      }
-
-      const taskMarkers =
-        typeof payload['taskMarkers'] === 'object' &&
-        payload['taskMarkers'] !== null &&
-        !Array.isArray(payload['taskMarkers'])
-          ? (payload['taskMarkers'] as Record<string, unknown>)
-          : null;
-      const rawTaskId = taskMarkers?.['taskId'];
-      const taskMarkerId =
-        typeof rawTaskId === 'string' && rawTaskId.trim().length > 0 ? rawTaskId.trim() : row.id;
+    for (const { payload, priority, row, taskMarkerId } of parsedRows) {
       const taskSessionId =
         typeof row.to_session_id === 'string' && sessionIdSet.has(row.to_session_id)
           ? row.to_session_id
           : row.from_session_id;
       const taskSessionRow = sessionById.get(taskSessionId) ?? sessionById.get(row.from_session_id);
       const workspacePath = taskSessionRow
-        ? getWorkspacePathFromMetadataJson({
-            metadataJson: taskSessionRow.metadata_json,
-            sessionId: taskSessionRow.id,
-            userId: input.userId,
-          })
+        ? (sessionWorkspacePathById.get(taskSessionRow.id) ?? null)
         : null;
       const workspaceKey = workspacePath ?? '__unbound_workspace__';
       const group = groupsByWorkspace.get(workspaceKey) ?? {
-        sessionIds: new Set<string>(),
+        sessionIds: new Set<string>(sessionIdsByWorkspaceKey.get(workspaceKey) ?? []),
         tasksById: new Map<string, TeamRuntimeTaskRecord>(),
         updatedAt: 0,
         workspacePath,
       };
-      sessionIds.forEach((sessionId) => {
-        const sessionRow = sessionById.get(sessionId);
-        const sessionWorkspacePath = sessionRow
-          ? getWorkspacePathFromMetadataJson({
-              metadataJson: sessionRow.metadata_json,
-              sessionId: sessionRow.id,
-              userId: input.userId,
-            })
-          : null;
-        if ((sessionWorkspacePath ?? '__unbound_workspace__') === workspaceKey) {
-          group.sessionIds.add(sessionId);
-        }
-      });
       const title =
         typeof payload['goal'] === 'string' && payload['goal'].trim().length > 0
           ? payload['goal'].trim()
@@ -1338,7 +1341,7 @@ export async function teamRoutes(app: FastifyInstance): Promise<void> {
         sessionId: taskSessionId,
         ...(assignedAgent ? { assignedAgent } : {}),
         taskThreadId,
-        priority: readDispatchTaskPriority(taskMarkers?.['priority']),
+        priority,
         tags,
         createdAt,
         updatedAt,
@@ -1611,6 +1614,10 @@ export async function teamRoutes(app: FastifyInstance): Promise<void> {
     sessionRows: SessionRow[];
     userId: string;
   }): Promise<TeamRuntimeTaskGroupRecord[]> => {
+    const includedSessionIds = new Set(input.sessionRows.map((sessionRow) => sessionRow.id));
+    // 所有会话的任务投影共享同一份任务图缓存：每个 graph 只从磁盘读一次，
+    // 而不是「会话数 × 会话数」次（130 个会话时约 1.7 万次文件读取）。
+    const graphCache: SessionTaskGraphCache = new Map();
     return mergeRuntimeTaskGroups(
       await Promise.all(
         input.sessionRows.map(async (row) => {
@@ -1619,7 +1626,6 @@ export async function teamRoutes(app: FastifyInstance): Promise<void> {
             sessionId: row.id,
             userId: input.userId,
           });
-          const includedSessionIds = new Set(input.sessionRows.map((sessionRow) => sessionRow.id));
 
           // Per-session resilience: buildMergedSessionTaskProjection loads task
           // graphs from disk and can throw on hard I/O. This runs inside
@@ -1631,6 +1637,7 @@ export async function teamRoutes(app: FastifyInstance): Promise<void> {
               includedSessionIds,
               sessions: input.sessionRows,
               sessionId: row.id,
+              graphCache,
             });
 
             return {

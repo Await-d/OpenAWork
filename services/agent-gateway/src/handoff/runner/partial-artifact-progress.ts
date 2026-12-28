@@ -70,12 +70,12 @@ export function loadReusableStageArtifact(input: {
   artifactId?: string;
   userId: string;
   validate: (content: string) => boolean;
-}): { id: string; content: string } | null {
+}): { id: string; content: string; sessionId: string } | null {
   if (!input.artifactId) return null;
-  const row = sqliteGet<{ id: string; content: string }>(
-    `SELECT id, content FROM artifacts WHERE id = ? AND user_id = ? LIMIT 1`,
+  const row = sqliteGet<{ id: string; content: string; session_id: string }>(
+    `SELECT id, content, session_id FROM artifacts WHERE id = ? AND user_id = ? LIMIT 1`,
     [input.artifactId, input.userId],
   );
   if (!row || !row.content || !input.validate(row.content)) return null;
-  return row;
+  return { id: row.id, content: row.content, sessionId: row.session_id };
 }

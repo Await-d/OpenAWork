@@ -9,7 +9,9 @@
  * - Idempotent upsert via ON CONFLICT DO UPDATE
  */
 
+import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
 import { sqliteAll, sqliteGet, sqliteRun } from '../infra/db.js';
+import { getSessionOwnerUserId } from '../infra/session-owner-cache.js';
 import { buildSqlitePlaceholders, chunkSqliteBindValues } from '../infra/sqlite-batch.js';
 import {
   type MessageID,
@@ -98,6 +100,129 @@ export function listPartRowsByMessageIds(
   return rows;
 }
 
+/**
+ * 合作式读取 part 行：按 `octet_length(data)` 预算分批取正文，批间让出事件循环。
+ *
+ * 背景：`/recovery` 会为会话树上的每个会话读取末尾若干轮消息，工具输入/输出
+ * 单条可达数百 KB（实测 22 个会话的树一次恢复要读 75 MB `part_v2.data`）。
+ * 原实现一次性把整批消息的 part 全部读进内存再解析，冷页时在同步 `bun:sqlite`
+ * 上直接阻塞事件循环 1 秒以上（SSE 心跳、`/status`、首 token 全部排队）。
+ *
+ * 先查轻量元信息（`octet_length(data)` 不读正文），再按字节预算分批按主键取
+ * 正文；每批后 `setImmediate` 让出。返回顺序与 `listPartRowsByMessageIds` 完全一致。
+ */
+const PART_FETCH_BYTE_BUDGET = 512 * 1024;
+
+export async function listPartRowsByMessageIdsCooperative(
+  sessionId: string,
+  messageIds: readonly MessageID[],
+): Promise<PartV2Row[]> {
+  if (messageIds.length === 0) return [];
+
+  const rows: PartV2Row[] = [];
+  for (let start = 0; start < messageIds.length; start += PART_QUERY_MESSAGE_ID_BATCH_SIZE) {
+    const batchIds = messageIds.slice(start, start + PART_QUERY_MESSAGE_ID_BATCH_SIZE);
+    const placeholders = batchIds.map(() => '?').join(',');
+    const metas = sqliteAll<{ id: string; message_id: string; bytes: number }>(
+      `SELECT id, message_id, octet_length(data) AS bytes FROM part_v2
+        WHERE session_id = ? AND message_id IN (${placeholders})
+        ORDER BY message_id, id ASC`,
+      [sessionId, ...batchIds],
+    );
+
+    let chunkIds: string[] = [];
+    let chunkBytes = 0;
+    const flushChunk = async (): Promise<void> => {
+      if (chunkIds.length === 0) return;
+      const idPlaceholders = chunkIds.map(() => '?').join(',');
+      const fetched = sqliteAll<PartV2Row>(
+        `SELECT * FROM part_v2 WHERE session_id = ? AND id IN (${idPlaceholders})`,
+        [sessionId, ...chunkIds],
+      );
+      const fetchedById = new Map(fetched.map((row) => [row.id, row] as const));
+      for (const id of chunkIds) {
+        const row = fetchedById.get(id);
+        if (row) rows.push(row);
+      }
+      chunkIds = [];
+      chunkBytes = 0;
+      await yieldToEventLoop();
+    };
+
+    for (const meta of metas) {
+      const size = Number.isFinite(meta.bytes) && meta.bytes > 0 ? meta.bytes : 0;
+      if (
+        chunkIds.length > 0 &&
+        (chunkBytes + size > PART_FETCH_BYTE_BUDGET ||
+          chunkIds.length >= PART_QUERY_MESSAGE_ID_BATCH_SIZE)
+      ) {
+        await flushChunk();
+      }
+      chunkIds.push(meta.id);
+      chunkBytes += size;
+    }
+    await flushChunk();
+  }
+  return rows;
+}
+
+async function attachPartsToMessagesCooperative(
+  sessionId: string,
+  messages: MessageInfo[],
+): Promise<MessageWithParts[]> {
+  if (messages.length === 0) return [];
+
+  const messageIds = messages.map((message) => message.id);
+  const partRows = await listPartRowsByMessageIdsCooperative(sessionId, messageIds);
+
+  const partsByMessage = new Map<string, MessagePart[]>();
+  let parsedBytes = 0;
+  for (let index = 0; index < partRows.length; index += 1) {
+    const row = partRows[index]!;
+    parsedBytes += typeof row.data === 'string' ? row.data.length : 0;
+    const part = tryPartFromRow(row);
+    if (part) {
+      const existing = partsByMessage.get(row.message_id) ?? [];
+      existing.push(part);
+      partsByMessage.set(row.message_id, existing);
+    }
+    if (parsedBytes >= PART_FETCH_BYTE_BUDGET) {
+      parsedBytes = 0;
+      await yieldToEventLoop();
+    }
+  }
+
+  return messages.map((info) => ({
+    info,
+    parts: partsByMessage.get(info.id) ?? [],
+  }));
+}
+
+/**
+ * `listMessagesWithParts` 的合作式版本：消息行仍按原查询读取，part 正文按字节
+ * 预算分批读取并在批间让出事件循环。语义与同步版一致。
+ */
+export async function listMessagesWithPartsCooperative(input: {
+  sessionId: string;
+  userId: string;
+  limit?: number;
+}): Promise<MessageWithParts[]> {
+  const limit = input.limit ?? -1;
+  const messages = listMessages({ ...input, limit });
+  return attachPartsToMessagesCooperative(input.sessionId, messages);
+}
+
+/** `listMessagesWithPartsByTurnLimit` 的合作式版本（供 `/recovery` 使用）。 */
+export async function listMessagesWithPartsByTurnLimitCooperative(input: {
+  sessionId: string;
+  userId: string;
+  turnLimit: number;
+  maxMessages?: number;
+}): Promise<MessageWithParts[]> {
+  const messages = listMessagesByTurnLimit(input);
+  return attachPartsToMessagesCooperative(input.sessionId, messages);
+}
+
 // ─── Message CRUD ───
 
 export function insertMessage(input: {
@@ -173,6 +298,38 @@ export function listMessages(input: {
 }
 
 /**
+ * 读取某会话最近 `maxMessages` 条原始消息（不含 parts），返回时间升序。
+ *
+ * 用于给 turnLimit 预览加上绝对条数上限：工具型会话（team 的 executor / reviewer）
+ * 往往只有 1~5 条 user 消息却挂着 500~1000 条 assistant/tool 消息，仅靠「最近 N 轮」
+ * 会在 turns 不足时退化成整段历史；先倒序 LIMIT 再升序还原可直接骑
+ * `idx_message_v2_session_user_time`，不读被裁掉的旧行大 blob。
+ */
+function listLatestMessagesByCap(input: {
+  sessionId: string;
+  userId: string;
+  maxMessages: number;
+  sinceTimeCreated?: number;
+}): MessageInfo[] {
+  const sinceClause = input.sinceTimeCreated !== undefined ? 'AND time_created >= ?' : '';
+  const params: Array<string | number> = [input.sessionId, input.userId];
+  if (input.sinceTimeCreated !== undefined) {
+    params.push(input.sinceTimeCreated);
+  }
+  params.push(input.maxMessages);
+  const rows = sqliteAll<MessageV2Row>(
+    `SELECT * FROM (
+       SELECT * FROM message_v2
+        WHERE session_id = ? AND user_id = ? ${sinceClause}
+        ORDER BY time_created DESC, id DESC
+        LIMIT ?
+     ) ORDER BY time_created ASC, id ASC`,
+    params,
+  );
+  return mapMessageInfoRows(rows);
+}
+
+/**
  * Return the last N conversation turns (measured by user-message count) and all
  * messages that follow each turn boundary.  This guarantees complete assistant
  * responses regardless of how many raw messages they span.
@@ -185,7 +342,19 @@ export function listMessagesByTurnLimit(input: {
   sessionId: string;
   userId: string;
   turnLimit: number;
+  /**
+   * 可选绝对条数上限（取该窗口中**最新**的 N 条）。缺省保持既有「返回全部窗口内消息」
+   * 语义，供主会话 / 完整读取使用；`buildSessionRecoveryReadModel` 的子会话预览用
+   * 它兜住「user 回合不足 turnLimit 时退化为全历史」的爆炸。
+   */
+  maxMessages?: number;
 }): MessageInfo[] {
+  const maxMessages =
+    typeof input.maxMessages === 'number' &&
+    Number.isFinite(input.maxMessages) &&
+    input.maxMessages > 0
+      ? Math.floor(input.maxMessages)
+      : undefined;
   // 边界查询走 (session_id, user_id, role, time_created, id) 索引定位第 turnLimit 个
   // user 消息，`OFFSET` 因此只扫描索引条目而不再逐行读取 `data` 大 blob 比对
   // `LIKE '%"role":"user"%'`（该模式见 `infra/db.ts` 里 role 列的落地说明）。
@@ -198,8 +367,24 @@ export function listMessagesByTurnLimit(input: {
   );
 
   if (!boundary) {
-    // Fewer turns than requested — return everything
+    // Fewer turns than requested — return everything（有上限时只取最新 N 条）
+    if (maxMessages !== undefined) {
+      return listLatestMessagesByCap({
+        sessionId: input.sessionId,
+        userId: input.userId,
+        maxMessages,
+      });
+    }
     return listMessages({ sessionId: input.sessionId, userId: input.userId, limit: -1 });
+  }
+
+  if (maxMessages !== undefined) {
+    return listLatestMessagesByCap({
+      sessionId: input.sessionId,
+      userId: input.userId,
+      maxMessages,
+      sinceTimeCreated: boundary.time_created,
+    });
   }
 
   const rows = sqliteAll<MessageV2Row>(
@@ -396,6 +581,7 @@ export function listMessagesWithPartsByTurnLimit(input: {
   sessionId: string;
   userId: string;
   turnLimit: number;
+  maxMessages?: number;
 }): MessageWithParts[] {
   const messages = listMessagesByTurnLimit(input);
   return attachPartsToMessages(input.sessionId, messages);
@@ -430,11 +616,20 @@ export function findToolPartByCallID(input: {
 }): ToolPart | undefined {
   // Look up by the denormalised `tool_call_id` column (maintained by the part
   // projector) so the query rides `idx_part_v2_tool_call` instead of scanning
-  // every part's JSON `data` with a leading-wildcard LIKE.
-  let rows = sqliteAll<PartV2Row>(
-    'SELECT * FROM part_v2 WHERE session_id = ? AND tool_call_id = ? LIMIT 10',
-    [input.sessionId, input.callID],
-  );
+  // every part's JSON `data` with a leading-wildcard LIKE. The index is
+  // `(session_id, user_id, tool_call_id)` — it only becomes a point lookup when
+  // `user_id` is in the WHERE clause; without it SQLite falls back to
+  // `idx_part_v2_session(session_id)` and scans every part of the session.
+  const userId = getSessionOwnerUserId(input.sessionId);
+  let rows = userId
+    ? sqliteAll<PartV2Row>(
+        'SELECT * FROM part_v2 WHERE session_id = ? AND user_id = ? AND tool_call_id = ? LIMIT 10',
+        [input.sessionId, userId, input.callID],
+      )
+    : sqliteAll<PartV2Row>(
+        'SELECT * FROM part_v2 WHERE session_id = ? AND tool_call_id = ? LIMIT 10',
+        [input.sessionId, input.callID],
+      );
   if (rows.length === 0) {
     // Fallback for rows written before the column existed (or by binaries
     // that predate the backfill): scan the JSON only when the indexed lookup

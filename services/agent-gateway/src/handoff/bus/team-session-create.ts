@@ -407,7 +407,7 @@ function findLegacyReusableTeamRoleSession(input: TeamRoleSessionLookupInput): {
        SELECT child.id
          FROM sessions child
          JOIN session_tree parent ON child.team_parent_session_id = parent.id
-        WHERE child.user_id = ?
+        WHERE +child.user_id = ?
      )
      SELECT s.id, s.metadata_json
        FROM handoff_records h

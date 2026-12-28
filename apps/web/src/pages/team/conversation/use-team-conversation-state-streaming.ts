@@ -51,6 +51,13 @@ export interface UseTeamConversationStreamingOptions {
   reasoningEffort: ReasoningEffort;
   multiAttachActive: boolean;
   sessionStateStatus: SessionStateStatus | null;
+  /**
+   * `/recovery` 是否回报了活跃流（`activeStream`）。
+   *
+   * 与 chat 的 attach 准入同口径：会话状态可能短暂读成 `paused` / `idle`（审批暂停、
+   * 页面刷新后快照与运行线程的时序差），只要活跃流还在就应尝试 attach 重放当前轮。
+   */
+  recoveryActiveStreamPresent: boolean;
   childSessions: Array<{ id: string; role_layer?: string | null; messages: ChatMessage[] }>;
   setChildSessions: React.Dispatch<
     React.SetStateAction<Array<{ id: string; role_layer?: string | null; messages: ChatMessage[] }>>
@@ -165,6 +172,7 @@ export function useTeamConversationStreaming(
     reasoningEffort,
     multiAttachActive,
     sessionStateStatus,
+    recoveryActiveStreamPresent,
     childSessions,
     setChildSessions,
     setMessages,
@@ -641,12 +649,21 @@ export function useTeamConversationStreaming(
     }
   }, [sessionId]);
 
-  // 自动 attach：当 session 处于 running 状态、未在本地流式中、且尚未尝试过 attach 时，
-  // 自动发起 attach。覆盖 reception inbound 提交后后端启动后台流的场景。
+  // 会话确认回到 idle（上一轮收尾）后重置 attach 尝试标记：否则一次重连失败把重试
+  // 预算耗尽后，下一次后台起轮 / 其它端起轮会被「已尝试过」永久挡住，只能整页刷新。
+  useEffect(() => {
+    if (sessionStateStatus !== 'idle') return;
+    if (streamingRef.current) return;
+    attachAttemptedSessionRef.current = null;
+    attachRetryCountRef.current = 0;
+  }, [sessionStateStatus, streamingRef]);
+
+  // 自动 attach：会话 running（或存在恢复快照回报的活跃流）且未在本地流式中、尚未
+  // 尝试过 attach 时自动发起，覆盖刷新页面 / 其它端起轮 / inbound 后台流场景。
   // **多路 SSE 活跃时跳过**：multi-attach 已提供实时流式，不需要单路 attach。
   useEffect(() => {
     if (!sessionId || !enabled || !enableWriters) return;
-    if (sessionStateStatus !== 'running') return;
+    if (sessionStateStatus !== 'running' && !recoveryActiveStreamPresent) return;
     if (streamingRef.current) return;
     if (attachAttemptedSessionRef.current === sessionId) return;
     if (multiAttachActive) return; // 多路 SSE 已接管，跳过单路 attach
@@ -661,6 +678,7 @@ export function useTeamConversationStreaming(
     enabled,
     enableWriters,
     sessionStateStatus,
+    recoveryActiveStreamPresent,
     attachToSessionStream,
     multiAttachActive,
   ]);

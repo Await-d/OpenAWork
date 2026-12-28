@@ -253,6 +253,12 @@ export async function requestWorkflowLlmCompletion(
           typeof input.maxOutputTokens === 'number' && input.maxOutputTokens > 0
             ? input.maxOutputTokens
             : WORKFLOW_MAX_OUTPUT_TOKENS,
+        // 显式给出业务超时的调用方（如规划层 8 分钟）必须同步透传给上游
+        // generate，否则会被 180s 的兜底超时提前杀掉（表现为
+        // `upstream generate timeout (180000ms)`，与业务预算数字对不上）。
+        ...(typeof input.timeoutMs === 'number' && input.timeoutMs > 0
+          ? { timeoutMs: input.timeoutMs }
+          : {}),
         signal,
       }),
     );
@@ -341,7 +347,10 @@ export async function requestWorkflowLlmCompletion(
     }
     return result.text;
   } catch (err) {
-    if (timedOut) {
+    if (
+      timedOut ||
+      (useTimeout && err instanceof Error && err.name === 'UpstreamGenerateTimeoutError')
+    ) {
       // 用带类型的错误而不是裸 Error：AI 生成类路由（优化 / 评估 / 翻译 /
       // 智能分配）要把它映射成 504 `upstream_timeout`，客户端才能区分
       // 「等太久」与「上游挂了」。裸 Error 只能靠字符串匹配，链路一改就失配。

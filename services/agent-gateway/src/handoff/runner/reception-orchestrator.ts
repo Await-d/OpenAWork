@@ -16,28 +16,16 @@
  *   - docs/team-architecture-l1-3-streaming-handoff-spec.md §1.1.3
  */
 
-import {
-  sqliteAll,
-  sqliteGet,
-  sqliteRun as dbSqliteRun,
-  sqliteTransaction,
-} from '../../infra/db.js';
+import { sqliteGet, sqliteRun as dbSqliteRun, sqliteTransaction } from '../../infra/db.js';
 import { recordInboundOutcome } from '../store/inbound-delivery.js';
 import { isDepthUpgradeIntent, type OrchestrationDepth } from './orchestration-depth.js';
 import { recordTeamRuntimeIncident } from '../../team/team-runtime-diagnostics-store.js';
 import { createHash, randomUUID } from 'node:crypto';
 import type { TeamReasoningEffort } from '@openAwork/shared';
 import { resolveAuxiliaryLlmConfig } from '../../provider/auxiliary-llm-config.js';
-import {
-  describeUpstreamErrorForUser,
-  type UpstreamErrorUserDescription,
-} from '../../provider/retry-classify.js';
+import { describeUpstreamErrorForUser } from '../../provider/retry-classify.js';
 import { resolveMemberModelForSessionLayer } from '../bus/resolve-member-model.js';
-import {
-  cancelSupersededFailedHandoffs,
-  createHandoff,
-  getHandoff,
-} from '../store/handoff-store.js';
+import { createHandoff } from '../store/handoff-store.js';
 import { publishHandoffEvent, publishTeamEvent } from '../bus/team-events-bus.js';
 import { recordLatency } from '../bus/latency-monitor.js';
 import { setSubstate, SUBSTATES_RECEPTION } from '../store/substate-store.js';
@@ -51,22 +39,18 @@ import { buildUserInputContent } from '../../message/input-image-content.js';
 import {
   hasPlanChangeIntent,
   isDirectExecutionOperationIntent,
+  isIntentRewriteDriftedFromSource,
   isResumeCommandIntent,
   isTaskExecutionCommandIntent,
   routeByRules,
   routeByLlm,
   shouldAdoptWorkspaceArtifactsForIntent,
+  shouldUseExecutionFastPath,
   type RouteResult,
-  type RouteLlmContext,
 } from './reception-router.js';
 import { isBareConfirmationIntent } from '../capability/discussion-intent.js';
 import { buildReceptionConversationHistory } from './reception-conversation-history.js';
-import { resolveSessionWorkspacePath } from '../../session/session-workspace-resolution.js';
-import {
-  formatWorkspaceTaskSnapshotForPrompt,
-  readWorkspaceTaskSnapshot,
-  type WorkspaceTaskSnapshot,
-} from '../../team/workspace-task-snapshot.js';
+import { formatWorkspaceTaskSnapshotForPrompt } from '../../team/workspace-task-snapshot.js';
 import {
   advanceReceptionGrill,
   clearReceptionGrill,
@@ -80,16 +64,32 @@ import {
   type GrillConfirmationPayload,
 } from '../capability/grill-confirmation.js';
 import {
-  buildTeamResumeContext,
-  listTeamResumeIntakeHandoffs,
-  resolveTeamRootSessionId,
-  type TeamResumeContext,
-  type TeamResumeHandoff,
-} from '../../team/team-resume-context.js';
-import {
   buildAuxiliaryTeamInstructionPrefix,
   prependAuxiliaryTeamInstructionPrefix,
 } from '../../team/team-auxiliary-instruction-stack.js';
+import {
+  FALLBACK_ACK_ALREADY_RUNNING,
+  FALLBACK_ACK_DEFERRED_ACTIVE_HANDOFF,
+  FALLBACK_ACK_NO_LLM,
+  FALLBACK_ACK_ORCHESTRATION_IN_FLIGHT,
+  buildFastLaneAck,
+  buildLlmFailureAck,
+  buildRouterFailureAck,
+  buildSuccessAck,
+  writeAck,
+  writeAckOnce,
+} from './reception-ack.js';
+import {
+  hasActiveHandoffFor,
+  hasActiveTeamWorkForReception,
+  supersedeFailedHandoffsForNewRound,
+} from './reception-round-guards.js';
+import {
+  buildRouteLlmContext,
+  loadWorkspaceSnapshotForReception,
+  tryResumePreviousWork,
+  workspacePlanningArtifactsReady,
+} from './reception-resume.js';
 
 export const INTERACTION_AGENT_PROMPT_TEMPLATE = (
   intent: string,
@@ -125,52 +125,6 @@ function extractField(text: string, label: string): string | null {
   const pattern = new RegExp(`【${label}】(.+?)(?:【|$)`, 's');
   const match = pattern.exec(text);
   return match?.[1]?.trim() ?? null;
-}
-
-/**
- * 用户重新发消息开启新一轮规划时，自动作废旧链路遗留的 failed handoff：
- * 保留失败原因用于诊断，但状态收敛为 cancelled，避免长期计入 runtime health
- * 的 handoff_failure，或被「一键重试可恢复失败」按旧 payload 误重派。
- */
-function supersedeFailedHandoffsForNewRound(input: {
-  userId: string;
-  receptionSessionId: string;
-  clientRequestId: string;
-}): void {
-  try {
-    const sessionRow = sqliteGet<{ metadata_json: string | null }>(
-      `SELECT metadata_json FROM sessions WHERE id = ? AND user_id = ? LIMIT 1`,
-      [input.receptionSessionId, input.userId],
-    );
-    const rootSessionId =
-      resolveTeamRootSessionId({
-        metadataJson: sessionRow?.metadata_json ?? null,
-        sessionId: input.receptionSessionId,
-        userId: input.userId,
-      }) ?? input.receptionSessionId;
-    const cancelledIds = cancelSupersededFailedHandoffs({
-      userId: input.userId,
-      rootSessionId,
-      exceptClientRequestId: input.clientRequestId,
-    });
-    for (const handoffId of cancelledIds) {
-      const record = getHandoff({ userId: input.userId, handoffId });
-      if (!record) {
-        continue;
-      }
-      publishHandoffEvent({
-        type: 'handoff.cancelled',
-        record,
-        payload: { reason: 'superseded-by-new-round' },
-      });
-    }
-  } catch (err) {
-    logGatewayWarn(
-      `[reception-orchestrator] 清理上一轮 failed handoff 失败：${
-        err instanceof Error ? err.message : String(err)
-      }`,
-    );
-  }
 }
 
 function normalizeReceptionStreamClientRequestId(raw: string): string {
@@ -270,24 +224,6 @@ export interface OrchestrateReceptionResult {
   rewrittenIntent?: string;
   recommendedRole?: string;
   recommendedNextStep?: string;
-}
-
-/**
- * 检查 reception session 是否已有活跃的 handoff（pending/claimed/running）。
- * 有的话就跳过，避免一次输入触发多个并行 c 链路。
- */
-function hasActiveHandoffFor(receptionSessionId: string): boolean {
-  // 只看 reception 自己发出的 handoff：下游 PM1→PM2 / executor 活跃时，
-  // 用户「继续」或升级流程仍可创建续接 handoff（既有续接语义，见
-  // `仅 executor handoff 活跃时，续接回溯历史 intake` 与「升级时从当前进度续接」）。
-  const rows = sqliteAll<{ id: string }>(
-    `SELECT id FROM handoff_records
-     WHERE from_session_id = ?
-       AND state IN ('pending', 'claimed', 'running')
-     LIMIT 1`,
-    [receptionSessionId],
-  );
-  return rows.length > 0;
 }
 
 /**
@@ -409,6 +345,8 @@ async function runReceptionOrchestrationBody(
   streamClientRequestId: string,
 ): Promise<OrchestrateReceptionResult> {
   const activeHandoffExists = (): boolean => hasActiveHandoffFor(input.receptionSessionId);
+  const activeTeamWorkExists = (): boolean =>
+    hasActiveTeamWorkForReception(input.receptionSessionId);
   // 本轮主对话历史只读取一次：路由 / 改写共用同一份快照，避免路由期间
   // 并发到达的后续用户消息被改写模型误当成本轮历史。
   let turnConversationHistory: string | null | undefined;
@@ -914,7 +852,7 @@ async function runReceptionOrchestrationBody(
       sessionId: input.receptionSessionId,
       // 快车道回答期间后台 handoff 可能仍在运行：回复结束后恢复“等待下游”状态；
       // 没有活跃 handoff 才回 idle。否则顶部进度条会把进行中的团队任务误报为空闲。
-      substate: hasActiveHandoffFor(input.receptionSessionId)
+      substate: activeTeamWorkExists()
         ? SUBSTATES_RECEPTION.AWAITING_DOWNSTREAM
         : SUBSTATES_RECEPTION.IDLE,
       userId: input.userId,
@@ -941,14 +879,15 @@ async function runReceptionOrchestrationBody(
     );
   }
 
-  // 非直答分支（clarify 除外）会创建/推进后台工作。后台任务进行中时不能并行
-  // 再起第二条 PM1/PM2 链，但主对话仍应即时响应：工作意图回执后转 deferred，
-  // 续接/升级指令直接确认当前任务正在运行。
-  if (activeHandoffExists() && routeResult.decision !== 'clarify') {
+  // 非直答分支（clarify 除外）会创建/推进后台工作。只要接待层自身或整棵团队子树
+  // 仍有活跃 handoff，就不能并行再起第二条 PM1/PM2 链；但主对话仍应即时响应：
+  // 新工作意图回执后转 deferred，续接指令仅在没有接待层活跃 handoff 时才允许继续。
+  if (routeResult.decision !== 'clarify') {
     if (routeResult.decision === 'resume') {
-      return acknowledgeAlreadyRunning();
+      if (activeHandoffExists()) return acknowledgeAlreadyRunning();
+    } else if (activeTeamWorkExists()) {
+      return deferWorkForActiveHandoff();
     }
-    return deferWorkForActiveHandoff();
   }
 
   /**
@@ -1268,15 +1207,32 @@ async function runReceptionOrchestrationBody(
     return { triggered: false, reason: 'llm-failed' };
   }
 
-  const rewrittenIntent = extractField(rewritten, '改写结果') || rewritten;
-  const recommendedRole = extractField(rewritten, '推荐角色') || 'planner';
-  const recommendedNextStep =
+  let rewrittenIntent = extractField(rewritten, '改写结果') || rewritten;
+  let recommendedRole = extractField(rewritten, '推荐角色') || 'planner';
+  let recommendedNextStep =
     extractField(rewritten, '下一步') ||
     '可将这条改写结果继续落到 Team 任务、共享运行跟进项或执行角色分工。';
+  // 确定性兜底：模型改写被历史任务线 / 证据归档带偏时，拒绝使用改写结果，
+  // 回退为用户的原始意图（仍会进入后续的轻量直达路径判定）。
+  if (isIntentRewriteDriftedFromSource(input.userIntent, rewrittenIntent)) {
+    logGatewayWarn(
+      `[reception-orchestrator] 意图改写偏离原始目标，回退为原始意图：source=${input.userIntent.slice(0, 120)} rewritten=${rewrittenIntent.slice(0, 160)}`,
+    );
+    rewrittenIntent = input.userIntent.trim();
+    const directExecution = isDirectExecutionOperationIntent(input.userIntent);
+    if (directExecution) {
+      recommendedRole = 'executor';
+      recommendedNextStep = '直接交给执行层执行用户请求的操作并验证实际结果。';
+    } else {
+      recommendedNextStep = '按用户原始意图重新拆解并执行。';
+    }
+  }
 
   // 创建 handoff(reception → pm1)，把意图 + workspace id 都塞进 payload，
-  // pm1-runner 会从 payload 里读 teamWorkspaceId 来注入 constitution
-  if (activeHandoffExists()) {
+  // pm1-runner 会从 payload 里读 teamWorkspaceId 来注入 constitution。
+  // 改写 LLM 往返可能持续数十秒，期间下游可能冒出新的活跃 handoff，必须再判一次
+  // 整个团队子树，避免同一接待会话同时存在两条 PM1→PM2 工作流。
+  if (activeTeamWorkExists()) {
     return deferWorkForActiveHandoff();
   }
   supersedeFailedHandoffsForNewRound({
@@ -1287,7 +1243,8 @@ async function runReceptionOrchestrationBody(
   // 执行型操作（本地 docker 部署 / 启动 / 重启等）走轻量直达路径：
   // PM1 用确定性模板生成最小合规产物并交给 PM2 派发，不再让需求卡在三段
   // LLM 规划与格式校验上。方案审批后的落地仍走完整规划路径。
-  const executionFastPath = !approvedPlan && isDirectExecutionOperationIntent(input.userIntent);
+  const executionFastPath =
+    !approvedPlan && shouldUseExecutionFastPath(input.userIntent, rewrittenIntent);
   const handoff = createHandoff({
     userId: input.userId,
     fromSessionId: input.receptionSessionId,
@@ -1359,6 +1316,7 @@ async function runReceptionOrchestrationBody(
         recommendedNextStep,
         handoffId: handoff.id,
         ...(resolvedDepth ? { orchestrationDepth: resolvedDepth } : {}),
+        ...(executionFastPath ? { executionFastPath: true } : {}),
       }),
     );
   }
@@ -1370,621 +1328,6 @@ async function runReceptionOrchestrationBody(
     recommendedRole,
     recommendedNextStep,
   };
-}
-
-// ─── 内部：写 reception 端的 assistant ack 消息 ─────────────────────────────
-
-const FALLBACK_ACK_DEFERRED_ACTIVE_HANDOFF =
-  '收到。当前已有任务在后台执行中，这条消息已记录；等当前任务收尾后我会自动继续处理，不需要你重复发送。';
-const FALLBACK_ACK_ALREADY_RUNNING =
-  '收到。当前任务已经在后台运行中，无需重复触发；完成后会自动通知你。';
-const FALLBACK_ACK_ORCHESTRATION_IN_FLIGHT =
-  '收到。上一条消息正在处理中，这条消息已记录，稍后会自动继续处理。';
-const FALLBACK_ACK_NO_LLM = '收到。当前没有可用的辅助 LLM 配置，无法自动派发，请稍后重试。';
-const FALLBACK_ACK_LLM_FAILED = '收到，但团队暂时没能接管这条需求：意图改写调用失败。';
-
-/**
- * 路由 LLM 调用失败时写给用户的提示。
- *
- * 与「意图不明确」区分开：路由模型超时 / 鉴权失败 / 限流时，团队并没有真正
- * 判断用户意图，不能回一句「我需要更多信息」把责任推给用户。写成前端
- * `parseTeamRuntimeNotice` 可识别的结构化提示（标题 + 原因 + 下一步 + 技术详情）。
- */
-function describeRouterFailure(error: string): string {
-  const normalized = error.trim();
-  if (normalized.length === 0) return '路由模型暂时不可用';
-  if (/timeout|timed out|abort/i.test(normalized)) return '路由模型响应超时（8 秒）';
-  if (/格式不匹配/.test(normalized)) return '路由模型返回格式异常';
-  if (/401|403|unauthorized|forbidden|api[\s_-]*key|auth/i.test(normalized)) {
-    return '路由模型鉴权失败，请检查 API Key 与权限配置';
-  }
-  if (/429|rate[\s_-]*limit|quota|insufficient/i.test(normalized)) {
-    return '路由模型请求被限流或配额不足';
-  }
-  return '路由模型调用失败，请检查模型配置与网络';
-}
-
-function buildRouterFailureAck(error: string): string {
-  return [
-    '⚠️ 团队暂时没能接管这条需求：意图路由调用失败。',
-    '',
-    `**原因**：${describeRouterFailure(error)}`,
-    '**下一步**：请稍后重试，或检查模型配置 / 网络 / 配额后重新发送。',
-    '',
-    `_技术详情：${error}_`,
-  ].join('\n');
-}
-
-/**
- * 意图改写失败时的 ack：必须带真实原因 + 涉及模型 + 上游地址，并区分「重试有效 /
- * 无效」。不要退化成一句「请稍后重试」——对 401/403 这类配置类错误那是误导。
- */
-function buildLlmFailureAck(input: {
-  description: UpstreamErrorUserDescription;
-  model: string;
-  providerType?: string;
-  apiBaseUrl: string;
-}): string {
-  const modelLabel = input.providerType
-    ? `\`${input.model}\`（${input.providerType}）`
-    : `\`${input.model}\``;
-  const lines = [
-    FALLBACK_ACK_LLM_FAILED,
-    '',
-    input.description.message,
-    '',
-    `_涉及模型：${modelLabel} @ ${describeUpstreamHost(input.apiBaseUrl)} · 重试是否有效：${
-      input.description.retryable ? '是' : '否（需先修复配置）'
-    }_`,
-  ];
-  return lines.join('\n');
-}
-
-/** 只暴露上游主机名（不泄漏路径与查询串），便于用户核对是哪家平台出的问题。 */
-function describeUpstreamHost(apiBaseUrl: string): string {
-  try {
-    return new URL(apiBaseUrl).host;
-  } catch {
-    return apiBaseUrl;
-  }
-}
-
-function buildSuccessAck(input: {
-  rewrittenIntent: string;
-  recommendedRole: string;
-  recommendedNextStep: string;
-  handoffId: string;
-  orchestrationDepth?: OrchestrationDepth;
-}): string {
-  return [
-    '已收到你的需求，团队开始接管。',
-    '',
-    ...(input.orchestrationDepth ? [describeOrchestrationDepth(input.orchestrationDepth), ''] : []),
-    `**改写后的意图**：${input.rewrittenIntent}`,
-    `**推荐起点角色**：${input.recommendedRole}`,
-    `**下一步**：${input.recommendedNextStep}`,
-    '',
-    `_派发记录：handoff \`${input.handoffId.slice(0, 8)}\`_`,
-  ].join('\n');
-}
-
-/**
- * T-17 深度可见：让用户知道本次按哪个深度执行、以及如何升级。
- * L1 走的是另一条快车道文案（见 buildFastLaneAck）。
- */
-function describeOrchestrationDepth(depth: OrchestrationDepth): string {
-  const label: Record<OrchestrationDepth, string> = {
-    L0: 'L0（只读回答）',
-    L1: 'L1（小改动直接执行）',
-    L2: 'L2（同模块改动）',
-    L3: 'L3（跨模块 / 高风险改动）',
-  };
-  return `**编排深度**：本次按 ${label[depth]} 执行。如需完整流程（规划 + 派发 + 双评审），回复「升级为完整流程」即可。`;
-}
-
-/** L1 快车道的可见说明：明确没有创建规划与派发，并给出升级入口。 */
-function buildFastLaneAck(): string {
-  return [
-    '**编排深度**：本次按 L1（小改动直接执行）处理，未创建规划与派发。',
-    '',
-    '如需完整流程（规划 + 派发 + 双评审），回复「升级为完整流程」即可。',
-  ].join('\n');
-}
-
-function writeAck(userId: string, sessionId: string, text: string): void {
-  try {
-    appendSessionMessageV2({
-      sessionId,
-      userId,
-      role: 'assistant',
-      agentId: 'interaction-agent',
-      content: [{ type: 'text', text }],
-    });
-  } catch (err) {
-    logGatewayWarn(
-      `[reception-orchestrator] 写 ack 消息失败：${err instanceof Error ? err.message : String(err)}`,
-    );
-  }
-}
-
-/** 写一条带稳定请求键的 ack；同一 inbound 反复 defer/确认时只落一次。 */
-function writeAckOnce(
-  userId: string,
-  sessionId: string,
-  text: string,
-  clientRequestId: string,
-): void {
-  try {
-    const existing = getSessionMessageByRequestId({
-      sessionId,
-      userId,
-      clientRequestId,
-      role: 'assistant',
-    });
-    if (existing) {
-      return;
-    }
-    appendSessionMessageV2({
-      sessionId,
-      userId,
-      role: 'assistant',
-      agentId: 'interaction-agent',
-      content: [{ type: 'text', text }],
-      clientRequestId,
-    });
-  } catch (err) {
-    logGatewayWarn(
-      `[reception-orchestrator] 写幂等 ack 失败：${err instanceof Error ? err.message : String(err)}`,
-    );
-  }
-}
-
-// ─── 路径 D：resume 续接逻辑 ─────────────────────────────────────────────────
-
-/**
- * 自动识别 reception 会话工作区 `.agentdocs/tasks.md` 的待办任务摘要。
- *
- * 供 interaction-agent 意图改写使用：新会话的数据库任务图可能为空，但工作区里
- * 已有上一轮规划留下的任务清单，改写时必须把它作为事实带入。
- */
-async function loadWorkspaceSnapshotForReception(input: {
-  userId: string;
-  receptionSessionId: string;
-}): Promise<WorkspaceTaskSnapshot | null> {
-  try {
-    const sessionRow = sqliteGet<{ metadata_json: string | null }>(
-      `SELECT metadata_json FROM sessions WHERE id = ? AND user_id = ? LIMIT 1`,
-      [input.receptionSessionId, input.userId],
-    );
-    if (!sessionRow?.metadata_json) return null;
-    const workspacePath = resolveSessionWorkspacePath({
-      metadataJson: sessionRow.metadata_json,
-      sessionId: input.receptionSessionId,
-      userId: input.userId,
-    });
-    if (!workspacePath) return null;
-    return await readWorkspaceTaskSnapshot(workspacePath);
-  } catch (err) {
-    logGatewayWarn(
-      `[reception-orchestrator] 读取工作区任务上下文失败：${err instanceof Error ? err.message : String(err)}`,
-    );
-    return null;
-  }
-}
-
-function workspacePlanningArtifactsReady(snapshot: WorkspaceTaskSnapshot | null): boolean {
-  return Boolean(
-    snapshot &&
-    snapshot.pendingTaskCount > 0 &&
-    ['spec.md', 'plan.md', 'tasks.md'].every((file) => snapshot.artifactFiles.includes(file)),
-  );
-}
-
-/**
- * 为 LLM 路由器构建任务上下文摘要。
- *
- * 查找当前 reception session 关联的 team root session，如果有未完成任务，
- * 把任务标题和状态做成简短摘要，让 LLM 能据此判断用户是否想续接。
- * 失败时返回 null（LLM 在无上下文情况下会默认走 orchestrate）。
- */
-async function buildRouteLlmContext(input: {
-  userId: string;
-  receptionSessionId: string;
-  streamClientRequestId?: string | null;
-  conversationHistory?: string | null;
-}): Promise<RouteLlmContext | null> {
-  // 主对话历史是独立于任务图的上下文：即使没有任何未完成任务，
-  // 也要把「刚才那个」「对，就这样」这类指代带进路由判断。
-  const conversationHistory =
-    input.conversationHistory !== undefined
-      ? input.conversationHistory
-      : buildReceptionConversationHistory({
-          sessionId: input.receptionSessionId,
-          userId: input.userId,
-          excludeClientRequestId: input.streamClientRequestId ?? null,
-        });
-  const withHistory = (
-    base: Pick<RouteLlmContext, 'previousTaskSummary' | 'incompleteTaskCount'>,
-  ): RouteLlmContext => (conversationHistory ? { ...base, conversationHistory } : base);
-  const emptyContext = { previousTaskSummary: null, incompleteTaskCount: 0 };
-
-  try {
-    const sessionRow = sqliteGet<{ metadata_json: string | null }>(
-      `SELECT metadata_json FROM sessions WHERE id = ? AND user_id = ? LIMIT 1`,
-      [input.receptionSessionId, input.userId],
-    );
-    if (!sessionRow) {
-      return conversationHistory ? withHistory(emptyContext) : null;
-    }
-
-    const rootSessionId = resolveTeamRootSessionId({
-      metadataJson: sessionRow.metadata_json,
-      sessionId: input.receptionSessionId,
-      userId: input.userId,
-    });
-    if (!rootSessionId) {
-      return conversationHistory ? withHistory(emptyContext) : null;
-    }
-
-    const resumeContext = await buildTeamResumeContext({
-      rootSessionId,
-      userId: input.userId,
-    });
-    if (!resumeContext) {
-      return withHistory(emptyContext);
-    }
-
-    const taskLines = resumeContext.incompleteTasks
-      .slice(0, 5)
-      .map(
-        (task, index) =>
-          `${index + 1}. ${task.title}（${taskStatusLabel(task.status)}${task.roleLayer ? ` / ${task.roleLayer}` : ''}）`,
-      );
-    // 规划阶段失败时任务图可能为空，但上一轮 handoff 的 payload 仍带着原始任务目标；
-    // 不把这段目标给路由器，模型就会以为本会话「没有历史任务」，把「继续」判成 CLARIFY。
-    const handoffLines = resumeContext.activeHandoffs
-      .map((handoff) => ({ handoff, goal: resolveResumeHandoffGoal(handoff) }))
-      .filter((entry): entry is { handoff: TeamResumeHandoff; goal: string } => entry.goal !== null)
-      .slice(0, 3)
-      .map(({ handoff, goal }, index) => {
-        return `${index + 1}. ${goal}（${handoff.state} / ${handoff.toRoleLayer}${
-          handoff.failureReason ? ` / ${handoff.failureReason.slice(0, 120)}` : ''
-        }）`;
-      });
-    const summaryParts: string[] = [];
-    if (taskLines.length > 0) {
-      summaryParts.push(`未完成任务：\n${taskLines.join('\n')}`);
-    }
-    if (handoffLines.length > 0) {
-      summaryParts.push(`最近任务目标：\n${handoffLines.join('\n')}`);
-    }
-    if (summaryParts.length === 0) {
-      return withHistory(emptyContext);
-    }
-
-    return withHistory({
-      previousTaskSummary: summaryParts.join('\n'),
-      incompleteTaskCount: resumeContext.incompleteTasks.length + handoffLines.length,
-    });
-  } catch (err) {
-    logGatewayWarn(
-      `[reception-orchestrator] 构建 LLM 路由上下文失败：${err instanceof Error ? err.message : String(err)}`,
-    );
-    return conversationHistory ? withHistory(emptyContext) : null;
-  }
-}
-
-interface TryResumeResult {
-  handled: boolean;
-  result?: OrchestrateReceptionResult;
-  /** 当 handled=false 时，给用户的降级提示（可选） */
-  fallbackMessage?: string;
-}
-
-const RESUME_INTENT_TEMPLATE_PREFIX = '【续接模式】';
-
-function isResumeTemplateIntent(intent: string | null | undefined): boolean {
-  return typeof intent === 'string' && intent.trim().startsWith(RESUME_INTENT_TEMPLATE_PREFIX);
-}
-
-function isResumeCommandLiteral(intent: string | null | undefined): boolean {
-  return typeof intent === 'string' && isResumeCommandIntent(intent.trim());
-}
-
-function readUsableResumeIntent(intent: string | null | undefined): string | null {
-  if (typeof intent !== 'string') return null;
-  const trimmed = intent.trim();
-  if (!trimmed) return null;
-  if (isResumeTemplateIntent(trimmed)) return null;
-  if (isResumeCommandLiteral(trimmed)) return null;
-  return trimmed;
-}
-
-function resolveResumeHandoffIntent(handoff: TeamResumeHandoff | null): {
-  sourceIntent: string | null;
-  goal: string | null;
-} {
-  if (!handoff) {
-    return { sourceIntent: null, goal: null };
-  }
-  const sourceIntent = readUsableResumeIntent(handoff.sourceIntent);
-  const rewrittenIntent = readUsableResumeIntent(handoff.rewrittenIntent);
-  const rewrittenIsTemplate = isResumeTemplateIntent(handoff.rewrittenIntent);
-  const goal =
-    sourceIntent && (rewrittenIsTemplate || !rewrittenIntent)
-      ? sourceIntent
-      : (rewrittenIntent ?? sourceIntent);
-  return {
-    sourceIntent: sourceIntent ?? rewrittenIntent,
-    goal,
-  };
-}
-
-/**
- * 取 handoff 携带的原任务目标。
- *
- * 续接 handoff 自身的 rewrittenIntent 是「【续接模式】…」指令模板，再次续接时
- * 应回到它的 sourceIntent（始终是用户最初的任务表述），避免把续接模板层层嵌套。
- * 同时过滤「继续 / 重试」等续接指令字面量，避免被当成原任务目标继续传播。
- */
-function resolveResumeHandoffGoal(handoff: TeamResumeHandoff): string | null {
-  return resolveResumeHandoffIntent(handoff).goal;
-}
-
-/**
- * 尝试续接上次未完成任务。
- *
- * 流程：
- *   1. 从 reception session 的 metadata 解析出 team root session id
- *   2. 构建 team resume context（未完成任务 / 活跃 handoff / 已有产物）
- *   3. 如果有可恢复的工作 → 创建 handoff(reception→pm1)，payload 标记 isResume=true，
- *      把 resume context 摘要注入 payload，PM1 收到后优先续接而非重新规划
- *   4. 如果没有可恢复的工作 → 返回 handled=false，降级走路径 C
- */
-async function tryResumePreviousWork(input: {
-  userId: string;
-  receptionSessionId: string;
-  userIntent: string;
-  teamWorkspaceId: string | null;
-  persistAck: boolean;
-  streamClientRequestId: string;
-}): Promise<TryResumeResult> {
-  // 1. 解析 root session id
-  const sessionRow = sqliteGet<{ metadata_json: string | null }>(
-    `SELECT metadata_json FROM sessions WHERE id = ? AND user_id = ? LIMIT 1`,
-    [input.receptionSessionId, input.userId],
-  );
-  if (!sessionRow) {
-    return { handled: false };
-  }
-
-  const rootSessionId = resolveTeamRootSessionId({
-    metadataJson: sessionRow.metadata_json,
-    sessionId: input.receptionSessionId,
-    userId: input.userId,
-  });
-  if (!rootSessionId) {
-    // 没有 team metadata → 不是 team session，无法续接
-    return { handled: false };
-  }
-
-  // 2. 构建 resume context
-  let resumeContext: TeamResumeContext | null = null;
-  try {
-    resumeContext = await buildTeamResumeContext({
-      rootSessionId,
-      userId: input.userId,
-    });
-  } catch (err) {
-    logGatewayWarn(
-      `[reception-orchestrator] 构建 resume context 失败：${err instanceof Error ? err.message : String(err)}`,
-    );
-    return { handled: false };
-  }
-
-  // 3. 检查是否有可恢复的工作
-  if (!resumeContext || !hasRecoverableWork(resumeContext)) {
-    return {
-      handled: false,
-      fallbackMessage: `当前没有未完成的任务可以续接。我会把你的输入当作新需求处理。`,
-    };
-  }
-
-  // 4. 有可恢复的工作 → 创建 resume handoff，跳过 LLM 意图改写
-  const incompleteTaskSummary = resumeContext.incompleteTasks
-    .slice(0, 5)
-    .map(
-      (task, index) =>
-        `${index + 1}. ${task.title}（${taskStatusLabel(task.status)}${task.roleLayer ? ` / ${task.roleLayer}` : ''}）`,
-    )
-    .join('\n');
-  // 上一轮 handoff 的原始目标必须带进续接 handoff：规划层在生成任务图前失败时
-  // 没有任何 task / artifact 可读，只给 PM1「继续」二字会让它忘记本会话的任务。
-  // 优先取接待层 → 规划层的 handoff：下游派发 handoff 的 goal 只是单个子任务，
-  // 不能拿来当整场会话的原任务目标。当前活跃 handoff 里没有可用 intake 目标时，
-  // 回溯会话树历史 reception→pm1 handoff（包括已终结的）找回原始任务。
-  const activeIntakeHandoff =
-    resumeContext.activeHandoffs.find((handoff) => {
-      if (handoff.fromRoleLayer !== 'reception' || handoff.toRoleLayer !== 'pm1') {
-        return false;
-      }
-      return resolveResumeHandoffIntent(handoff).goal !== null;
-    }) ?? null;
-  const intakeHandoff =
-    activeIntakeHandoff ??
-    listTeamResumeIntakeHandoffs({
-      rootSessionId,
-      userId: input.userId,
-    }).find((handoff) => resolveResumeHandoffIntent(handoff).goal !== null) ??
-    null;
-  const resolvedIntakeIntent = resolveResumeHandoffIntent(intakeHandoff);
-  const fallbackGoalFromContext =
-    resumeContext.incompleteTasks
-      .slice(0, 3)
-      .map((task) => task.title.trim())
-      .filter((title) => title.length > 0)
-      .join('；') ||
-    resumeContext.artifacts[0]?.title.trim() ||
-    null;
-  const originalGoal = resolvedIntakeIntent.goal ?? fallbackGoalFromContext;
-  const nonCommandUserIntent = isResumeCommandLiteral(input.userIntent)
-    ? null
-    : input.userIntent.trim() || null;
-  const originalSourceIntent =
-    resolvedIntakeIntent.sourceIntent ?? nonCommandUserIntent ?? originalGoal;
-  const resumeSummaryParts = [
-    originalGoal ? `原任务目标：${originalGoal}` : null,
-    incompleteTaskSummary
-      ? `未完成任务概览：\n${incompleteTaskSummary}`
-      : originalGoal
-        ? null
-        : '未完成任务概览：\n（暂无任务图记录）',
-  ].filter((part): part is string => part !== null);
-  const rewrittenIntent = [
-    '【续接模式】用户请求继续上次未完成的任务。',
-    ...resumeSummaryParts,
-  ].join('\n\n');
-
-  const workspaceSnapshot = await loadWorkspaceSnapshotForReception({
-    userId: input.userId,
-    receptionSessionId: input.receptionSessionId,
-  });
-  const reuseWorkspaceArtifacts =
-    shouldAdoptWorkspaceArtifactsForIntent(input.userIntent, { resume: true }) &&
-    workspacePlanningArtifactsReady(workspaceSnapshot);
-
-  if (hasActiveHandoffFor(input.receptionSessionId)) {
-    if (input.persistAck) {
-      writeAckOnce(
-        input.userId,
-        input.receptionSessionId,
-        FALLBACK_ACK_ALREADY_RUNNING,
-        `${input.streamClientRequestId}:already-running:ack`,
-      );
-    }
-    return {
-      handled: true,
-      result: { triggered: false, reason: 'already-running' },
-    };
-  }
-
-  supersedeFailedHandoffsForNewRound({
-    userId: input.userId,
-    receptionSessionId: input.receptionSessionId,
-    clientRequestId: input.streamClientRequestId,
-  });
-  const handoff = createHandoff({
-    userId: input.userId,
-    fromSessionId: input.receptionSessionId,
-    fromRoleLayer: 'reception',
-    toRoleLayer: 'pm1',
-    clientRequestId: input.streamClientRequestId,
-    payload: {
-      ...(originalSourceIntent ? { sourceIntent: originalSourceIntent } : {}),
-      rewrittenIntent,
-      recommendedRole: 'planner',
-      recommendedNextStep: originalGoal
-        ? '按原任务目标继续推进；读取已有 spec/plan/tasks 产物，不要重新规划已完成的部分。'
-        : '读取已有 spec/plan/tasks 产物，续接未完成任务，不要重新规划已完成的部分。',
-      teamWorkspaceId: input.teamWorkspaceId,
-      isResume: true,
-      resumeRootSessionId: rootSessionId,
-      ...(originalGoal ? { resumeGoal: originalGoal } : {}),
-      ...(reuseWorkspaceArtifacts ? { reuseWorkspaceArtifacts: true } : {}),
-    },
-  });
-
-  publishHandoffEvent({
-    type: 'handoff.created',
-    record: handoff,
-    payload: {
-      orchestrator: 'reception-resume',
-      ...(originalSourceIntent ? { sourceIntent: originalSourceIntent } : {}),
-      rewrittenIntent: '续接上次未完成任务',
-    },
-  });
-
-  setSubstate({
-    sessionId: input.receptionSessionId,
-    substate: SUBSTATES_RECEPTION.AWAITING_DOWNSTREAM,
-    userId: input.userId,
-    roleLayer: 'reception',
-  });
-
-  publishTeamEvent({
-    type: 'session.inbound.submitted',
-    sessionId: input.receptionSessionId,
-    taskId: handoff.id,
-    layer: 'reception',
-    timestamp: Date.now(),
-    userId: input.userId,
-    payload: {
-      messageType: 'user_input',
-      orchestratedHandoffId: handoff.id,
-      rewrittenIntent: '续接上次未完成任务',
-      recommendedRole: 'planner',
-      recommendedNextStep: '续接未完成任务',
-      isResume: true,
-    },
-  });
-
-  if (input.persistAck) {
-    const taskCount = resumeContext.incompleteTasks.length;
-    const handoffCount = resumeContext.activeHandoffs.length;
-    writeAck(
-      input.userId,
-      input.receptionSessionId,
-      [
-        '收到，续接上次未完成的工作。',
-        '',
-        `**当前状态**：${taskCount} 个未完成任务，${handoffCount} 个活跃交接`,
-        '',
-        ...(incompleteTaskSummary
-          ? [
-              '**未完成任务**：',
-              incompleteTaskSummary,
-              ...(resumeContext.incompleteTasks.length > 5
-                ? [`- 另有 ${resumeContext.incompleteTasks.length - 5} 个未完成任务已省略。`]
-                : []),
-            ]
-          : originalGoal
-            ? [`**原任务目标**：${originalGoal}`]
-            : ['**未完成任务**：', '（暂无任务图记录）']),
-        '',
-        `_续接记录：handoff \`${handoff.id.slice(0, 8)}\`_`,
-      ].join('\n'),
-    );
-  }
-
-  return {
-    handled: true,
-    result: {
-      triggered: true,
-      handoffId: handoff.id,
-      rewrittenIntent: '续接上次未完成任务',
-      recommendedRole: 'planner',
-      recommendedNextStep: '续接未完成任务',
-    },
-  };
-}
-
-function hasRecoverableWork(context: TeamResumeContext): boolean {
-  return context.incompleteTasks.length > 0 || context.activeHandoffs.length > 0;
-}
-
-function taskStatusLabel(status: string): string {
-  switch (status) {
-    case 'running':
-      return '运行中';
-    case 'blocked':
-      return '阻塞';
-    case 'pending':
-      return '待执行';
-    case 'failed':
-      return '失败待管控';
-    default:
-      return status;
-  }
 }
 
 // ─── L1.4 audit log（路由决策记录） ─────────────────────────────────────────

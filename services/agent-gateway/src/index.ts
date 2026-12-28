@@ -9,6 +9,7 @@ import authPlugin from './infra/auth.js';
 import { registerErrorHandler } from './infra/error-handler.js';
 import { bindGatewayLogger, logGatewayInfo } from './infra/gateway-logger.js';
 import { markGatewayShuttingDown } from './infra/gateway-lifecycle.js';
+import { markHandoffGracefulShutdown } from './handoff/store/checkpoint-recovery.js';
 import { runShutdownStep } from './infra/shutdown-step.js';
 import { acquireDataDirLock, type DataDirLock } from './infra/file-lock.js';
 import { abortAllInFlightStreamRequests } from './routes/stream-cancellation.js';
@@ -24,6 +25,7 @@ import {
   migrate,
   sqliteGet,
   sqliteRun,
+  startPeriodicWalCheckpoint,
   WORKSPACE_ROOTS,
 } from './infra/db.js';
 import { bootV2Runtime, getRuntimeFlags, shutdownV2Runtime } from './v2-runtime/index.js';
@@ -480,6 +482,9 @@ app.addHook('onClose', async () => {
   // error 分支，它据此判断「失败源是自己」而不落库、不推送）；abort 必须早于
   // `closeDb()`（回合收尾仍要写终态）；有界等待（不能把退出挂死）。
   markGatewayShuttingDown();
+  // 记录本次退出是优雅关闭：下次启动恢复不把这次中断计入 crash_retry_count
+  // （watch 热重载 / 正常重启不应让同一 handoff 累计到最大崩溃重试上限）。
+  markHandoffGracefulShutdown();
   try {
     const abortResult = await abortAllInFlightStreamRequests({
       timeoutMs: GATEWAY_SHUTDOWN_ABORT_TIMEOUT_MS,
@@ -523,6 +528,25 @@ app.addHook('onClose', async () => {
   await runShutdownStep('backgroundScheduler.stopAll', () => backgroundScheduler.stopAll(), {
     logger: app.log,
   });
+  await runShutdownStep(
+    'handoff.stopWatcher',
+    async () => {
+      const { stopHandoffWatcher } = await import('./handoff/runner/watcher.js');
+      await stopHandoffWatcher();
+    },
+    { logger: app.log },
+  );
+  await runShutdownStep(
+    'handoff.pauseScheduledTasks',
+    async () => {
+      const { getBackgroundTaskScheduler } = await import('./handoff/runner/scheduler.js');
+      const paused = getBackgroundTaskScheduler().pauseAll();
+      if (paused > 0) {
+        app.log.info({ paused }, 'gateway shutdown: 已暂停在途 handoff 调度任务');
+      }
+    },
+    { logger: app.log },
+  );
   await runShutdownStep(
     'handoff.stopInboundDeliveries',
     async () => {
@@ -1091,6 +1115,18 @@ try {
       app.log.warn(payload, message);
     },
   });
+
+  // 周期性小步 WAL checkpoint：避免 `wal_autocheckpoint` 在单次 COMMIT 里
+  // 一次性回写十几 MB 的脏页把事件循环停摆几十~上千毫秒（见
+  // `infra/wal-checkpoint-scheduler.ts`）。纯维护任务，启动失败不得阻断服务。
+  step = bootLogger.start('gateway.wal-checkpoint');
+  try {
+    startPeriodicWalCheckpoint();
+    bootLogger.succeed(step);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    bootLogger.fail(step, message);
+  }
 
   // 待发队列的空闲兜底扫描（每 60s 一轮）。
   //

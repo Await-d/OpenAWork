@@ -5,6 +5,7 @@ import {
   chromium,
   firefox,
   webkit,
+  type CDPSession,
   type Browser,
   type BrowserContext,
   type BrowserContextOptions,
@@ -20,7 +21,20 @@ import {
   type ViewportSize,
 } from 'playwright';
 
+import {
+  A11yRefStore,
+  buildCompactA11ySnapshot,
+  UNIQUE_SELECTOR_FUNCTION,
+  type BrowserA11yCompactSnapshot,
+  type CdpA11yNodeInput,
+} from './a11y-refs.js';
 import { withHeadedEnvOverride } from './launch-options.js';
+import {
+  pairNetworkRequests,
+  trimPendingNetworkState,
+  type PendingCdpRequest,
+  type PendingNetworkMatch,
+} from './network-pairing.js';
 
 export type SupportedBrowserEngine = 'chromium' | 'firefox' | 'webkit';
 
@@ -81,15 +95,31 @@ export interface EvaluatePageFunctionResult<T> {
 /** 控制台消息级别（已把 Playwright 的 `warning` 归一为 `warn`）。 */
 export type BrowserAutomationConsoleLevel = 'log' | 'info' | 'warn' | 'error' | 'debug';
 
+export interface BrowserAutomationConsoleSource {
+  readonly url: string;
+  readonly lineNumber: number;
+  readonly columnNumber: number;
+}
+
 export interface BrowserAutomationConsoleMessage {
   level: BrowserAutomationConsoleLevel;
   text: string;
   timestamp: number;
+  /** 日志在页面中的来源位置（不可信页面数据）。 */
+  source?: BrowserAutomationConsoleSource | null;
 }
 
 export interface BrowserAutomationPageError {
   message: string;
   timestamp: number;
+  /** 未捕获异常的调用栈（不可信页面数据）。 */
+  stack?: string | null;
+}
+
+export interface BrowserAutomationNetworkBody {
+  readonly body: string;
+  readonly truncated: boolean;
+  readonly base64Encoded: boolean;
 }
 
 export interface BrowserAutomationConsoleSnapshot {
@@ -170,6 +200,9 @@ export const BROWSER_AUTOMATION_NETWORK_BUFFER_LIMIT = 200;
 
 /** `networkRequests()` 未显式指定 limit 时返回的请求条数。 */
 export const BROWSER_AUTOMATION_NETWORK_DEFAULT_LIMIT = 50;
+
+/** 按需读取单条网络响应体的字符上限。 */
+export const BROWSER_AUTOMATION_NETWORK_BODY_LIMIT = 32768;
 
 /** 单条记录保留的请求头/响应头条数上限。 */
 export const BROWSER_AUTOMATION_NETWORK_HEADER_COUNT_LIMIT = 32;
@@ -274,6 +307,16 @@ export class DesktopBrowserAutomation {
   private readonly pageErrorBuffer: BrowserAutomationPageError[] = [];
   private readonly networkRequestBuffer: BrowserAutomationNetworkRequest[] = [];
   private networkRequestCounter = 0;
+  /** 每次 a11y 快照递增；引用与 generation 绑定，页面切换/导航后旧引用失效。 */
+  private readonly a11yRefStore = new A11yRefStore();
+  private readonly cdpSessionByPage = new Map<Page, CDPSession>();
+  /**
+   * CDP 与 Playwright 是两条独立事件通道，到达顺序不保证；
+   * 这里分别缓存两侧待配对项，按 `METHOD + URL` 与时间邻近度做双向配对。
+   */
+  private readonly pendingCdpRequests: PendingCdpRequest[] = [];
+  private readonly pendingNetworkMatches = new Map<string, PendingNetworkMatch>();
+  private readonly cdpRequestIdByRecordId = new Map<string, string>();
 
   constructor(options: StartBrowserAutomationOptions = {}) {
     this.engine = options.engine ?? 'chromium';
@@ -324,7 +367,7 @@ export class DesktopBrowserAutomation {
     this.context = await this.browser.newContext(await this.buildContextOptions());
 
     const page = await this.context.newPage();
-    const pageId = this.registerPage(page);
+    const pageId = await this.registerPage(page);
     this.currentPageId = pageId;
 
     const targetUrl = startUrl;
@@ -342,7 +385,7 @@ export class DesktopBrowserAutomation {
       await this.buildContextOptions(options.contextOptions),
     );
     const page = await this.context.newPage();
-    this.currentPageId = this.registerPage(page);
+    this.currentPageId = await this.registerPage(page);
     if (options.startUrl) {
       await page.goto(options.startUrl, { waitUntil: 'load' });
     }
@@ -359,6 +402,11 @@ export class DesktopBrowserAutomation {
     this.consoleMessageBuffer.length = 0;
     this.pageErrorBuffer.length = 0;
     this.networkRequestBuffer.length = 0;
+    this.invalidateA11yRefs();
+    this.cdpSessionByPage.clear();
+    this.pendingCdpRequests.length = 0;
+    this.pendingNetworkMatches.clear();
+    this.cdpRequestIdByRecordId.clear();
 
     await this.persistStorageState(context);
 
@@ -390,8 +438,9 @@ export class DesktopBrowserAutomation {
   async newPage(url?: string): Promise<string> {
     const context = this.requireContext();
     const page = await context.newPage();
-    const pageId = this.registerPage(page);
+    const pageId = await this.registerPage(page);
     this.currentPageId = pageId;
+    this.invalidateA11yRefs();
 
     if (url) {
       await page.goto(url, { waitUntil: 'load' });
@@ -408,6 +457,9 @@ export class DesktopBrowserAutomation {
     if (!this.pageById.has(pageId)) {
       throw new BrowserAutomationError(`Page not found: ${pageId}`);
     }
+    if (this.currentPageId !== pageId) {
+      this.invalidateA11yRefs();
+    }
     this.currentPageId = pageId;
   }
 
@@ -416,6 +468,8 @@ export class DesktopBrowserAutomation {
     if (!page) return;
 
     this.pageById.delete(pageId);
+    this.cdpSessionByPage.delete(page);
+    this.invalidateA11yRefs();
     if (this.currentPageId === pageId) {
       this.currentPageId = this.pageById.size > 0 ? (this.listPageIds()[0] ?? null) : null;
     }
@@ -444,6 +498,101 @@ export class DesktopBrowserAutomation {
       url: page.url(),
       title: await page.title(),
     };
+  }
+
+  /** 导航/切页/关页后清空引用表，使旧 `@eN` 一律失效。 */
+  invalidateA11yRefs(): void {
+    this.a11yRefStore.invalidate();
+  }
+
+  /**
+   * 读取当前页面的紧凑无障碍快照，并把 `@eN` → `backendDOMNodeId` 映射保存在运行时内。
+   *
+   * 每次调用都会递增 generation 并重置引用表；旧引用必须重新快照后再使用。
+   */
+  async a11ySnapshot(
+    options: { readonly maxNodes?: number; readonly maxDepth?: number } = {},
+  ): Promise<BrowserA11yCompactSnapshot & { readonly generation: number }> {
+    const cdp = await this.requireCdpSession();
+    await cdp.send('Accessibility.enable');
+    const response = (await cdp.send('Accessibility.getFullAXTree')) as {
+      nodes?: CdpA11yNodeInput[];
+    };
+    const compact = buildCompactA11ySnapshot(response.nodes ?? [], options);
+    const generation = this.a11yRefStore.replace(compact.refs);
+    return { ...compact, generation };
+  }
+
+  /** 把 `@eN` 引用解析为当前页面内稳定的 CSS 选择器，供 Playwright locator 使用。 */
+  async resolveRefToSelector(ref: string): Promise<string> {
+    const entry = this.a11yRefStore.get(ref);
+    if (!entry) {
+      throw new BrowserAutomationError(
+        `元素引用 ${ref} 已失效（页面可能已变化或未重新快照），请先调用 a11y_snapshot 获取最新引用`,
+      );
+    }
+    if (entry.selector) {
+      return entry.selector;
+    }
+
+    const cdp = await this.requireCdpSession();
+    const resolved = (await cdp.send('DOM.resolveNode', {
+      backendNodeId: entry.backendDOMNodeId,
+    })) as { object?: { objectId?: string } };
+    const objectId = resolved.object?.objectId;
+    if (!objectId) {
+      throw new BrowserAutomationError(
+        `元素引用 ${ref} 无法定位到当前主文档节点（可能来自 iframe 或已移除），请改用 selector 或重新快照`,
+      );
+    }
+    const evaluated = (await cdp.send('Runtime.callFunctionOn', {
+      objectId,
+      functionDeclaration: UNIQUE_SELECTOR_FUNCTION,
+      returnByValue: true,
+    })) as { result?: { value?: unknown } };
+    const selector = evaluated.result?.value;
+    if (typeof selector !== 'string' || selector.length === 0) {
+      throw new BrowserAutomationError(
+        `元素引用 ${ref} 无法生成稳定的 CSS 选择器，请改用 selector 或重新快照`,
+      );
+    }
+    entry.selector = selector;
+    return selector;
+  }
+
+  /** 按 `network_list` 的 requestId 按需读取响应体（有界截断，不主动采集）。 */
+  async networkResponseBody(id: string): Promise<BrowserAutomationNetworkBody | null> {
+    this.tryMatchNetworkRequests();
+    const cdpRequestId = this.cdpRequestIdByRecordId.get(id);
+    if (!cdpRequestId) {
+      return null;
+    }
+    const cdp = await this.requireCdpSession();
+    try {
+      const response = (await cdp.send('Network.getResponseBody', {
+        requestId: cdpRequestId,
+      })) as { body?: string; base64Encoded?: boolean };
+      const body = typeof response.body === 'string' ? response.body : '';
+      const truncated = body.length > BROWSER_AUTOMATION_NETWORK_BODY_LIMIT;
+      return {
+        body: body.slice(0, BROWSER_AUTOMATION_NETWORK_BODY_LIMIT),
+        truncated,
+        base64Encoded: response.base64Encoded === true,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  private async requireCdpSession(page?: Page): Promise<CDPSession> {
+    const targetPage = page ?? this.requirePage();
+    const cached = this.cdpSessionByPage.get(targetPage);
+    if (cached) {
+      return cached;
+    }
+    const session = await this.requireContext().newCDPSession(targetPage);
+    this.cdpSessionByPage.set(targetPage, session);
+    return session;
   }
 
   /**
@@ -530,22 +679,27 @@ export class DesktopBrowserAutomation {
   }
 
   async goto(url: string, options: NavigateOptions = {}): Promise<Response | null> {
+    this.invalidateA11yRefs();
     return this.requirePage().goto(url, options);
   }
 
   async reload(options: NavigateOptions = {}): Promise<Response | null> {
+    this.invalidateA11yRefs();
     return this.requirePage().reload(options);
   }
 
   async goBack(options: NavigateOptions = {}): Promise<Response | null> {
+    this.invalidateA11yRefs();
     return this.requirePage().goBack(options);
   }
 
   async goForward(options: NavigateOptions = {}): Promise<Response | null> {
+    this.invalidateA11yRefs();
     return this.requirePage().goForward(options);
   }
 
   async waitForNavigation(options: NavigateOptions = {}): Promise<Response | null> {
+    this.invalidateA11yRefs();
     return this.requirePage().waitForNavigation(options);
   }
 
@@ -656,12 +810,46 @@ export class DesktopBrowserAutomation {
     return { value };
   }
 
-  async screenshot(options: PageScreenshotOptions = {}): Promise<string | Uint8Array> {
-    const result = await this.requirePage().screenshot(options);
+  async screenshot(
+    options: PageScreenshotOptions & { selector?: string } = {},
+  ): Promise<string | Uint8Array> {
+    const { selector, ...screenshotOptions } = options;
+    if (screenshotOptions.quality !== undefined && screenshotOptions.type !== 'jpeg') {
+      throw new BrowserAutomationError('quality 仅支持 jpeg 截图（type 需设为 jpeg）');
+    }
+    const result = selector
+      ? await this.requirePage().locator(selector).screenshot({
+          type: screenshotOptions.type,
+          quality: screenshotOptions.quality,
+          omitBackground: screenshotOptions.omitBackground,
+          timeout: screenshotOptions.timeout,
+          animations: screenshotOptions.animations,
+          scale: screenshotOptions.scale,
+          path: screenshotOptions.path,
+          caret: screenshotOptions.caret,
+          mask: screenshotOptions.mask,
+          maskColor: screenshotOptions.maskColor,
+          style: screenshotOptions.style,
+        })
+      : await this.requirePage().screenshot(screenshotOptions);
     if (options.path) {
       return String(options.path);
     }
     return result;
+  }
+
+  async boundingBox(
+    selector: string,
+  ): Promise<{ x: number; y: number; width: number; height: number } | null> {
+    return this.requirePage().locator(selector).boundingBox();
+  }
+
+  async dragAndDrop(fromSelector: string, toSelector: string): Promise<void> {
+    await this.requirePage().dragAndDrop(fromSelector, toSelector);
+  }
+
+  async insertText(text: string): Promise<void> {
+    await this.requirePage().keyboard.insertText(text);
   }
 
   async setViewportSize(size: ViewportSize): Promise<void> {
@@ -690,7 +878,12 @@ export class DesktopBrowserAutomation {
 
     const page = await this.context.newPage();
     this.pageById.clear();
-    const pageId = this.registerPage(page);
+    this.cdpSessionByPage.clear();
+    this.pendingCdpRequests.length = 0;
+    this.pendingNetworkMatches.clear();
+    this.cdpRequestIdByRecordId.clear();
+    this.invalidateA11yRefs();
+    const pageId = await this.registerPage(page);
     this.currentPageId = pageId;
 
     if (url) {
@@ -719,24 +912,34 @@ export class DesktopBrowserAutomation {
     await this.requireContext().setGeolocation(geolocation);
   }
 
-  private registerPage(page: Page): string {
+  private async registerPage(page: Page): Promise<string> {
     const pageId = `page-${++this.pageCounter}`;
     this.pageById.set(pageId, page);
 
     page.on('close', () => {
       this.pageById.delete(pageId);
+      this.cdpSessionByPage.delete(page);
+      this.invalidateA11yRefs();
       if (this.currentPageId === pageId) {
         this.currentPageId = this.pageById.size > 0 ? (this.listPageIds()[0] ?? null) : null;
       }
     });
 
     page.on('console', (message) => {
+      const location = message.location();
       pushBounded(
         this.consoleMessageBuffer,
         {
           level: normalizeConsoleLevel(message.type()),
           text: message.text(),
           timestamp: Date.now(),
+          source: location
+            ? {
+                url: location.url,
+                lineNumber: location.lineNumber,
+                columnNumber: location.columnNumber,
+              }
+            : null,
         },
         BROWSER_AUTOMATION_CONSOLE_BUFFER_LIMIT,
       );
@@ -745,16 +948,52 @@ export class DesktopBrowserAutomation {
     page.on('pageerror', (error) => {
       pushBounded(
         this.pageErrorBuffer,
-        { message: error.message, timestamp: Date.now() },
+        {
+          message: error.message,
+          timestamp: Date.now(),
+          stack: typeof error.stack === 'string' ? error.stack.slice(0, 2000) : null,
+        },
         BROWSER_AUTOMATION_CONSOLE_BUFFER_LIMIT,
       );
     });
+
+    // 仅为网络请求配对建立 CDP 通道；不主动抓取响应体，避免常驻 CPU/内存开销。
+    // 失败时降级为「无响应体」，其余捕获能力不受影响。
+    try {
+      const cdp = await this.requireCdpSession(page);
+      cdp.on('Network.requestWillBeSent', (event: unknown) => {
+        const params = event as {
+          requestId?: string;
+          request?: { method?: string; url?: string };
+        };
+        if (!params.requestId || !params.request?.method || !params.request?.url) return;
+        this.pendingCdpRequests.push({
+          requestId: params.requestId,
+          method: params.request.method,
+          url: params.request.url,
+          receivedAt: Date.now(),
+          claimed: false,
+        });
+        trimPendingNetworkState(this.pendingCdpRequests, this.pendingNetworkMatches);
+        this.tryMatchNetworkRequests();
+      });
+      await cdp.send('Network.enable');
+    } catch (error) {
+      console.warn('[browser-automation] 无法启用 CDP 网络配对', error);
+    }
 
     const networkByRequest = new WeakMap<Request, BrowserAutomationNetworkRequest>();
 
     const onRequest = (request: Request): void => {
       this.captureNetworkEvent('request', () => {
         const record = this.createNetworkRecord(request);
+        this.pendingNetworkMatches.set(record.id, {
+          method: request.method(),
+          url: request.url(),
+          startedAt: record.startedAt,
+        });
+        trimPendingNetworkState(this.pendingCdpRequests, this.pendingNetworkMatches);
+        this.tryMatchNetworkRequests();
         networkByRequest.set(request, record);
         pushBounded(this.networkRequestBuffer, record, BROWSER_AUTOMATION_NETWORK_BUFFER_LIMIT);
       });
@@ -828,6 +1067,21 @@ export class DesktopBrowserAutomation {
     } catch (error) {
       console.warn(`[browser-automation] 网络捕获失败（${label}）`, error);
     }
+  }
+
+  /**
+   * 双向配对 CDP 与 Playwright 的请求条目。
+   *
+   * 两条事件通道来自不同 CDP session，到达顺序不保证；因此不依赖到达顺序，
+   * 而是按 `METHOD + URL` 与时间邻近度匹配，任一侧事件到达后都可推进配对。
+   * 同名并发请求按时间差最小者优先，配对后立即从待配对集合移除。
+   */
+  private tryMatchNetworkRequests(): void {
+    pairNetworkRequests(
+      this.pendingCdpRequests,
+      this.pendingNetworkMatches,
+      this.cdpRequestIdByRecordId,
+    );
   }
 
   private requireBrowser(): Browser {

@@ -23,6 +23,17 @@ import type { TeamSessionViewStateControls } from './use-team-session-view-state
 /** 未指定 URL 时内置浏览器预览的默认地址（本地网关）。 */
 const DEFAULT_BROWSER_PREVIEW_URL = 'http://localhost:3000';
 
+/**
+ * 团队页浏览器预览的会话作用域键。
+ *
+ * 与 chat 的 `__session__:<id>` 刻意分开：团队页会话与 chat 会话是两种宿主，
+ * 标签历史 / 一次性打开请求 / 网关 live session 都不应互相串。
+ */
+export function resolveTeamBrowserScopeKey(sessionId: string | null | undefined): string | null {
+  const normalized = typeof sessionId === 'string' ? sessionId.trim() : '';
+  return normalized.length > 0 ? `__team__:${normalized}` : null;
+}
+
 function normalizeBrowserPreviewUrl(rawUrl: string): string {
   const trimmed = rawUrl.trim();
   if (/^https?:\/\//i.test(trimmed)) return trimmed;
@@ -46,6 +57,10 @@ export interface TeamEditorOverlayControls {
   setPaneTab: Dispatch<SetStateAction<EditorPaneTab>>;
   /** 内置浏览器预览地址（按会话记忆）。 */
   browserPreviewUrl: string | null;
+  /** 浏览器预览的会话作用域键（标签历史 / 一次性打开请求按团队会话隔离）。 */
+  browserScopeKey: string | null;
+  /** 浏览器空态提交地址 / 关闭预览时写回当前会话记忆。 */
+  onBrowserPreviewUrlChange: (url: string | null) => void;
   /** 浮层渲染模式（overlay / split，全局工作台设置）。 */
   mode: 'overlay' | 'split';
   /** split 模式宽度百分比（全局工作台设置）。 */
@@ -58,8 +73,10 @@ export interface TeamEditorOverlayControls {
   openFile: (path: string) => void;
   /** 保存文件；保存期间 savingFile 为 true。 */
   saveFile: (path: string) => Promise<void>;
-  /** 打开内置浏览器预览；不传 URL 时用默认预览地址。 */
+  /** 打开内置浏览器预览；不传 URL 时保留当前地址，无地址才用默认预览地址。 */
   openBrowserPreview: (url?: string | null) => void;
+  /** 顶栏浏览器开关：已停在浏览器 pane 时收起浮层，否则打开并切到浏览器 pane。 */
+  toggleBrowserPreview: () => void;
 }
 
 /**
@@ -85,6 +102,10 @@ export function useTeamEditorOverlay(input: {
   readonly isMobile: boolean;
   /** 打开浮层前收起移动端侧栏，避免抽屉压住浮层。 */
   readonly setMobileSidebarOpen: Dispatch<SetStateAction<boolean>>;
+  /** 当前团队会话 id（浏览器预览作用域按会话隔离）。 */
+  readonly sessionId?: string | null;
+  /** 页面是否处于激活态（CachedRouteOutlet 下非活动页不得响应 window 广播）。 */
+  readonly pageActive?: boolean;
   /** Provider 外调用（TeamPageV2 自身渲染 Provider）时注入同一 viewState 实例。 */
   readonly viewState?: TeamSessionViewStateControls;
 }): TeamEditorOverlayControls {
@@ -104,6 +125,8 @@ export function useTeamEditorOverlay(input: {
     setBrowserPreviewUrl,
   } = viewState;
   const { isMobile, setMobileSidebarOpen } = input;
+  const browserScopeKey = resolveTeamBrowserScopeKey(input.sessionId);
+  const pageActive = input.pageActive ?? true;
 
   // team 页没有内置分屏编辑器，这里自己持有一份 useFileEditor 状态；不能依赖只有
   // ChatPage 才会填充的全局 FileEditorContext（/team 路由下那个 ref 永远是 null）。
@@ -160,9 +183,22 @@ export function useTeamEditorOverlay(input: {
     return () => document.removeEventListener('keydown', handleEsc);
   }, [editorOverlayOpen, setEditorOverlayOpen]);
 
+  const updateBrowserPreviewUrl = useCallback(
+    (url: string | null) => {
+      const trimmed = url?.trim() ?? '';
+      setBrowserPreviewUrl(trimmed.length > 0 ? normalizeBrowserPreviewUrl(trimmed) : null);
+    },
+    [setBrowserPreviewUrl],
+  );
+
   const openBrowserPreview = useCallback(
     (rawUrl?: string | null) => {
-      const nextUrl = normalizeBrowserPreviewUrl(rawUrl?.trim() || DEFAULT_BROWSER_PREVIEW_URL);
+      const trimmed = rawUrl?.trim() ?? '';
+      // 不传地址时保留当前会话的预览地址：顶栏开关反复开合不应把用户正在调试的
+      // 页面重置回默认地址；只有从未设置过地址时才落到默认预览地址。
+      const nextUrl = trimmed
+        ? normalizeBrowserPreviewUrl(trimmed)
+        : (browserPreviewUrl ?? DEFAULT_BROWSER_PREVIEW_URL);
       if (isMobile) {
         setMobileSidebarOpen(false);
       }
@@ -170,18 +206,35 @@ export function useTeamEditorOverlay(input: {
       setEditorPaneTab('browser');
       setEditorOverlayOpen(true);
     },
-    [isMobile, setMobileSidebarOpen, setBrowserPreviewUrl, setEditorOverlayOpen, setEditorPaneTab],
+    [
+      browserPreviewUrl,
+      isMobile,
+      setMobileSidebarOpen,
+      setBrowserPreviewUrl,
+      setEditorOverlayOpen,
+      setEditorPaneTab,
+    ],
   );
 
+  const toggleBrowserPreview = useCallback(() => {
+    if (editorOverlayOpen && editorPaneTab === 'browser') {
+      setEditorOverlayOpen(false);
+      return;
+    }
+    openBrowserPreview();
+  }, [editorOverlayOpen, editorPaneTab, openBrowserPreview, setEditorOverlayOpen]);
+
   useEffect(() => {
-    if (typeof window === 'undefined') return;
+    // 非活动页面（CachedRouteOutlet 下保持挂载）不得响应 window 级浏览器广播：
+    // 否则 chat 侧的 `/browser` 事件会打开被缓存团队页的浮层。
+    if (!pageActive || typeof window === 'undefined') return;
 
     const handleOpenBrowser = () => {
-      openBrowserPreview(DEFAULT_BROWSER_PREVIEW_URL);
+      openBrowserPreview();
     };
     const handleOpenBrowserUrl = (event: Event) => {
       const detail = (event as CustomEvent<{ url?: string }>).detail;
-      openBrowserPreview(detail?.url ?? DEFAULT_BROWSER_PREVIEW_URL);
+      openBrowserPreview(detail?.url ?? null);
     };
 
     window.addEventListener('openAwork:open-browser', handleOpenBrowser);
@@ -193,15 +246,19 @@ export function useTeamEditorOverlay(input: {
         handleOpenBrowserUrl as EventListener,
       );
     };
-  }, [openBrowserPreview]);
+  }, [openBrowserPreview, pageActive]);
 
   return {
     workspacePath: input.workspacePath,
-    open: editorOverlayOpen,
+    // 非活动缓存页不挂载浮层：编辑器 / 浏览器（BuiltInBrowser）都是重资源，
+    // 且浏览器全局互斥不能靠隐藏页面占着宿主面。状态仍保留，回到本页会原样恢复。
+    open: editorOverlayOpen && pageActive,
     closeOverlay,
     paneTab: editorPaneTab,
     setPaneTab: setEditorPaneTab,
     browserPreviewUrl,
+    browserScopeKey,
+    onBrowserPreviewUrlChange: updateBrowserPreviewUrl,
     mode,
     splitPos,
     setSplitPos,
@@ -211,5 +268,6 @@ export function useTeamEditorOverlay(input: {
     openFile,
     saveFile,
     openBrowserPreview,
+    toggleBrowserPreview,
   };
 }
