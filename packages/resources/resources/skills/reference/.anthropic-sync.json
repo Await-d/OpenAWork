@@ -1,8 +1,8 @@
 {
   "upstream": "https://github.com/anthropics/skills.git",
   "branch": "main",
-  "commit": "c82f95bc9d46711013adb11f692bcd915f559ce0",
-  "syncedAt": "2026-12-07T12:42:24Z",
+  "commit": "719bc4d770751e89b8937629f83a2f87bcdef070",
+  "syncedAt": "2026-12-28T10:52:24Z",
   "skills": [
     "docx",
     "pdf",
