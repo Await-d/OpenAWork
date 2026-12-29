@@ -9,6 +9,12 @@
 - 如果目标只是让云端重新跑质量门禁，推普通修复提交即可；如果目标是构建安装包，必须走 `release(...)` 触发提交或手动触发发布 workflow。
 - 本地 Linux 环境通常只能直接构建 Linux 桌面包。Windows 安装包应优先走 GitHub Actions 的 Windows runner；除非明确配置交叉编译工具链、WebView2/WiX/NSIS 等依赖，否则不要把本地 Linux 构建失败误判为代码回归。
 
+## 桌面发布与 macOS runner 容量
+
+- 公开仓库免费计划的 GitHub 托管 macOS runner 并发上限为 5；`Release Desktop` 每次发布占用 2 个 macOS 并发槽位（`macos-aarch64` + `macos-x86_64`，均使用 `macos-latest`）。短时间连续发布多个版本（例如 3 个版本并发 = 6 个 macOS job）会让超出配额的任务排队，并在 15 分钟后被 GitHub 取消，报错 `The job was not acquired by Runner of type hosted even after multiple attempts`；随后 `Publish Aggregate Release Summary` 因缺少 macOS 产物跳过 `latest.json`/`latest-cn.json` 并让 run 失败。
+- 该错误不是代码或打包脚本回归：Windows/Linux 任务与 `Publish Aggregate Release Summary` 通常都已成功，只有 macOS job 在排队阶段被取消（`steps` 为空）。
+- 规避方式：合并提交后只发一个版本，避免多个 `desktop-v*` 发布并发；遇到该错误时重跑失败任务（`gh api -X POST repos/<owner>/<repo>/actions/runs/<run-id>/rerun-failed-jobs`）。`Retry Release Desktop` workflow 也会在所有失败 job 都是「未接管即取消（steps 为空）」时自动重跑（最多 4 次尝试）。
+
 ## CI 环境差异
 
 - CI 不一定有开发机上的 provider 专用环境变量，例如 `ANTHROPIC_API_KEY`、`OPENAI_API_KEY`。测试如果只设置通用 `AI_API_KEY`，运行时代码必须在缺少专用 key 时回退到通用 key。

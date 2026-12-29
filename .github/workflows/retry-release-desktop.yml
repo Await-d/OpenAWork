@@ -1,0 +1,46 @@
+name: Retry Release Desktop
+
+# GitHub 托管 macOS runner 容量紧张时，Release Desktop 的 macOS 矩阵任务
+# 可能在排队 15 分钟后被取消（The job was not acquired by Runner of type hosted
+# even after multiple attempts）。这类取消与代码无关（job 没有任何已执行 step），
+# 这里自动重跑失败任务；真实构建失败不会重试，避免掩盖回归。
+on:
+  workflow_run:
+    workflows: ['Release Desktop']
+    types: [completed]
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  retry-unacquired-runner:
+    name: Retry runner-acquisition failures
+    runs-on: ubuntu-latest
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.run_attempt < 4
+    steps:
+      - name: Rerun cancelled jobs that never acquired a runner
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+          jobs_json=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/jobs?per_page=100")
+          failed=$(printf '%s' "$jobs_json" | jq -c '[.jobs[] | select(.conclusion != "success" and .conclusion != "skipped")]')
+          failed_count=$(printf '%s' "$failed" | jq 'length')
+          if [ "$failed_count" -eq 0 ]; then
+            echo "No failed jobs to retry."
+            exit 0
+          fi
+          # 仅当所有失败 job 都是「未执行任何 step 就被取消」时才重跑；
+          # 任何执行过 step 的真实构建失败都跳过，避免掩盖代码回归。
+          unacquired_count=$(printf '%s' "$failed" | jq '[.[] | select(.conclusion == "cancelled" and ((.steps // []) | length) == 0)] | length')
+          echo "failed=${failed_count} unacquired=${unacquired_count}"
+          if [ "$unacquired_count" -ne "$failed_count" ]; then
+            echo "Failure is not purely runner acquisition; skip auto-retry."
+            exit 0
+          fi
+          echo "All failed jobs were cancelled before runner acquisition; rerunning failed jobs."
+          gh api -X POST "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/rerun-failed-jobs"
