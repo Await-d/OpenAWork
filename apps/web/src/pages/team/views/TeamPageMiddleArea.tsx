@@ -7,12 +7,13 @@
  * 不读写 storage，也不持有会话级状态。
  */
 
-import type { CSSProperties, ReactNode } from 'react';
+import { useState, type CSSProperties, type ReactNode } from 'react';
 import { insertTextIntoComposer } from '../../../components/chat/misc/browser/browser-clipboard.js';
 import { ClassicTeamConversationInlineCards } from '../conversation/ops/ClassicTeamConversationInlineCards.js';
 import { ClassicTeamConversationOpsChrome } from '../conversation/ops/ClassicTeamConversationOpsChrome.js';
 import { TeamConversationView } from '../conversation/TeamConversationView.js';
 import type { MultiLayerViewMode, ViewMode } from '../conversation/extras/TeamViewModeToggle.js';
+import type { LayerMessages } from '../conversation/extras/team-layer-messages.js';
 import type { AgentTeamsSidebarTeam } from '../runtime/data/team-runtime-types.js';
 import type { TeamRuntimeReferenceViewData } from '../runtime/data/team-runtime-reference-types.js';
 import type { TeamPageMode } from '../runtime/hooks/use-team-page-state.js';
@@ -170,6 +171,9 @@ export function TeamPageMiddleArea({
   workspaceSuggestionsGrounded = false,
   workspaceSuggestionsLoading = false,
 }: TeamPageMiddleAreaProps) {
+  const [layerMessages, setLayerMessages] = useState<LayerMessages[]>([]);
+  const handleLayerMessagesChange = (layers: LayerMessages[]) => setLayerMessages(layers);
+
   const renderTeamMiddleTabPanel = (targetMiddleTab: MiddleTabKey) => (
     <div
       key={`${targetMiddleTab}-${selectedTeamId}`}
@@ -291,6 +295,7 @@ export function TeamPageMiddleArea({
       onDismissFailed={canActOnRuntimeFailures ? onDismissFailed : undefined}
       dismissingHandoffIds={canActOnRuntimeFailures ? dismissingHandoffIds : NO_HANDOFF_IDS}
       onOpenCanvas={() => onMiddleTabChange('workflow-canvas')}
+      layerMessages={layerMessages}
     />
   );
 
@@ -548,6 +553,7 @@ export function TeamPageMiddleArea({
                 ? conversationTailCards
                 : undefined
             }
+            onLayerMessagesChange={handleLayerMessagesChange}
             conversationFixedAfterMessages={
               selectedTeamId && selectedTeamId === middleArea.conversationReceptionSessionId
                 ? conversationFixedTailCards

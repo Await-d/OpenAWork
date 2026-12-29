@@ -15,7 +15,8 @@
 
 import { randomUUID } from 'node:crypto';
 import type { DialogueMode } from '@openAwork/shared';
-import { sqliteGet, sqliteRun, sqliteTransaction } from '../../infra/db.js';
+import { sqliteAll, sqliteGet, sqliteRun, sqliteTransaction } from '../../infra/db.js';
+import type { TaskProfile } from '../capability/dispatch-package.js';
 import type { HandoffRoleLayer } from '../store/handoff-store.js';
 
 export interface CreateTeamSessionInput {
@@ -27,6 +28,7 @@ export interface CreateTeamSessionInput {
     rootSessionId: string;
     personaKey?: string | null;
     displayName?: string | null;
+    taskProfile?: TaskProfile;
   };
   /** 初始 handoff_state（pending/running/null） */
   handoffState?: 'pending' | 'running' | null;
@@ -50,13 +52,25 @@ export interface FindOrCreateTeamRoleSessionInput extends CreateTeamSessionInput
   rootSessionId?: string | null;
   personaKey?: string | null;
   displayName?: string | null;
+  taskProfile?: TaskProfile;
+  roleLimit?: number;
 }
+
+export interface TeamRoleReuseDecision {
+  personaKey: string | null;
+  displayName: string | null;
+  taskProfile: TaskProfile;
+  matched: boolean;
+}
+
+export const DEFAULT_TEAM_ROLE_LIMIT_PER_LAYER = 8;
 
 export interface TeamRoleInstanceMetadata {
   rootSessionId: string;
   roleLayer: HandoffRoleLayer;
   personaKey: string | null;
   displayName: string | null;
+  taskProfile?: TaskProfile;
 }
 
 interface BoundTeamRoleSessionInstance {
@@ -155,6 +169,7 @@ export function withTeamRoleInstanceMetadata(input: {
   rootSessionId: string;
   personaKey?: string | null;
   displayName?: string | null;
+  taskProfile?: TaskProfile;
 }): string {
   const metadata = parseMetadataJson(input.metadataJson);
   const roleInstance: TeamRoleInstanceMetadata = {
@@ -162,6 +177,7 @@ export function withTeamRoleInstanceMetadata(input: {
     roleLayer: input.roleLayer,
     personaKey: normalizeOptionalMetadataString(input.personaKey),
     displayName: normalizeOptionalMetadataString(input.displayName),
+    ...(input.taskProfile ? { taskProfile: input.taskProfile } : {}),
   };
   metadata['teamRoleInstance'] = roleInstance;
   return JSON.stringify(metadata);
@@ -444,6 +460,7 @@ function markSessionAsTeamRoleInstance(input: {
   roleLayer: HandoffRoleLayer;
   personaKey?: string | null;
   displayName?: string | null;
+  taskProfile?: TaskProfile;
   handoffState?: 'pending' | 'running' | null;
 }): void {
   const roleInstanceMetadataJson = withTeamRoleInstanceMetadata({
@@ -452,6 +469,7 @@ function markSessionAsTeamRoleInstance(input: {
     rootSessionId: input.rootSessionId,
     personaKey: input.personaKey,
     displayName: input.displayName,
+    taskProfile: input.taskProfile,
   });
   const metadataJson = withRoleLayerDialogueMetadataDefaults({
     metadataJson: roleInstanceMetadataJson,
@@ -471,6 +489,27 @@ function markSessionAsTeamRoleInstance(input: {
       input.userId,
     ],
   );
+}
+
+function resolveTeamRoleReuseDecision(input: {
+  candidates: Array<{
+    personaKey: string | null;
+    displayName: string | null;
+    taskProfile: TaskProfile;
+  }>;
+  taskProfile: TaskProfile;
+}): TeamRoleReuseDecision {
+  const matching = input.candidates
+    .filter((candidate) => candidate.taskProfile.kind === input.taskProfile.kind)
+    .sort((left, right) => {
+      const score = (profile: TaskProfile): number =>
+        (profile.kind === input.taskProfile.kind ? 4 : 0) +
+        (profile.surface === input.taskProfile.surface ? 2 : 0);
+      return score(right.taskProfile) - score(left.taskProfile);
+    })[0];
+  return matching
+    ? { ...matching, matched: true }
+    : { personaKey: null, displayName: null, taskProfile: input.taskProfile, matched: false };
 }
 
 export function findOrCreateTeamRoleSession(
@@ -500,12 +539,112 @@ export function findOrCreateTeamRoleSession(
 function findOrCreateTeamRoleSessionInTransaction(
   input: FindOrCreateTeamRoleSessionInput & { rootSessionId: string },
 ): CreateTeamSessionResult {
+  let personaKey = input.personaKey;
+  let displayName = input.displayName;
+  const requestedRoleIdentityKey = normalizeTeamRoleInstancePersonaKey(personaKey);
+  const taskProfile = input.taskProfile;
+  let forceNewSession = false;
+  let matchedHistoricalRole = false;
+  const roleLimit = Math.max(1, Math.floor(input.roleLimit ?? DEFAULT_TEAM_ROLE_LIMIT_PER_LAYER));
+  if (taskProfile) {
+    const rows = sqliteAll<{ persona_key: string; display_name: string | null }>(
+      `SELECT persona_key, MAX(display_name) AS display_name
+         FROM team_role_session_instances
+        WHERE user_id = ? AND root_session_id = ? AND role_layer = ?
+        GROUP BY persona_key
+        ORDER BY MIN(created_at) ASC, persona_key ASC`,
+      [input.userId, input.rootSessionId, input.roleLayer],
+    );
+    const known = rows.map((row) => row.persona_key);
+    if (
+      requestedRoleIdentityKey &&
+      !known.includes(requestedRoleIdentityKey) &&
+      known.length >= roleLimit
+    ) {
+      const historyRows = sqliteAll<{
+        payload_json: string | null;
+        metadata_json: string | null;
+      }>(
+        `SELECT h.payload_json, s.metadata_json
+           FROM handoff_records h
+           JOIN sessions s ON s.id = h.to_session_id AND s.user_id = h.user_id
+          WHERE h.user_id = ? AND h.to_role_layer = ? AND h.state = 'completed'
+            AND json_extract(CASE WHEN json_valid(s.metadata_json) THEN s.metadata_json ELSE '{}' END,
+              '$.teamRoleInstance.rootSessionId') = ?
+            AND s.team_parent_session_id = ?
+          ORDER BY COALESCE(h.completed_at, h.updated_at, h.created_at) DESC, h.id DESC`,
+        [input.userId, input.roleLayer, input.rootSessionId, input.teamParentSessionId ?? null],
+      );
+      const candidates = historyRows.flatMap((row) => {
+        try {
+          const payload = JSON.parse(row.payload_json ?? '{}') as Record<string, unknown>;
+          const metadata = JSON.parse(row.metadata_json ?? '{}') as Record<string, unknown>;
+          const instance = metadata['teamRoleInstance'] as Record<string, unknown> | undefined;
+          const profile = payload['taskProfile'] as TaskProfile | undefined;
+          if (
+            !profile ||
+            typeof profile.kind !== 'string' ||
+            typeof profile.surface !== 'string' ||
+            typeof instance?.['personaKey'] !== 'string'
+          )
+            return [];
+          return [
+            {
+              personaKey: instance['personaKey'],
+              displayName:
+                typeof instance['displayName'] === 'string' ? instance['displayName'] : null,
+              taskProfile: profile,
+            },
+          ];
+        } catch {
+          return [];
+        }
+      });
+      const decision = resolveTeamRoleReuseDecision({ candidates, taskProfile });
+      const fallbackRole = rows[0];
+      if (decision.matched) {
+        personaKey = decision.personaKey;
+        displayName = decision.displayName;
+        matchedHistoricalRole = true;
+      } else {
+        personaKey = fallbackRole?.persona_key ?? null;
+        displayName = fallbackRole?.display_name ?? input.displayName;
+      }
+      forceNewSession = true;
+    }
+  }
+  if (forceNewSession) {
+    const created = createTeamSession({
+      ...input,
+      teamRoleInstance: matchedHistoricalRole
+        ? {
+            rootSessionId: input.rootSessionId,
+            personaKey,
+            displayName,
+            taskProfile,
+          }
+        : undefined,
+      title: input.title ?? displayName ?? null,
+    });
+    if (matchedHistoricalRole) {
+      bindTeamRoleSessionInstance({
+        userId: input.userId,
+        rootSessionId: input.rootSessionId,
+        parentSessionId: input.teamParentSessionId ?? null,
+        roleLayer: input.roleLayer,
+        personaKey,
+        displayName,
+        sessionId: created.sessionId,
+      });
+    }
+    return created;
+  }
   const lookup: TeamRoleSessionLookupInput = {
     userId: input.userId,
     rootSessionId: input.rootSessionId,
     parentSessionId: input.teamParentSessionId ?? null,
     roleLayer: input.roleLayer,
-    personaKey: input.personaKey,
+    personaKey,
   };
 
   // findBoundTeamRoleSessionInstance 已过滤「无活跃 handoff」的实例，这里再兜底确认一次。
@@ -583,6 +722,7 @@ function findOrCreateTeamRoleSessionInTransaction(
       rootSessionId: input.rootSessionId,
       personaKey: input.personaKey,
       displayName: input.displayName,
+      taskProfile: input.taskProfile,
     },
     title: input.title ?? input.displayName ?? null,
   });
@@ -603,6 +743,7 @@ export function createTeamSession(input: CreateTeamSessionInput): CreateTeamSess
         rootSessionId: input.teamRoleInstance.rootSessionId,
         personaKey: input.teamRoleInstance.personaKey,
         displayName: input.teamRoleInstance.displayName,
+        taskProfile: input.teamRoleInstance.taskProfile,
       })
     : input.metadataJson;
   const metadataJson = withRoleLayerDialogueMetadataDefaults({

@@ -10,6 +10,7 @@
 import { useMemo } from 'react';
 import type { HandoffEntry, LayerNode } from '../../../../../stores/team/team-events.js';
 import type { AgentTeamsSidebarTeam } from '../../data/team-runtime-types.js';
+import type { LayerMessages } from '../../../conversation/extras/team-layer-messages.js';
 import { collectSessionScope } from '../../data/team-runtime-session-scope.js';
 import { TeamWorkflowCanvas } from './TeamWorkflowCanvas.js';
 import {
@@ -34,6 +35,7 @@ export interface TeamWorkflowCanvasDockProps {
   readonly onDismissFailed?: (handoffIds: readonly string[]) => void;
   readonly dismissingHandoffIds?: readonly string[];
   readonly onOpenCanvas?: () => void;
+  readonly layerMessages?: readonly LayerMessages[];
 }
 
 export function TeamWorkflowCanvasDock({
@@ -47,6 +49,7 @@ export function TeamWorkflowCanvasDock({
   onDismissFailed,
   dismissingHandoffIds,
   onOpenCanvas,
+  layerMessages = [],
 }: TeamWorkflowCanvasDockProps) {
   const liveEntries = useTeamDynamicEntries(scopeSessionId, TEAM_WORKFLOW_DYNAMIC_ENTRY_LIMIT);
   // 没有实时动态事件（如刷新后只有 runtime 快照）时，用当前作用域 handoff 快照兜底，
@@ -79,6 +82,7 @@ export function TeamWorkflowCanvasDock({
       onDismissFailed={onDismissFailed}
       dismissingHandoffIds={dismissingHandoffIds}
       onOpenCanvas={onOpenCanvas}
+      layerMessages={layerMessages}
     />
   );
 }

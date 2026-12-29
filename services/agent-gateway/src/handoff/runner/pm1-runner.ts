@@ -125,7 +125,13 @@ async function runExecutionLayer(input: Parameters<HandoffTaskRunner>[0]): Promi
       : typeof payload?.['title'] === 'string'
         ? payload['title']
         : '未命名任务';
-  const taskContext = typeof payload?.['context'] === 'string' ? payload['context'] : '';
+  const taskContext =
+    typeof payload?.['optimizedContext'] === 'string' &&
+    payload['optimizedContext'].trim().length > 0
+      ? payload['optimizedContext']
+      : typeof payload?.['context'] === 'string'
+        ? payload['context']
+        : '';
   const role = input.handoff.toRoleLayer;
   const parsedProfile = taskProfileSchema.safeParse(payload?.['taskProfile']);
   const taskProfile = parsedProfile.success

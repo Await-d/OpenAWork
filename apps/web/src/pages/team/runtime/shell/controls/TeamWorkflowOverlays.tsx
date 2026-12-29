@@ -12,6 +12,7 @@
 
 import { useState } from 'react';
 import type { TeamDynamicEntry } from './team-dynamic-events.js';
+import type { WorkflowBoardMessage } from './team-workflow-board-model.js';
 import {
   WORKFLOW_DIAGNOSTIC_ITEM_LIMIT,
   WORKFLOW_LAYERS,
@@ -457,6 +458,7 @@ function WorkflowSessionCard({ session }: { readonly session: WorkflowNodeSessio
 
 export interface WorkflowNodeInspectorOverlayProps {
   readonly node: WorkflowNodeModel;
+  readonly messages: readonly WorkflowBoardMessage[];
   readonly align: 'left' | 'right';
   readonly groups: readonly WorkflowErrorGroup[];
   readonly dismissableIds: readonly string[];
@@ -471,6 +473,7 @@ export interface WorkflowNodeInspectorOverlayProps {
 
 export function WorkflowNodeInspectorOverlay({
   node,
+  messages,
   align,
   groups,
   dismissableIds,
@@ -537,6 +540,30 @@ export function WorkflowNodeInspectorOverlay({
       <div className="team-wf-overlay__body">
         <p className="team-wf-node-desc">{node.description}</p>
         <WorkflowStatGrid stats={stats} />
+        <section className="team-wf-section" aria-label="层级对话">
+          <div className="team-wf-section__head">
+            <span>层级对话</span>
+            <span className="team-wf-section__hint">最近 {messages.length} 条</span>
+          </div>
+          {messages.length > 0 ? (
+            <ul className="team-wf-event-list">
+              {messages.map((message) => (
+                <li key={message.id} className="team-wf-event team-wf-chat-message">
+                  <div className="team-wf-event__body">
+                    <div className="team-wf-event__top">
+                      <strong>{message.author}</strong>
+                      <span className="team-wf-chip">{message.tag}</span>
+                      {message.live ? <span className="team-wf-chip">实时</span> : null}
+                    </div>
+                    <p>{message.text}</p>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <div className="team-wf-empty">当前尚未收到该层级的对话消息。</div>
+          )}
+        </section>
         {groups.length > 0 ? (
           <section className="team-wf-section" aria-label="节点错误诊断">
             <div className="team-wf-section__head">

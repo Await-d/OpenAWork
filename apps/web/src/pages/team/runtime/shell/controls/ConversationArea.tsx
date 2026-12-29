@@ -30,6 +30,7 @@ import type {
   MultiLayerViewMode,
   ViewMode,
 } from '../../../conversation/extras/TeamViewModeToggle.js';
+import type { LayerMessages } from '../../../conversation/extras/team-layer-messages.js';
 import { ErrorState, LoadingState } from './ConversationAreaStates.js';
 import { TeamWelcomeScreen } from './TeamWelcomeScreen.js';
 
@@ -120,6 +121,7 @@ export interface ConversationAreaProps {
    * 上方）槽位。工作流画布与智能输入引导走这里，贴近 composer 展示，不随消息滚动。
    */
   conversationFixedAfterMessages?: ReactNode;
+  onLayerMessagesChange?: (layers: LayerMessages[]) => void;
   /** 手机端状态横幅 / 子状态栏右侧的运行控制（如暂停全部 / 恢复全部）。 */
   conversationRunStateActions?: ReactNode;
   /**
@@ -163,6 +165,7 @@ export function ConversationArea({
   conversationBeforeMessages,
   conversationAfterMessages,
   conversationFixedAfterMessages,
+  onLayerMessagesChange,
   conversationRunStateActions,
   onOpenSession,
   classicWorkbench = false,
@@ -208,6 +211,7 @@ export function ConversationArea({
             hideViewModeToggle={hideConversationViewModeToggle}
             beforeMessages={conversationBeforeMessages}
             onOpenSession={onOpenSession}
+            onLayerMessagesChange={onLayerMessagesChange}
             afterMessages={
               <>
                 {conversationAfterMessages}

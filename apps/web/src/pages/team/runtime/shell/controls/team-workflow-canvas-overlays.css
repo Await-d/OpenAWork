@@ -758,6 +758,10 @@
   color: var(--fg-subtle);
 }
 
+.team-wf-chat-message .team-wf-event__body > p {
+  overflow-wrap: anywhere;
+}
+
 .team-wf-event-list {
   list-style: none;
   margin: 0;

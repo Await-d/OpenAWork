@@ -3,6 +3,8 @@
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { HandoffEntry, TeamRoleLayer } from '../../../../../stores/team/team-events.js';
+import type { LayerMessages } from '../../../conversation/extras/team-layer-messages.js';
+import type { ChatMessage } from '../../../../../components/conversation-runtime/messages/support.js';
 import type { AgentTeamsSidebarTeam } from '../../data/team-runtime-types.js';
 import type { TeamDynamicEntry } from './team-dynamic-events.js';
 import { TeamWorkflowCanvas, type TeamWorkflowCanvasProps } from './TeamWorkflowCanvas.js';
@@ -95,6 +97,7 @@ function renderCanvas(overrides: Partial<TeamWorkflowCanvasProps> = {}) {
       onDismissFailed={overrides.onDismissFailed}
       dismissingHandoffIds={overrides.dismissingHandoffIds}
       onOpenCanvas={overrides.onOpenCanvas}
+      layerMessages={overrides.layerMessages}
     />,
   );
 }
@@ -579,7 +582,7 @@ describe('TeamWorkflowCanvas · 错误诊断（迁移自 ErrorDiagnosticsPanel�
 });
 
 describe('TeamWorkflowCanvas · 浮层面板信息密度', () => {
-  it('节点详情展示统计、关联交接、会话实例与动态详情', () => {
+  it('节点详情展示各层真实对话消息、交接、成员与动态', () => {
     renderCanvas({
       entries: [
         makeEntry(0, {
@@ -612,6 +615,23 @@ describe('TeamWorkflowCanvas · 浮层面板信息密度', () => {
         },
       ],
       failedHandoffs: [],
+      layerMessages: [
+        {
+          layer: 'pm1',
+          messages: [
+            {
+              id: 'msg-pm1',
+              role: 'assistant',
+              content: '这是规划层的真实对话内容。',
+              parts: [],
+              createdAt: 1_700_000_000_000,
+            } satisfies ChatMessage,
+          ],
+          sessionIds: ['session-pm1-1'],
+          isActive: false,
+          displayName: '规划师 A',
+        },
+      ],
     });
 
     const nodeButton = screen.getByRole('button', { name: '规划层，运行中，点击查看详情' });
@@ -625,7 +645,8 @@ describe('TeamWorkflowCanvas · 浮层面板信息密度', () => {
     expect(within(inspector).getByText('生成实施计划')).toBeTruthy();
     expect(within(inspector).getByText('接待层 → 规划层')).toBeTruthy();
     expect(within(inspector).getByText('重试 ×2')).toBeTruthy();
-    expect(within(inspector).getByText('规划师 A')).toBeTruthy();
+    expect(within(inspector).getAllByText('规划师 A')).toHaveLength(2);
+    expect(within(inspector).getByText('这是规划层的真实对话内容。')).toBeTruthy();
     expect(within(inspector).getByText('草拟规格')).toBeTruthy();
     expect(within(inspector).getByText('仓库地址是什么？')).toBeTruthy();
     expect(within(inspector).getByText('回答澄清问题')).toBeTruthy();

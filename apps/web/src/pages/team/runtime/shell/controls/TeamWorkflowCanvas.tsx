@@ -15,6 +15,9 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import type { HandoffEntry, LayerNode } from '../../../../../stores/team/team-events.js';
 import type { AgentTeamsSidebarTeam } from '../../data/team-runtime-types.js';
+import type { LayerMessages } from '../../../conversation/extras/team-layer-messages.js';
+import { getTeamMessagePreviewText } from '../../../conversation/extras/team-message-content.js';
+import type { WorkflowBoardMessage } from './team-workflow-board-model.js';
 import type { TeamDynamicEntry } from './team-dynamic-events.js';
 import {
   WORKFLOW_LAYERS,
@@ -60,6 +63,7 @@ export interface TeamWorkflowCanvasProps {
   readonly dismissingHandoffIds?: readonly string[];
   /** 打开完整画布视图（画布主 tab）。不传时不渲染入口。 */
   readonly onOpenCanvas?: () => void;
+  readonly layerMessages?: readonly LayerMessages[];
 }
 
 type WorkflowOverlay =
@@ -222,6 +226,7 @@ function overlayForNode(
   model: TeamWorkflowCanvasModel,
   layerId: WorkflowLayerId,
   options: {
+    readonly layerMessages: readonly LayerMessages[];
     readonly retrying: boolean;
     readonly canRetry: boolean;
     readonly dismissingHandoffIds: readonly string[];
@@ -244,6 +249,33 @@ function overlayForNode(
   return (
     <WorkflowNodeInspectorOverlay
       node={node}
+      messages={options.layerMessages
+        .filter((layer) => layer.layer === layerId)
+        .flatMap((layer) => {
+          const author = layer.displayName?.trim() || getWorkflowLayer(layerId).label;
+          const sessionId = layer.sessionIds[0] ?? layerId;
+          const messages: WorkflowBoardMessage[] = layer.messages.map((message, index) => ({
+            id: `${sessionId}-${message.id || index}`,
+            time: '--:--',
+            author: message.role === 'user' ? '你' : author,
+            role: message.role === 'user' ? 'user' : 'agent',
+            tag: message.role === 'user' ? '提问' : '消息',
+            text: getTeamMessagePreviewText(message, 240),
+          }));
+          if (layer.streamingMessage) {
+            messages.push({
+              id: `streaming-${sessionId}`,
+              time: '--:--',
+              author,
+              role: 'agent',
+              tag: '实时',
+              text: getTeamMessagePreviewText(layer.streamingMessage, 240),
+              live: true,
+            });
+          }
+          return messages;
+        })
+        .slice(-12)}
       align={layerIndex >= 3 ? 'right' : 'left'}
       groups={groups}
       dismissableIds={dismissableIds}
@@ -269,6 +301,7 @@ export function TeamWorkflowCanvas({
   onDismissFailed,
   dismissingHandoffIds = EMPTY_IDS,
   onOpenCanvas,
+  layerMessages = [],
 }: TeamWorkflowCanvasProps) {
   const [collapsed, setCollapsed] = useState(false);
   const [overlay, setOverlay] = useState<WorkflowOverlay | null>(null);
@@ -642,6 +675,7 @@ export function TeamWorkflowCanvas({
 
         {overlay?.kind === 'node'
           ? overlayForNode(model, overlay.layerId, {
+              layerMessages,
               retrying,
               canRetry,
               dismissingHandoffIds,

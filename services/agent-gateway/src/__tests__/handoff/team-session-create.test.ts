@@ -110,6 +110,105 @@ describe('createTeamSession metadata defaults', () => {
 });
 
 describe('findOrCreateTeamRoleSession', () => {
+  it('画像匹配时复用同层历史角色身份，但创建空白新会话', () => {
+    const root = teamSessionCreate.createTeamSession({ userId: USER_ID, roleLayer: 'reception' });
+    const roles = Array.from({ length: 8 }, (_, index) =>
+      teamSessionCreate.findOrCreateTeamRoleSession({
+        userId: USER_ID,
+        roleLayer: 'executor',
+        teamParentSessionId: root.sessionId,
+        personaKey: `executor:role-${index}`,
+        displayName: `角色 ${index}`,
+        taskProfile: { kind: index === 0 ? 'fix' : 'build', surface: 'backend' },
+      }),
+    );
+    dbModule.sqliteRun(
+      `INSERT INTO handoff_records (
+         id, user_id, from_session_id, from_role_layer, to_role_layer, to_session_id, payload_json, state, completed_at
+       ) VALUES ('history-fix', ?, ?, 'pm2', 'executor', ?, ?, 'completed', datetime('now'))`,
+      [
+        USER_ID,
+        root.sessionId,
+        roles[0]!.sessionId,
+        JSON.stringify({ taskProfile: { kind: 'fix', surface: 'backend' } }),
+      ],
+    );
+
+    const reused = teamSessionCreate.findOrCreateTeamRoleSession({
+      userId: USER_ID,
+      roleLayer: 'executor',
+      teamParentSessionId: root.sessionId,
+      personaKey: 'executor:new-slot',
+      displayName: '新角色',
+      taskProfile: { kind: 'fix', surface: 'backend' },
+    });
+
+    expect(reused.sessionId).not.toBe(roles[0]!.sessionId);
+    expect(readSessionMetadata(reused.sessionId)).toMatchObject({
+      teamRoleInstance: {
+        personaKey: 'executor:role-0',
+        displayName: '角色 0',
+        taskProfile: { kind: 'fix', surface: 'backend' },
+      },
+    });
+    expect(
+      dbModule.sqliteGet<{ messages_json: string }>(
+        `SELECT messages_json FROM sessions WHERE id = ? LIMIT 1`,
+        [reused.sessionId],
+      )?.messages_json,
+    ).toBe('[]');
+  });
+
+  it('画像类型不匹配时创建空白对话且不增加角色身份数', () => {
+    const root = teamSessionCreate.createTeamSession({ userId: USER_ID, roleLayer: 'reception' });
+    const roles = Array.from({ length: 8 }, (_, index) =>
+      teamSessionCreate.findOrCreateTeamRoleSession({
+        userId: USER_ID,
+        roleLayer: 'executor',
+        teamParentSessionId: root.sessionId,
+        personaKey: `executor:role-${index}`,
+        displayName: `角色 ${index}`,
+        taskProfile: { kind: 'build', surface: 'backend' },
+      }),
+    );
+    dbModule.sqliteRun(
+      `INSERT INTO handoff_records (
+         id, user_id, from_session_id, from_role_layer, to_role_layer, to_session_id, payload_json, state, completed_at
+       ) VALUES ('history-build', ?, ?, 'pm2', 'executor', ?, ?, 'completed', datetime('now'))`,
+      [
+        USER_ID,
+        root.sessionId,
+        roles[0]!.sessionId,
+        JSON.stringify({ taskProfile: { kind: 'build', surface: 'backend' } }),
+      ],
+    );
+
+    const created = teamSessionCreate.findOrCreateTeamRoleSession({
+      userId: USER_ID,
+      roleLayer: 'executor',
+      teamParentSessionId: root.sessionId,
+      personaKey: 'executor:new-slot',
+      displayName: '新角色',
+      taskProfile: { kind: 'review', surface: 'backend' },
+    });
+
+    expect(created.sessionId).not.toBe(roles[0]!.sessionId);
+    expect(readSessionMetadata(created.sessionId)).not.toHaveProperty('teamRoleInstance');
+    expect(
+      dbModule.sqliteGet<{ count: number }>(
+        `SELECT COUNT(DISTINCT persona_key) AS count
+           FROM team_role_session_instances
+          WHERE user_id = ? AND root_session_id = ? AND role_layer = 'executor'`,
+        [USER_ID, root.sessionId],
+      )?.count,
+    ).toBe(8);
+    expect(
+      dbModule.sqliteGet<{ messages_json: string }>(
+        `SELECT messages_json FROM sessions WHERE id = ? LIMIT 1`,
+        [created.sessionId],
+      )?.messages_json,
+    ).toBe('[]');
+  });
   it('同一根会话、层级和 personaKey 会复用同一个角色 session', () => {
     const root = teamSessionCreate.createTeamSession({
       userId: USER_ID,

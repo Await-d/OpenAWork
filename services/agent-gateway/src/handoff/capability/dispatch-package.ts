@@ -17,6 +17,8 @@
  *   - taskProfile：任务画像（kind + surface）
  *   - assignedMember：按 workspace 默认 roster 选中的具体人物槽位
  *   - dependsOn：依赖的 handoff ID 列表（g 依赖 e+f 全部完成）
+ *   - optimizedContext：可选的层间消息优化稿；原始 context 始终保留
+ *   - messageOptimization：优化状态与可观测元数据
  *   - priority：优先级（high / medium / low）
  */
 
@@ -82,6 +84,19 @@ export type AssignedMember = z.infer<typeof assignedMemberSchema>;
 export const dispatchPackageSchema = z.object({
   goal: z.string().min(1).max(2000),
   context: z.string().max(8000).default(''),
+  /** PM2 派发前生成的可读优化稿；缺失时执行层使用原始 context。 */
+  optimizedContext: z.string().max(8000).optional(),
+  messageOptimization: z
+    .object({
+      status: z.enum(['optimized', 'fallback', 'disabled']),
+      sourceLayer: z.literal('pm2'),
+      targetLayer: z.enum(['executor', 'reviewer']),
+      originalChars: z.number().int().nonnegative(),
+      optimizedChars: z.number().int().nonnegative().optional(),
+      requestId: z.string().min(1).optional(),
+      reason: z.string().min(1).optional(),
+    })
+    .optional(),
   toolsets: z.array(z.enum(TOOLSET_CATEGORIES)).min(1).default(['read', 'write', 'shell']),
   role: z.enum(['executor', 'tester', 'reviewer']),
   artifactRefs: z

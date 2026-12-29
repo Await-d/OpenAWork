@@ -31,6 +31,7 @@ import {
 } from '../../team/team-default-roster-store.js';
 import { sqliteGet, sqliteRun } from '../../infra/db.js';
 import { resolveAuxiliaryLlmConfig } from '../../provider/auxiliary-llm-config.js';
+import { optimizeTeamDispatchContext } from '../capability/team-message-optimizer.js';
 import {
   buildAuxiliaryTeamInstructionPrefix,
   prependAuxiliaryTeamInstructionPrefix,
@@ -1123,6 +1124,55 @@ export function createPm2Runner(): HandoffTaskRunner {
     if (independentReview) {
       packages.push(independentReview);
     }
+
+    // 层间消息优化只作用于可读的任务上下文：协议字段（taskId、目标、依赖、责任路径）
+    // 保持原值。公共上下文按目标层最多优化一次，再把并行同伴/评审专属片段原样拼回，
+    // 避免每个子任务各调用一次模型；优化失败只回退原 context。
+    const optimizedContextByRole = new Map<
+      'executor' | 'reviewer',
+      Awaited<ReturnType<typeof optimizeTeamDispatchContext>>
+    >();
+    const pm2MessageModel = resolveMemberModelForSessionLayer({
+      sessionId: input.toSessionId,
+      layer: 'pm2',
+    });
+    for (const pkg of packages) {
+      if (input.signal.aborted) return;
+      const targetLayer = pkg.role === 'reviewer' ? 'reviewer' : 'executor';
+      let optimization = optimizedContextByRole.get(targetLayer);
+      if (!optimization) {
+        const baseContext = pkg.context.startsWith(context) ? context : pkg.context;
+        optimization = await optimizeTeamDispatchContext({
+          userId: input.handoff.userId,
+          sessionId: input.toSessionId,
+          targetLayer,
+          context: baseContext,
+          modelOverride: pm2MessageModel,
+          signal: input.signal,
+        });
+        if (input.signal.aborted) return;
+        optimizedContextByRole.set(targetLayer, optimization);
+      }
+      const baseContext = pkg.context.startsWith(context) ? context : pkg.context;
+      const suffix = pkg.context.startsWith(baseContext)
+        ? pkg.context.slice(baseContext.length)
+        : '';
+      const combinedOptimizedContext = optimization.optimizedContext
+        ? `${optimization.optimizedContext}${suffix}`
+        : null;
+      if (combinedOptimizedContext && combinedOptimizedContext.length <= 8000) {
+        pkg.optimizedContext = combinedOptimizedContext;
+      }
+      pkg.messageOptimization = {
+        ...optimization.metadata,
+        originalChars: pkg.context.length,
+        ...(pkg.optimizedContext ? { optimizedChars: pkg.optimizedContext.length } : {}),
+        ...(!pkg.optimizedContext && combinedOptimizedContext
+          ? { status: 'fallback' as const, reason: 'combined-context-too-large' }
+          : {}),
+      };
+    }
+    if (input.signal.aborted) return;
 
     const parallelExecutors = packages.filter(
       (p) => p.role === 'executor' && p.taskMarkers.parallel,

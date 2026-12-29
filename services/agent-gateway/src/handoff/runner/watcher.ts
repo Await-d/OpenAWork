@@ -46,7 +46,10 @@ import { getBackgroundTaskScheduler, type BackgroundTaskScheduler } from './sche
 import { publishHandoffEvent, publishHallucinationEvent } from '../bus/team-events-bus.js';
 import { clearPlanningProgressForHandoff } from './planning-progress.js';
 import { recordTeamRuntimeIncident } from '../../team/team-runtime-diagnostics-store.js';
-import { findOrCreateTeamRoleSession } from '../bus/team-session-create.js';
+import {
+  DEFAULT_TEAM_ROLE_LIMIT_PER_LAYER,
+  findOrCreateTeamRoleSession,
+} from '../bus/team-session-create.js';
 import {
   buildTeamRosterManifest,
   mergeDelegatedSystemPromptIntoMetadata,
@@ -459,6 +462,24 @@ export class HandoffWatcher {
                   handoffState: 'running',
                   personaKey: assignedMember?.personaKey,
                   displayName: assignedMember?.displayName ?? assignedMember?.id,
+                  taskProfile:
+                    record.payload &&
+                    typeof record.payload === 'object' &&
+                    !Array.isArray(record.payload)
+                      ? ((record.payload as Record<string, unknown>)['taskProfile'] as
+                          | {
+                              kind: 'build' | 'fix' | 'refactor' | 'review' | 'verify' | 'docs';
+                              surface:
+                                | 'ui'
+                                | 'backend'
+                                | 'workflow'
+                                | 'data'
+                                | 'integration'
+                                | 'cross-cutting';
+                            }
+                          | undefined)
+                      : undefined,
+                  roleLimit: DEFAULT_TEAM_ROLE_LIMIT_PER_LAYER,
                   ...(childMetadataJson ? { metadataJson: childMetadataJson } : {}),
                 });
 

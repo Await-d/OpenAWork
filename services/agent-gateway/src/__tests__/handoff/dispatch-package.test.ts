@@ -72,6 +72,45 @@ describe('inferTaskProfile', () => {
   });
 });
 
+describe('dispatchPackageSchema message optimization', () => {
+  it('保留原始 context，并允许单独保存优化稿和状态元数据', () => {
+    const parsed = dispatchPackageSchema.parse({
+      goal: '[src/task.ts] 执行任务 - 完成实现',
+      context: '原始上下文：保留任务事实和路径。',
+      optimizedContext: '结构化后的上下文：保留任务事实和路径。',
+      messageOptimization: {
+        status: 'optimized',
+        sourceLayer: 'pm2',
+        targetLayer: 'executor',
+        originalChars: 22,
+        optimizedChars: 25,
+        requestId: 'request-1',
+      },
+      role: 'executor',
+      taskMarkers: { taskId: 'T001' },
+      taskProfile: { kind: 'build', surface: 'backend' },
+    });
+
+    expect(parsed.context).toContain('原始上下文');
+    expect(parsed.optimizedContext).toContain('结构化后的上下文');
+    expect(parsed.messageOptimization?.status).toBe('optimized');
+  });
+
+  it('没有优化稿时仍接受旧版 dispatch_package', () => {
+    const parsed = dispatchPackageSchema.parse({
+      goal: '[src/task.ts] 执行任务 - 完成实现',
+      context: '旧版上下文',
+      role: 'executor',
+      taskMarkers: { taskId: 'T001' },
+      taskProfile: { kind: 'build', surface: 'backend' },
+    });
+
+    expect(parsed.context).toBe('旧版上下文');
+    expect(parsed.optimizedContext).toBeUndefined();
+    expect(parsed.messageOptimization).toBeUndefined();
+  });
+});
+
 describe('buildDispatchPackages', () => {
   it('会为 reviewer 任务补 taskProfile 且生成 reviewer 角色', () => {
     const packages = buildDispatchPackages({
