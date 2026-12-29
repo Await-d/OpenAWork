@@ -1153,6 +1153,13 @@ export function TeamConversationView({
               afterMessages={fixedAfterContent}
               afterMessagesInline={
                 <>
+                  {/* 推送条（团队反馈）等尾随内容走 inline，紧贴对话流末尾，
+                  消息很少时不会孤零零悬浮在输入框上方与对话脱节；工作流画布 /
+                  实时执行流 / 待澄清面板等需要常驻在输入框上方的控件走
+                  fixedAfterMessages（滚动区外、composer 上方）。 */}
+                  {afterMessages}
+                  {/* typing 占位固定压在对话流最末尾：尾随内容一律排在上面，
+                  避免「正在思考」提示下面还跟着消息内容。 */}
                   <TeamRoleTypingIndicator
                     roleLayer={state.roleLayer}
                     visible={
@@ -1160,11 +1167,6 @@ export function TeamConversationView({
                       (!state.visibleStreaming && state.remoteSessionBusyState === 'running')
                     }
                   />
-                  {/* 推送条（团队反馈）等尾随内容走 inline，紧贴对话流末尾，
-                  消息很少时不会孤零零悬浮在输入框上方与对话脱节；工作流画布 /
-                  实时执行流 / 待澄清面板等需要常驻在输入框上方的控件走
-                  fixedAfterMessages（滚动区外、composer 上方）。 */}
-                  {afterMessages}
                 </>
               }
               rightFloatingSlot={

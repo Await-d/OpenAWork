@@ -135,7 +135,6 @@ body.island-page-body #root {
   /* 折叠:先收高度再收宽度(反向的收纳感),与 Rust 折叠补间同节奏 */
   transition:
     border-radius 0.22s cubic-bezier(0.4, 0, 0.2, 1),
-    box-shadow 0.24s ease,
     transform 0.2s ease;
 }
 
@@ -147,28 +146,7 @@ body.island-page-body #root {
   /* 展开:等纵向落下(约 0.16s)后再放大圆角 */
   transition:
     border-radius 0.34s var(--island-ease-soft) 0.16s,
-    box-shadow 0.3s ease,
     transform 0.2s ease;
-  /* 展开瞬间的一圈内描边环,替代被窗口裁掉的外发光 */
-  animation: island-open-ring 0.6s ease-out;
-}
-
-@keyframes island-open-ring {
-  0% {
-    box-shadow:
-      inset 0 0 0 0 transparent,
-      inset 0 1px 0 var(--island-hairline);
-  }
-  45% {
-    box-shadow:
-      inset 0 0 0 2px var(--accent-border, rgba(92, 212, 192, 0.4)),
-      inset 0 1px 0 var(--island-hairline);
-  }
-  100% {
-    box-shadow:
-      inset 0 0 0 1px var(--accent-muted, rgba(92, 212, 192, 0.14)),
-      inset 0 1px 0 var(--island-hairline);
-  }
 }
 
 .island-root.is-dragging .island {
@@ -247,9 +225,11 @@ body.island-page-body #root {
 
 .island-wave i {
   width: 2.5px;
-  height: 4px;
+  height: 11px;
   border-radius: 2px;
   background: linear-gradient(180deg, var(--accent, #5cd4c0), var(--aux, #3aa0ff));
+  transform: scaleY(0.36);
+  transform-origin: bottom;
   animation: island-wave-bounce 1.05s ease-in-out infinite;
 }
 
@@ -279,11 +259,11 @@ body.island-page-body #root {
 @keyframes island-wave-bounce {
   0%,
   100% {
-    height: 4px;
+    transform: scaleY(0.36);
     opacity: 0.6;
   }
   50% {
-    height: 11px;
+    transform: scaleY(1);
     opacity: 1;
   }
 }

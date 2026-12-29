@@ -944,32 +944,53 @@ async fn is_local_gateway_healthy(port: u16) -> bool {
     probe_local_gateway(port).await.is_ok()
 }
 
-/// 判断 `127.0.0.1:port` 是否有进程在监听（用于 spawn 前的端口占用预检）。
+/// 端口探测结果。
+///
+/// 不能把探测超时 / 其它错误当成「端口被占用」：Windows 上连接未监听的回环
+/// 端口可能在 SYN 重试完成前超过 500ms 才返回 `ConnectionRefused`，旧实现把
+/// 这类不确定结果保守判成「有监听」，导致端口实际空闲时也报
+/// 「端口已被占用（该端口上不是健康的 OpenAWork 网关）」。
+/// 无法确认时返回 `Unknown`，让后续 spawn 用 sidecar 的真实绑定结果判定
+/// （绑定失败会立即退出，并带出 stderr）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PortProbe {
+    Free,
+    Occupied,
+    Unknown,
+}
+
+fn classify_port_probe(result: Option<std::io::Result<()>>) -> PortProbe {
+    match result {
+        Some(Ok(())) => PortProbe::Occupied,
+        Some(Err(error)) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+            PortProbe::Free
+        }
+        Some(Err(_)) | None => PortProbe::Unknown,
+    }
+}
+
+/// 探测 `127.0.0.1:port` 的监听状态（用于 spawn 前的端口占用预检）。
 ///
 /// 不用 `TcpListener::bind` 探测：在 Windows 上对 `0.0.0.0` 做试探绑定可能
 /// 触发防火墙弹窗（归属会记到桌面端而不是 sidecar），而且绑定后立即释放会与
 /// 随后 sidecar 的真实绑定形成竞态。`connect` 只读探测、无副作用。
-async fn port_has_listener(port: u16) -> bool {
-    match tokio::time::timeout(
+async fn probe_port(port: u16) -> PortProbe {
+    let attempt = tokio::time::timeout(
         Duration::from_millis(500),
         tokio::net::TcpStream::connect(("127.0.0.1", port)),
     )
-    .await
-    {
-        Ok(Ok(_)) => true,
-        // 连接被拒绝说明端口空闲；其它错误保守当作「可能有监听」，
-        // 避免防火墙等瞬态原因把已占用端口误判为空闲。
-        Ok(Err(error)) if error.kind() == std::io::ErrorKind::ConnectionRefused => false,
-        Ok(Err(_)) => true,
-        Err(_) => true,
-    }
+    .await;
+    classify_port_probe(match attempt {
+        Ok(result) => Some(result.map(|_| ())),
+        Err(_) => None,
+    })
 }
 
 /// 轮询等待端口上的监听消失（用于刚 kill 完旧 sidecar 后给它一点释放端口的时间）。
 async fn wait_for_port_free(port: u16, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     loop {
-        if !port_has_listener(port).await {
+        if probe_port(port).await != PortProbe::Occupied {
             return true;
         }
         if Instant::now() >= deadline {
@@ -1321,7 +1342,7 @@ async fn spawn_gateway_sidecar(
     // - 被健康 OpenAWork 网关占用：视为孤儿 sidecar，先请它优雅退出再 spawn；
     // - 被其他程序占用：立即失败并给出可操作提示，避免 spawn 后等待超时，
     //   最终只在前端看到误导性的「健康检查未通过」。
-    if port_has_listener(port).await {
+    if probe_port(port).await == PortProbe::Occupied {
         let was_healthy = is_local_gateway_healthy(port).await;
 
         // 端口已经被占用时，**不能**直接 adopt：adopt 只写 `guard.port`、不写 `guard.child`，
@@ -3309,7 +3330,35 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{health_response_is_openawork, is_valid_island_theme};
+    use super::{
+        classify_port_probe, health_response_is_openawork, is_valid_island_theme, PortProbe,
+    };
+
+    #[test]
+    fn port_probe_only_treats_confirmed_connect_as_occupied() {
+        assert_eq!(classify_port_probe(Some(Ok(()))), PortProbe::Occupied);
+        assert_eq!(
+            classify_port_probe(Some(Err(std::io::Error::from(
+                std::io::ErrorKind::ConnectionRefused
+            )))),
+            PortProbe::Free
+        );
+        // 超时（None）与其它 IO 错误都不能当成端口被占用，否则 Windows 上
+        // 空闲端口会误报「端口已被占用（该端口上不是健康的 OpenAWork 网关）」。
+        assert_eq!(classify_port_probe(None), PortProbe::Unknown);
+        assert_eq!(
+            classify_port_probe(Some(Err(std::io::Error::from(
+                std::io::ErrorKind::TimedOut
+            )))),
+            PortProbe::Unknown
+        );
+        assert_eq!(
+            classify_port_probe(Some(Err(std::io::Error::from(
+                std::io::ErrorKind::PermissionDenied
+            )))),
+            PortProbe::Unknown
+        );
+    }
 
     #[test]
     fn island_theme_requires_valid_style_and_resolved_mode() {
