@@ -90,6 +90,16 @@ export interface AgentIgnoreManager {
    * 会让「用 write 写临时脚本再单行执行」这条官方补救路径被 `temp/` 规则反向焊死。
    */
   shouldProtect(filePath: string): boolean;
+  /**
+   * 用户只读预览（工作台文件树 / 聊天路径悬浮预览等 HTTP GET）的安全边界：
+   * 只保留内置敏感模式（`.env` / 私钥 / `.db` / `.git` 等），**不应用** `.agentignore`
+   * / 全局 / runtime 等 agent 策略。
+   *
+   * `.agentignore` 约束的是 agent 的读写与检索（例如把历史 `.agentdocs/workflow/`
+   * 归档排除出模型上下文），不应连带挡住用户本人在工作台里预览自己的文件——
+   * 文件树本来就按设计展示这些路径。内置敏感模式仍硬拒绝，避免预览通道泄露凭据。
+   */
+  shouldProtectForPreview(filePath: string): boolean;
   listIgnored(dir: string): Promise<string[]>;
   addRuntimeRule(pattern: string): void;
 }
@@ -282,6 +292,46 @@ export function createAgentIgnoreManager(): AgentIgnoreManager {
   let runtimePatterns: string[] = [];
   let projectRoot = '';
 
+  const resolvePathParts = (filePath: string): { rel: string; base: string } => {
+    const normalized = filePath.replace(/\\/g, '/');
+    return {
+      rel: projectRoot ? relative(projectRoot, filePath).replace(/\\/g, '/') : normalized,
+      base: normalized.split('/').pop() ?? '',
+    };
+  };
+
+  // 工具落盘产物（见 TOOL_OUTPUT_DIR_RELATIVE / USER_INPUT_DIR_RELATIVE 注释）：
+  // bash 超限输出的 `bash_*.txt` 与用户长输入的 `user-input-*.md` 跳过 builtin
+  // 与 `.gitignore` 两层（仓库的 `.openAwork/` 规则正是拦掉它们的元凶），只由
+  // 显式 agent 策略决定 —— 默认放行，用户仍可在 `.agentignore` / 全局 /
+  // runtime 里显式写 ignore 规则覆盖本豁免。
+  // 目录下其它文件不豁免，照常走完整判定（内置 `.env` 等硬拒绝不得被绕过）。
+  const isExemptToolArtifact = (rel: string, base: string): boolean =>
+    (rel.startsWith(`${TOOL_OUTPUT_DIR_RELATIVE}/`) && TOOL_OUTPUT_FILE_PATTERN.test(base)) ||
+    (rel.startsWith(`${USER_INPUT_DIR_RELATIVE}/`) && USER_INPUT_FILE_PATTERN.test(base));
+
+  /**
+   * 内置敏感模式判定（安全不变量）：除 `.env.*` 外命中即硬拒绝，任何用户规则都
+   * 无法反选。`.env.*` 只是基线拒绝（精确安全模板豁免），可由显式 agent 策略
+   * 放行，但 `.gitignore` 永远不能改变它。
+   */
+  const evaluateBuiltin = (
+    rel: string,
+    base: string,
+  ): { hardDenied: boolean; envStarBaseline: boolean } => {
+    let envStarBaseline = false;
+    for (const pattern of rules.builtinPatterns) {
+      const { regex } = parseIgnorePattern(pattern);
+      if (!regex || !matchesIgnorePattern(regex, rel, base)) continue;
+      if (pattern === BUILTIN_ENV_TEMPLATE_PATTERN) {
+        envStarBaseline = !SAFE_ENV_TEMPLATE_BASENAMES.has(base);
+        continue;
+      }
+      return { hardDenied: true, envStarBaseline: false };
+    }
+    return { hardDenied: false, envStarBaseline };
+  };
+
   /**
    * `includeGitignore` 区分两种语义：
    *
@@ -293,20 +343,9 @@ export function createAgentIgnoreManager(): AgentIgnoreManager {
    *   会形成闭环，模型无路可走（2026-11-18 排障）。
    */
   const evaluate = (filePath: string, includeGitignore: boolean): boolean => {
-    const normalized = filePath.replace(/\\/g, '/');
-    const rel = projectRoot ? relative(projectRoot, filePath).replace(/\\/g, '/') : normalized;
-    const base = normalized.split('/').pop() ?? '';
+    const { rel, base } = resolvePathParts(filePath);
 
-    // 工具落盘产物（见 TOOL_OUTPUT_DIR_RELATIVE / USER_INPUT_DIR_RELATIVE 注释）：
-    // bash 超限输出的 `bash_*.txt` 与用户长输入的 `user-input-*.md` 跳过 builtin
-    // 与 `.gitignore` 两层（仓库的 `.openAwork/` 规则正是拦掉它们的元凶），只由
-    // 显式 agent 策略决定 —— 默认放行，用户仍可在 `.agentignore` / 全局 /
-    // runtime 里显式写 ignore 规则覆盖本豁免。
-    // 目录下其它文件不豁免，照常走完整判定（内置 `.env` 等硬拒绝不得被绕过）。
-    const isExemptToolArtifact =
-      (rel.startsWith(`${TOOL_OUTPUT_DIR_RELATIVE}/`) && TOOL_OUTPUT_FILE_PATTERN.test(base)) ||
-      (rel.startsWith(`${USER_INPUT_DIR_RELATIVE}/`) && USER_INPUT_FILE_PATTERN.test(base));
-    if (isExemptToolArtifact) {
+    if (isExemptToolArtifact(rel, base)) {
       let decision = false;
       for (const pattern of [
         ...rules.agentignorePatterns,
@@ -319,26 +358,13 @@ export function createAgentIgnoreManager(): AgentIgnoreManager {
       return decision;
     }
 
-    // Security invariant: every builtin except `.env.*` hard-denies on match
-    // and can never be re-included by any user rule. `.env.*` is only a
-    // baseline deny (exact safe templates exempt) and may be lifted by explicit
-    // agent policy (.agentignore / user-global / runtime) — never by .gitignore.
-    let envStarBaseline = false;
-    for (const pattern of rules.builtinPatterns) {
-      const { regex } = parseIgnorePattern(pattern);
-      if (!regex || !matchesIgnorePattern(regex, rel, base)) continue;
-      if (pattern === BUILTIN_ENV_TEMPLATE_PATTERN) {
-        envStarBaseline = !SAFE_ENV_TEMPLATE_BASENAMES.has(base);
-        continue;
-      }
-      return true;
-    }
-
-    let decision = envStarBaseline;
+    const builtin = evaluateBuiltin(rel, base);
+    if (builtin.hardDenied) return true;
+    let decision = builtin.envStarBaseline;
 
     // While the `.env.*` baseline holds, `.gitignore` matches — positive or
     // negated — must not change the decision, so this layer is skipped whole.
-    if (includeGitignore && !envStarBaseline) {
+    if (includeGitignore && !builtin.envStarBaseline) {
       // `.git/info/exclude` 只提供本地默认降噪；仓库共享的 `.gitignore`
       // 后应用并覆盖本地例外，之后 `.agentignore` / 全局与 runtime 策略仍可收紧。
       for (const pattern of rules.localExcludePatterns) {
@@ -361,6 +387,18 @@ export function createAgentIgnoreManager(): AgentIgnoreManager {
       if (regex && matchesIgnorePattern(regex, rel, base)) decision = !negate;
     }
     return decision;
+  };
+
+  /**
+   * 只读预览判据：只跑内置敏感模式，不读取 `.agentignore` / 全局 / runtime 策略。
+   * `.env.*` 的安全模板例外沿用同一口径；其余 `.env.*` 仍按基线拒绝（不允许被
+   * 任何用户策略「放行」到预览通道）。
+   */
+  const evaluatePreviewProtection = (filePath: string): boolean => {
+    const { rel, base } = resolvePathParts(filePath);
+    if (isExemptToolArtifact(rel, base)) return false;
+    const builtin = evaluateBuiltin(rel, base);
+    return builtin.hardDenied || builtin.envStarBaseline;
   };
 
   const evaluateIgnore = (filePath: string): boolean => evaluate(filePath, true);
@@ -395,6 +433,10 @@ export function createAgentIgnoreManager(): AgentIgnoreManager {
 
     shouldProtect(filePath: string): boolean {
       return evaluateProtection(filePath);
+    },
+
+    shouldProtectForPreview(filePath: string): boolean {
+      return evaluatePreviewProtection(filePath);
     },
 
     async listIgnored(dir: string): Promise<string[]> {

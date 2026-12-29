@@ -45,6 +45,7 @@ let createSshConnection: typeof SshStoreModule.createSshConnection;
 let migrateSshTables: typeof SshStoreModule.migrateSshTables;
 let resetSshWorkspaceFileIndexCacheForTest: typeof SshWorkspaceFileIndexModule.resetSshWorkspaceFileIndexCacheForTest;
 let resolveUnboundSessionWorkspaceFallback: typeof WorkspaceSafetyModule.resolveUnboundSessionWorkspaceFallback;
+let resetWorkspaceIgnoreRulesCacheForTest: typeof WorkspaceSafetyModule.__resetWorkspaceIgnoreRulesCacheForTest;
 let __clearWorkspaceFilesEventsBusForTesting: typeof WorkspaceFilesEventsBusModule.__clearWorkspaceFilesEventsBusForTesting;
 let subscribeToWorkspaceFilesEvents: typeof WorkspaceFilesEventsBusModule.subscribeToWorkspaceFilesEvents;
 
@@ -216,6 +217,8 @@ beforeAll(async () => {
   ).resetSshWorkspaceFileIndexCacheForTest;
   resolveUnboundSessionWorkspaceFallback = (await import('../../workspace/workspace-safety.js'))
     .resolveUnboundSessionWorkspaceFallback;
+  resetWorkspaceIgnoreRulesCacheForTest = (await import('../../workspace/workspace-safety.js'))
+    .__resetWorkspaceIgnoreRulesCacheForTest;
   // 必须动态导入：该模块的导入链会加载 db.ts，若静态导入会在测试文件顶部的
   // 环境变量赋值之前求值，导致 WORKSPACE_ROOT / WORKSPACE_ACCESS_MODE 失效。
   const workspaceFilesEventsBusModule =
@@ -235,6 +238,7 @@ beforeEach(() => {
   dbModule.sqliteRun('DELETE FROM sessions', []);
   dbModule.sqliteRun('DELETE FROM users', []);
   resetUserWorkspaceAllowlistCache();
+  resetWorkspaceIgnoreRulesCacheForTest();
   resetWorkspaceFileIndexCache();
   resetSshWorkspaceFileIndexCacheForTest();
   resetSshServiceForTests(null);
@@ -458,6 +462,55 @@ describe('workspace routes', () => {
       expect(allowed.json()).toMatchObject({ path: filePath, exists: true, isFile: true });
     } finally {
       await app.close();
+    }
+  });
+
+  it('只读预览放行 .agentignore 命中的文件，但内置敏感文件仍拒绝', async () => {
+    writeFileSync(join(workspaceRoot, '.agentignore'), '.agentdocs/workflow/old-plan.md\n', 'utf8');
+    const docDir = join(projectRoot, '.agentdocs', 'workflow');
+    mkdirSync(docDir, { recursive: true });
+    const docPath = join(docDir, 'old-plan.md');
+    writeFileSync(docPath, '# old plan\n', 'utf8');
+    const envPath = join(projectRoot, '.env');
+    writeFileSync(envPath, 'TOKEN=1', 'utf8');
+
+    const app = await buildApp();
+    try {
+      const query = `path=${encodeURIComponent(docPath)}&workspaceRoot=${encodeURIComponent(projectRoot)}`;
+      const preview = await app.inject({
+        method: 'GET',
+        url: `/workspace/file?${query}`,
+        headers: { authorization: bearer(app) },
+      });
+      expect(preview.statusCode).toBe(200);
+      expect(preview.json()).toMatchObject({ path: docPath, content: '# old plan\n' });
+
+      const stat = await app.inject({
+        method: 'GET',
+        url: `/workspace/file/stat?${query}`,
+        headers: { authorization: bearer(app) },
+      });
+      expect(stat.statusCode).toBe(200);
+
+      const binary = await app.inject({
+        method: 'GET',
+        url: `/workspace/file/binary?${query}`,
+        headers: { authorization: bearer(app) },
+      });
+      expect(binary.statusCode).toBe(200);
+
+      const envDenied = await app.inject({
+        method: 'GET',
+        url: `/workspace/file?path=${encodeURIComponent(envPath)}&workspaceRoot=${encodeURIComponent(projectRoot)}`,
+        headers: { authorization: bearer(app) },
+      });
+      expect(envDenied.statusCode).toBe(403);
+      expect(envDenied.json()).toMatchObject({
+        error: '目标路径已被工作区忽略规则拦截。',
+      });
+    } finally {
+      await app.close();
+      rmSync(join(workspaceRoot, '.agentignore'), { force: true });
     }
   });
 

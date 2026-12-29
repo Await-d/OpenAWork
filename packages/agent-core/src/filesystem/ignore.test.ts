@@ -474,6 +474,43 @@ describe('shouldProtect：精确读写边界不受 .gitignore 影响', () => {
   });
 });
 
+describe('shouldProtectForPreview：用户只读预览不受 agent 策略拦截', () => {
+  it('.agentignore 命中的文档仍可预览，但 agent 读写仍被 shouldProtect 拒绝', async () => {
+    const manager = await createManager({
+      gitignore: ['temp/', 'dist/'],
+      agentignore: ['.agentdocs/workflow/old-plan.md', 'temp/'],
+    });
+    const doc = join(root, '.agentdocs', 'workflow', 'old-plan.md');
+    expect(manager.shouldProtect(doc)).toBe(true);
+    expect(manager.shouldProtectForPreview(doc)).toBe(false);
+
+    const gitignored = join(root, 'dist', 'x.js');
+    expect(manager.shouldProtect(gitignored)).toBe(false);
+    expect(manager.shouldProtectForPreview(gitignored)).toBe(false);
+  });
+
+  it('内置敏感模式仍硬拒绝预览（.env / 私钥 / 数据库 / .git）', async () => {
+    const manager = await createManager({ agentignore: ['!.env.local'] });
+    for (const segments of [
+      ['.env'],
+      ['.env.local'],
+      ['certs', 'server.pem'],
+      ['data', 'app.sqlite'],
+      ['.git', 'config'],
+    ]) {
+      const target = join(root, ...segments);
+      expect(manager.shouldProtectForPreview(target), segments.join('/')).toBe(true);
+    }
+  });
+
+  it('安全 env 模板仍可预览（.env.example / .env.sample）', async () => {
+    const manager = await createManager();
+    expect(manager.shouldProtectForPreview(join(root, '.env.example'))).toBe(false);
+    expect(manager.shouldProtectForPreview(join(root, '.env.sample'))).toBe(false);
+    expect(manager.shouldProtectForPreview(join(root, '.env.example.bak'))).toBe(true);
+  });
+});
+
 /**
  * 团队工作区落在 `deploy/workspaces/<项目>`（`deploy/docker-compose.deploy.yml` 的推荐布局）
  * 时，根 `.agentignore` 的 `/deploy/` 会把整个工作区判成受保护路径：read / write / edit /

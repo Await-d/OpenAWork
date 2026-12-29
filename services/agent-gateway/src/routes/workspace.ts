@@ -1200,7 +1200,7 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
         // 只读预览（工具卡缩略图 / 悬浮预览）可显式声明目标允许落在
         // `workspaceRoot` 之外：会话转录里的图片可能来自另一个项目目录。
         // 仅跳过调用方根的收窄判定；全局 WORKSPACE_ROOTS、用户 allowlist、
-        // ignore 规则与 10MB 上限仍然生效。缺省维持严格收窄（403）。
+        // 内置敏感模式（.env / 私钥 / .db 等）与 10MB 上限仍然生效。缺省维持严格收窄（403）。
         allowOutsideWorkspace: z.enum(['0', '1']).optional(),
       });
 
@@ -1303,7 +1303,9 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
       // `/workspace/files/index-version` 的回退口径一致。
       if (!usesDefaultWorkspace && !checkUserWorkspaceAccess(request, reply, safePath)) return;
       await ensureIgnoreRulesLoadedForPath(safePath);
-      if (defaultIgnoreManager.shouldProtect(safePath)) {
+      // 只读预览只保留内置敏感模式（.env / 私钥 / .db / .git 等）；`.agentignore`
+      // 是 agent 策略，不应阻止用户在工作台预览文件树里可见的文件。
+      if (defaultIgnoreManager.shouldProtectForPreview(safePath)) {
         step.fail('ignored path');
         return reply.status(403).send({ error: WORKSPACE_ERROR_MESSAGES.forbiddenByIgnoreRules });
       }
@@ -1479,7 +1481,7 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
       pathStep.succeed(undefined, { usesDefaultWorkspace });
       if (!usesDefaultWorkspace && !checkUserWorkspaceAccess(request, reply, safePath)) return;
       await ensureIgnoreRulesLoadedForPath(safePath);
-      if (defaultIgnoreManager.shouldProtect(safePath)) {
+      if (defaultIgnoreManager.shouldProtectForPreview(safePath)) {
         step.fail('ignored path');
         return reply.status(403).send({ error: WORKSPACE_ERROR_MESSAGES.forbiddenByIgnoreRules });
       }
@@ -1624,7 +1626,7 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
       // 回退默认工作区时不做 per-user allowlist 检查（与文本端点同口径）。
       if (!usesDefaultWorkspace && !checkUserWorkspaceAccess(request, reply, safePath)) return;
       await ensureIgnoreRulesLoadedForPath(safePath);
-      if (defaultIgnoreManager.shouldProtect(safePath)) {
+      if (defaultIgnoreManager.shouldProtectForPreview(safePath)) {
         step.fail('ignored path');
         return reply.status(403).send({ error: WORKSPACE_ERROR_MESSAGES.forbiddenByIgnoreRules });
       }
@@ -2346,7 +2348,7 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
           error: WORKSPACE_ERROR_MESSAGES.invalidReviewFilePath,
         });
       }
-      if (defaultIgnoreManager.shouldProtect(join(safePath, relativeFilePath))) {
+      if (defaultIgnoreManager.shouldProtectForPreview(join(safePath, relativeFilePath))) {
         step.fail('ignored path');
         return reply.status(403).send({
           diff: '',

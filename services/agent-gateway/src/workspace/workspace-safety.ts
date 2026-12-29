@@ -781,6 +781,12 @@ export async function ensureIgnoreRulesLoadedForPath(path?: string | null): Prom
   await loadPromise;
 }
 
+/** 测试用：清空 ignore 规则加载缓存，避免跨用例残留进程级单例的规则与根标记。 */
+export function __resetWorkspaceIgnoreRulesCacheForTest(): void {
+  ignoreLoadCache.clear();
+  globalIgnoreLoadedRoot = null;
+}
+
 export function hasWorkspacePermanentPermission(
   sessionId: string,
   toolName: string,
