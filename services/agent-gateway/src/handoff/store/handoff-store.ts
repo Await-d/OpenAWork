@@ -595,10 +595,16 @@ export function claimHandoff(input: {
   maxActiveExecutionHandoffs?: number;
 }): HandoffRecord | null {
   // 团队执行层的实际并发由独立团队池（`maxActiveTeamExecutors`）控制；
-  // 这里保留 16 作为跨用户的全局安全硬顶，避免异常调度绕开并发上限。
+  // 这里保留 16 作为安全硬顶，避免异常调度绕开并发上限。并发计数按用户隔离：
+  // 不同用户的团队互不占槽（否则多团队 / 多用户场景会互相饿死）。
   const requestedLimit = input.maxActiveExecutionHandoffs ?? 16;
   const executionLimit =
     Number.isSafeInteger(requestedLimit) && requestedLimit > 0 ? requestedLimit : 16;
+  const ownerRow = sqliteGet<{ user_id: string }>(
+    `SELECT user_id FROM handoff_records WHERE id = ? LIMIT 1`,
+    [input.handoffId],
+  );
+  if (!ownerRow) return null;
   sqliteRun(
     `UPDATE handoff_records
        SET state = 'claimed',
@@ -611,11 +617,12 @@ export function claimHandoff(input: {
          to_role_layer NOT IN ('executor', 'reviewer')
          OR (
            SELECT COUNT(*) FROM handoff_records AS active
-           WHERE active.to_role_layer IN ('executor', 'reviewer')
+           WHERE active.user_id = ?
+             AND active.to_role_layer IN ('executor', 'reviewer')
              AND active.state IN ('claimed', 'running')
          ) < ?
        )`,
-    [input.claimToken, input.handoffId, executionLimit],
+    [input.claimToken, input.handoffId, ownerRow.user_id, executionLimit],
   );
   // SQLite 无返回行数；通过回读判断是否成功
   const row = sqliteGet<HandoffRow>(`SELECT * FROM handoff_records WHERE id = ? LIMIT 1`, [

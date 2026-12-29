@@ -22,6 +22,8 @@ export interface ComposerMenuItemsDeps {
   composerCommandDescriptors: CommandDescriptor[];
   composerWorkspaceCatalog: ComposerWorkspaceCatalog;
   mentionSearch: MentionSearchResult | null | undefined;
+  /** 选中 SSH 连接引用时回调（宿主用来把当前会话绑定到该连接）。 */
+  onSelectSshConnection?: (connection: SSHConnectionEntry) => void | Promise<void>;
 }
 
 export interface ComposerMenuItemsReturn {
@@ -35,8 +37,13 @@ export interface ComposerMenuItemsReturn {
 }
 
 export function useComposerMenuItems(deps: ComposerMenuItemsDeps): ComposerMenuItemsReturn {
-  const { composerMenu, composerCommandDescriptors, composerWorkspaceCatalog, mentionSearch } =
-    deps;
+  const {
+    composerMenu,
+    composerCommandDescriptors,
+    composerWorkspaceCatalog,
+    mentionSearch,
+    onSelectSshConnection,
+  } = deps;
   const token = useAuthStore((state) => state.accessToken);
   const gatewayUrl = useAuthStore((state) => state.gatewayUrl);
   const mentionMenuOpen = composerMenu?.type === 'mention';
@@ -191,7 +198,9 @@ export function useComposerMenuItems(deps: ComposerMenuItemsDeps): ComposerMenuI
     }
     const sshCategoryItem = buildSshCategoryMentionItem(mentionSshConnections, composerMenu.query);
     const botItems = buildBotMentionItems(mentionBots, composerMenu.query);
-    const sshItems = buildSshMentionItems(mentionSshConnections, composerMenu.query);
+    const sshItems = buildSshMentionItems(mentionSshConnections, composerMenu.query, {
+      ...(onSelectSshConnection ? { onSelectConnection: onSelectSshConnection } : {}),
+    });
     const fileItems = buildMentionItemsFromSearch(mentionSearch);
     // 顺序必须与 `groupMentionItems` 的分组顺序一致（SSH 配置 → Bot → 目录 → 文件），
     // 否则键盘导航 / 悬浮高亮的下标会与视觉顺序错位。

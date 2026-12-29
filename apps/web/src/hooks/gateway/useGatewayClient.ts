@@ -166,6 +166,8 @@ export function formatGatewayStreamErrorMessage(
         return '请求重放失败。';
       case 'SESSION_ALREADY_RUNNING':
         return '当前会话已有请求正在运行。';
+      case 'SESSION_PENDING_INTERACTION':
+        return '会话正在等待你的回答或审批，请先处理后再发送消息。';
       case 'MODEL_ERROR':
         return '模型响应失败，请稍后重试。';
       case 'STREAM_ERROR':

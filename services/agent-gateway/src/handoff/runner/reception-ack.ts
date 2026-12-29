@@ -14,6 +14,8 @@ export const FALLBACK_ACK_ALREADY_RUNNING =
   '收到。当前任务已经在后台运行中，无需重复触发；完成后会自动通知你。';
 export const FALLBACK_ACK_ORCHESTRATION_IN_FLIGHT =
   '收到。上一条消息正在处理中，这条消息已记录，稍后会自动继续处理。';
+export const FALLBACK_ACK_CANCELLED_ACTIVE_HANDOFF = '已停止当前正在执行的团队任务。';
+export const FALLBACK_ACK_NO_ACTIVE_TEAM_WORK = '当前没有正在执行的团队任务。';
 export const FALLBACK_ACK_NO_LLM = '收到。当前没有可用的辅助 LLM 配置，无法自动派发，请稍后重试。';
 export const FALLBACK_ACK_LLM_FAILED = '收到，但团队暂时没能接管这条需求：意图改写调用失败。';
 
@@ -90,10 +92,14 @@ export function buildSuccessAck(input: {
   handoffId: string;
   orchestrationDepth?: OrchestrationDepth;
   executionFastPath?: boolean;
+  supersededPreviousWork?: boolean;
 }): string {
   return [
     '已收到你的需求，团队开始接管。',
     '',
+    ...(input.supersededPreviousWork
+      ? ['**已中止上一轮任务**：将按本次新要求重新规划与执行。', '']
+      : []),
     ...(input.executionFastPath
       ? [
           '**执行方式**：执行型直达路径（跳过三段 spec/plan/tasks LLM 规划生成，直接交给执行层执行并验证）。',

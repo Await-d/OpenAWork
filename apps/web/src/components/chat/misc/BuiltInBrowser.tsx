@@ -11,7 +11,16 @@ import { useUIStateStore, useWorkspaceReadIdentity } from '../../../stores/ui/ui
 import { BrowserConsolePanel } from './browser/BrowserConsolePanel.js';
 import type { BrowserInspectorPanelProps } from './browser/BrowserInspectorPanel.js';
 import { BrowserContentArea } from './browser/engines/browser-content-area.js';
+import { toast } from '../../common/feedback/ToastNotification.js';
 import { copyTextToClipboard, insertTextIntoComposer } from './browser/browser-clipboard.js';
+import {
+  capBrowserReferenceText,
+  formatBrowserContentReference,
+  formatBrowserTabReference,
+  readIframeReferenceText,
+  requestLivePageExtract,
+  type BrowserReferenceScope,
+} from './browser/browser-reference.js';
 import { isPendingNetworkPayload, parseNetworkPayload } from './browser/browser-console-format.js';
 import { applyConsoleOps, type ConsoleBatchOp } from './browser/live-console-bridge.js';
 import { attributeNavReport } from './browser/browser-nav-attribution.js';
@@ -926,7 +935,9 @@ export function BuiltInBrowser({
     }, 0);
     return () => window.clearTimeout(timer);
   }, [hidden, storageScopeKey, loadedScope, openRequest, openNewTab, navigateActiveTab, activeUrl]);
-  // 工作区文件变化（Agent 写盘 / 用户保存）时，通过既有的 refreshKey 机制强制重载预览。
+  // 工作区文件变化（Agent 写盘 / 用户保存）且版本静默下来后，通过既有的 refreshKey
+  // 机制重载预览一次。**不要**退回「一变就刷 + 固定间隔」——Agent 连续跑工具期间
+  // 索引版本几乎每轮都变，那会让 CDP 预览每 8s 整页 reload 一次、画面一闪一闪。
   useWorkspaceIndexRefresh({
     enabled: !hidden && Boolean(workspacePath),
     workspacePath: workspacePath ?? null,
@@ -1049,10 +1060,89 @@ export function BuiltInBrowser({
 
   const handleSendToChat = useCallback(() => {
     if (!activeTab) return;
-    const title = activeTab.title || deriveTabTitle(activeTab.url);
     // 用 markdown 链接格式塞进 composer,便于 LLM 直接读懂"参考此页"。
-    insertTextIntoComposer(`[${title}](${activeTab.url})`);
+    const reference = formatBrowserTabReference(activeTab);
+    if (reference.length > 0) insertTextIntoComposer(reference);
   }, [activeTab]);
+
+  const handleSendTabToChat = useCallback(
+    (tabId: string) => {
+      const target = tabs.find((tab) => tab.id === tabId);
+      if (!target) return;
+      const reference = formatBrowserTabReference(target);
+      if (reference.length > 0) insertTextIntoComposer(reference);
+    },
+    [tabs],
+  );
+
+  const iframeReferenceReadable = !isTauri && !liveRendering && engineCapability.sameOrigin;
+  const canReferencePageContent =
+    !showStartPage && Boolean(activeTab) && (liveEngineAvailable || iframeReferenceReadable);
+  const canReferenceSelection =
+    !showStartPage &&
+    Boolean(activeTab) &&
+    ((liveRendering && liveEngineAvailable) || iframeReferenceReadable);
+  const tabMenuTargetUrl = tabMenu ? tabs.find((tab) => tab.id === tabMenu.tabId)?.url : undefined;
+  const canSendTabMenuLink = tabMenuTargetUrl !== undefined && !isStartPageUrl(tabMenuTargetUrl);
+
+  const handleReferenceContent = useCallback(
+    async (scope: BrowserReferenceScope) => {
+      if (!activeTab || showStartPage) return;
+
+      let raw: string | null = null;
+      if (scope === 'selection') {
+        if (liveRendering && liveEngineAvailable) {
+          raw = await requestLivePageExtract(liveSession, 'selection');
+        } else if (iframeReferenceReadable) {
+          raw = readIframeReferenceText(iframeRef.current, 'selection');
+        }
+      } else {
+        if (iframeReferenceReadable) {
+          raw = readIframeReferenceText(iframeRef.current, 'page');
+        }
+        if (raw === null && liveEngineAvailable) {
+          raw = await requestLivePageExtract(liveSession, 'page');
+        }
+      }
+
+      if (raw === null) {
+        toast(
+          scope === 'selection'
+            ? '当前页面无法读取选中内容：需要实时预览（CDP）或同源页面'
+            : '当前页面无法读取内容：需要实时预览（CDP）或同源页面',
+          'warning',
+        );
+        return;
+      }
+
+      const content = capBrowserReferenceText(raw);
+      if (content === null) {
+        toast(
+          scope === 'selection' ? '请先在页面中选中要引用的文本' : '当前页面没有可引用的文本',
+          'warning',
+        );
+        return;
+      }
+
+      const reference = formatBrowserContentReference({
+        tab: activeTab,
+        scope,
+        content: content.text,
+        truncated: content.truncated,
+      });
+      if (reference.length === 0) return;
+      insertTextIntoComposer(reference);
+      toast(scope === 'selection' ? '已引用选中内容到对话' : '已引用页面内容到对话', 'success');
+    },
+    [
+      activeTab,
+      showStartPage,
+      liveRendering,
+      liveEngineAvailable,
+      iframeReferenceReadable,
+      liveSession,
+    ],
+  );
 
   // 摘要从缓冲读：面板关闭时 `consoleLogs` 不会跟随采集更新，读它会把过期内容发出去。
   const handleSendProblems = useCallback(() => {
@@ -1173,6 +1263,25 @@ export function BuiltInBrowser({
         onCopyUrl={handleCopyUrl}
         onOpenExternal={handleOpenExternal}
         onSendToChat={handleSendToChat}
+        onReferencePageContent={() => {
+          void handleReferenceContent('page');
+        }}
+        onReferenceSelection={() => {
+          void handleReferenceContent('selection');
+        }}
+        canSendToChat={!showStartPage}
+        canReferencePageContent={canReferencePageContent}
+        canReferenceSelection={canReferenceSelection}
+        referencePageDisabledTitle={
+          showStartPage
+            ? '新标签页没有可引用的页面内容'
+            : '当前页面无法读取内容：需要实时预览（CDP）或同源页面'
+        }
+        referenceSelectionDisabledTitle={
+          showStartPage
+            ? '新标签页没有可引用的选中内容'
+            : '当前无法读取选中内容：需要实时预览（CDP）或同源页面'
+        }
         onNavigate={() => handleNavigate()}
         consoleOpen={consoleOpen}
         onToggleConsole={previewShortcuts.toggleConsole}
@@ -1284,6 +1393,8 @@ export function BuiltInBrowser({
             const target = tabs.find((tab) => tab.id === tabMenu.tabId);
             if (target) void copyTextToClipboard(target.url);
           }}
+          onSendToChat={() => handleSendTabToChat(tabMenu.tabId)}
+          canSendToChat={canSendTabMenuLink}
           onCloseTab={() => closeTab(tabMenu.tabId)}
           onCloseOtherTabs={() => closeOtherTabs(tabMenu.tabId)}
           onCloseTabsToRight={() => closeTabsToRight(tabMenu.tabId)}

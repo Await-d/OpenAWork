@@ -580,7 +580,9 @@ function findOrCreateTeamRoleSessionInTransaction(
           const payload = JSON.parse(row.payload_json ?? '{}') as Record<string, unknown>;
           const metadata = JSON.parse(row.metadata_json ?? '{}') as Record<string, unknown>;
           const instance = metadata['teamRoleInstance'] as Record<string, unknown> | undefined;
-          const profile = payload['taskProfile'] as TaskProfile | undefined;
+          const profile =
+            (instance?.['taskProfile'] as TaskProfile | undefined) ??
+            (payload['taskProfile'] as TaskProfile | undefined);
           if (
             !profile ||
             typeof profile.kind !== 'string' ||

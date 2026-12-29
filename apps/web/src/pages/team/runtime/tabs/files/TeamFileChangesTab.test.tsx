@@ -7,6 +7,7 @@ import { TeamFileChangesTab } from './TeamFileChangesTab.js';
 
 const mocks = vi.hoisted(() => ({
   createSessionsClient: vi.fn(),
+  getFileChanges: vi.fn(),
   getSharedFileChanges: vi.fn(),
   useReviewPanelFileChanges: vi.fn(),
   resolveSharedReviewCapabilities: vi.fn((permission: string) => ({
@@ -63,10 +64,15 @@ const SHARED_SCOPE: TeamChangeScope = {
 
 beforeEach(() => {
   mocks.createSessionsClient.mockReset();
+  mocks.getFileChanges.mockReset();
   mocks.getSharedFileChanges.mockReset();
   mocks.useReviewPanelFileChanges.mockReset();
   mocks.resolveSharedReviewCapabilities.mockClear();
   mocks.panelProps = null;
+  mocks.createSessionsClient.mockReturnValue({
+    getFileChanges: mocks.getFileChanges,
+    getSharedFileChanges: mocks.getSharedFileChanges,
+  });
   mocks.useReviewPanelFileChanges.mockReturnValue({ kind: 'waiting', message: '等待会话上下文' });
 });
 
@@ -85,7 +91,10 @@ describe('TeamFileChangesTab', () => {
     expect(mocks.useReviewPanelFileChanges).not.toHaveBeenCalled();
   });
 
-  it('owner 会话走默认端点（不传 loadFileChanges）并使用团队 owner 能力集', () => {
+  it('owner 会话合并整棵会话树的文件变更并使用团队 owner 能力集', async () => {
+    const projection = { fileDiffs: [], snapshots: [], summary: { snapshotCount: 0 } };
+    mocks.getFileChanges.mockResolvedValue(projection);
+
     render(
       <TeamFileChangesTab
         gatewayUrl="https://gateway.test"
@@ -95,14 +104,30 @@ describe('TeamFileChangesTab', () => {
       />,
     );
 
-    expect(mocks.createSessionsClient).not.toHaveBeenCalled();
+    expect(mocks.createSessionsClient).toHaveBeenCalledWith('https://gateway.test');
     expect(mocks.useReviewPanelFileChanges).toHaveBeenCalledWith({
       gatewayUrl: 'https://gateway.test',
       opened: true,
       revision: 4,
       sessionId: 'session-1',
       token: 'token-1',
-      loadFileChanges: undefined,
+      loadFileChanges: expect.any(Function),
+    });
+    const hookInput = mocks.useReviewPanelFileChanges.mock.calls.at(-1)?.[0] as {
+      loadFileChanges: (
+        token: string,
+        sessionId: string,
+        options: { includeText: boolean; signal: AbortSignal },
+      ) => Promise<unknown>;
+    };
+    const options = { includeText: true, signal: new AbortController().signal };
+    await expect(hookInput.loadFileChanges('token-3', 'session-1', options)).resolves.toBe(
+      projection,
+    );
+    expect(mocks.getFileChanges).toHaveBeenCalledWith('token-3', 'session-1', {
+      includeDescendants: true,
+      includeText: true,
+      signal: options.signal,
     });
     expect(mocks.panelProps).toMatchObject({
       changeScope: 'all',
@@ -149,7 +174,10 @@ describe('TeamFileChangesTab', () => {
     await expect(hookInput.loadFileChanges?.('token-3', 'shared-1', options)).resolves.toBe(
       projection,
     );
-    expect(mocks.getSharedFileChanges).toHaveBeenCalledWith('token-3', 'shared-1', options);
+    expect(mocks.getSharedFileChanges).toHaveBeenCalledWith('token-3', 'shared-1', {
+      ...options,
+      includeDescendants: true,
+    });
     expect(mocks.panelProps?.capabilities).toEqual(
       mocks.resolveSharedReviewCapabilities.mock.results.at(-1)?.value,
     );

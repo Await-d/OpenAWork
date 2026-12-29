@@ -2076,6 +2076,7 @@ export type {
   BrowserLiveNavPayload,
   BrowserLiveNetworkPayload,
   BrowserLiveNodePayload,
+  BrowserLivePageExtractPayload,
   BrowserLiveScreenshotPayload,
   BrowserLiveScrollPayload,
   BrowserLiveTouchPoint,

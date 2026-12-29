@@ -8,9 +8,11 @@ export interface SessionFileReviewDecisionRecord {
   filePath: string;
   requestId: string;
   revertRequestId: string | null;
+  sessionId: string;
 }
 
 interface SessionFileReviewDecisionRow {
+  session_id: string;
   request_id: string;
   file_path: string;
   decision: string;
@@ -48,7 +50,7 @@ export function getReviewDecision(input: {
   userId: string;
 }): SessionFileReviewDecisionRecord | null {
   const row = sqliteGet<SessionFileReviewDecisionRow>(
-    `SELECT request_id, file_path, decision, revert_request_id, created_at
+    `SELECT session_id, request_id, file_path, decision, revert_request_id, created_at
      FROM session_file_review_decisions
      WHERE session_id = ? AND user_id = ? AND request_id = ? AND file_path = ?
      LIMIT 1`,
@@ -62,7 +64,7 @@ export function listReviewDecisions(input: {
   userId: string;
 }): SessionFileReviewDecisionRecord[] {
   return sqliteAll<SessionFileReviewDecisionRow>(
-    `SELECT request_id, file_path, decision, revert_request_id, created_at
+    `SELECT session_id, request_id, file_path, decision, revert_request_id, created_at
      FROM session_file_review_decisions
      WHERE session_id = ? AND user_id = ?
      ORDER BY created_at DESC, request_id ASC, file_path ASC`,
@@ -74,6 +76,7 @@ function mapSessionFileReviewDecisionRow(
   row: SessionFileReviewDecisionRow,
 ): SessionFileReviewDecisionRecord {
   return {
+    sessionId: row.session_id,
     requestId: row.request_id,
     filePath: row.file_path,
     decision: row.decision === 'rejected' ? 'rejected' : 'accepted',

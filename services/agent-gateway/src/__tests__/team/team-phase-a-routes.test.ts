@@ -1458,6 +1458,7 @@ describe('POST /team/sessions/:sessionId/converge', () => {
     userId: string;
     teamWorkspaceId: string;
     workspaceRoot: string;
+    sshConnectionId?: string;
   }): void {
     dbModule.sqliteRun(
       `INSERT INTO sessions (id, user_id, title, metadata_json)
@@ -1468,6 +1469,7 @@ describe('POST /team/sessions/:sessionId/converge', () => {
         JSON.stringify({
           teamWorkspaceId: input.teamWorkspaceId,
           workingDirectory: input.workspaceRoot,
+          ...(input.sshConnectionId ? { sshConnectionId: input.sshConnectionId } : {}),
         }),
       ],
     );
@@ -1530,6 +1532,44 @@ describe('POST /team/sessions/:sessionId/converge', () => {
       });
 
       expect(res.statusCode).toBe(404);
+      const count = dbModule.sqliteGet<{ count: number }>(
+        'SELECT COUNT(*) AS count FROM team_converge_results WHERE session_id = ?',
+        [sessionId],
+      );
+      expect(count?.count).toBe(0);
+    } finally {
+      await app.close();
+      rmSync(workspaceRoot, { force: true, recursive: true });
+    }
+  });
+
+  it('SSH 远端工作区 converge 返回 400，不读本机同名路径且不写评估结果', async () => {
+    const app = await buildApp();
+    const workspaceRoot = mkdtempSync(join(tmpdir(), 'openawork-converge-ssh-'));
+    try {
+      mkdirSync(join(workspaceRoot, '.agentdocs'), { recursive: true });
+      writeFileSync(
+        join(workspaceRoot, '.agentdocs', 'spec.md'),
+        '# 功能规格：本地同名路径不应被读取\n\n### 用户故事 1 — 不应出现\n',
+        'utf8',
+      );
+      const sessionId = 's-converge-ssh';
+      seedConvergeSession({
+        sessionId,
+        userId: USER_ID,
+        teamWorkspaceId: TEAM_WORKSPACE_ID,
+        workspaceRoot,
+        sshConnectionId: 'ssh-converge',
+      });
+
+      const res = await app.inject({
+        method: 'POST',
+        url: `/team/sessions/${sessionId}/converge`,
+        headers: { authorization: bearer(app) },
+      });
+
+      expect(res.statusCode).toBe(400);
+      expect((res.json() as { error?: string }).error).toContain('SSH');
       const count = dbModule.sqliteGet<{ count: number }>(
         'SELECT COUNT(*) AS count FROM team_converge_results WHERE session_id = ?',
         [sessionId],

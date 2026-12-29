@@ -631,6 +631,49 @@ describe('ssh dialog routes', () => {
     await app.close();
   });
 
+  it('POST /ssh/connections/:id/bind 透传可选的 workingDirectory 清空语义', async () => {
+    const fake = buildFakeService({ connections: [] });
+    let captured: {
+      userId?: string;
+      sessionId?: string;
+      connectionId?: string;
+      options?: unknown;
+    } = {};
+    (
+      fake as unknown as {
+        bindSession: (
+          userId: string,
+          sessionId: string,
+          connectionId: string,
+          options?: unknown,
+        ) => unknown;
+      }
+    ).bindSession = (userId, sessionId, connectionId, options) => {
+      captured = { userId, sessionId, connectionId, options };
+      return { sessionId, connectionId, updatedAt: 1 };
+    };
+    sshServiceModule.__resetSshServiceForTests(fake);
+
+    const app = await buildApp();
+    const res = await app.inject({
+      method: 'POST',
+      url: '/ssh/connections/c-1/bind',
+      headers: {
+        authorization: bearer(app),
+        'content-type': 'application/json',
+      },
+      payload: { sessionId: 's-1', workingDirectory: null },
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(captured).toMatchObject({
+      sessionId: 's-1',
+      connectionId: 'c-1',
+      options: { workingDirectory: null },
+    });
+    await app.close();
+  });
+
   it('POST /ssh/bindings/unbind 调用 service.unbindSession 并返回 ok', async () => {
     let captured: { userId?: string; sessionId?: string } = {};
     const fake = buildFakeService({ connections: [] });

@@ -24,8 +24,9 @@
  * 用一份与具体项目无关的常量替用户决定「什么值得看」是错误的取舍：
  * 用户看不到 `.git` 或 `deploy` 时只会以为是缺陷，而不是被保护了。
  *
- * 用户仍可用工作区的 `.agentignore` 表达「这些目录不要给 agent 看」，但那是
- * **访问控制**（read / write / edit 全拒），不是树的可见性——两者不要混用。
+ * 用户仍可用工作区的 `.agentignore` 表达「这些目录不要给 agent 写」，但那是
+ * **写保护**（write / edit / patch 等拒绝），不是树的可见性或读取限制——
+ * 两者不要混用。
  *
  * ## 为什么索引 / 搜索仍要剪 `.git`
  *
@@ -47,15 +48,15 @@
  *
  * ## `.gitignore` 只管「不提交」，不管「看不看得见」
  *
- * `@` 索引（`/workspace/files/search`）的剪枝判据是「硬编码集合 + 访问控制」
- * （`shouldProtect`：内置敏感模式 + `.agentignore` + 全局 + runtime），
- * **`.gitignore` 不参与**。它表达的是「这些内容不进版本库」，而不是「用户不该
- * 在工作台里看到」——用前者推导后者，会让 `temp/`、`dist/`、`deploy/` 这类目录
- * 在 `@` 里整片消失且没有任何解释。放开后产物目录会真的进索引（本仓库实测
- * `temp/` 796 条、`apps/web/dist/` 1791 条），配额（默认 20000）因此更早被吃满、
- * BFS 尾部的深层源码更早被截断——这是明确的取舍，不要为省配额把 `.gitignore`
- * 加回来。访问控制不受影响：`.gitignore` 命中的文件仍然能被列出，但 content
- * 的 read / write / edit 由 `shouldProtect` 那条链路决定。
+ * `@` 索引（`/workspace/files/search`）的剪枝判据是「硬编码集合 + 内置敏感模式」
+ * （`shouldProtectForRead`），**`.gitignore` 与 `.agentignore` 等排除策略都不参与**。
+ * `.gitignore` 表达的是「这些内容不进版本库」，`.agentignore` 约束的是写入，两者都
+ * 不应决定读取 / 展示可见性——用它们推导可见性，会让 `temp/`、`dist/`、`deploy/`
+ * 或 `.agentdocs/workflow/` 这类目录在 `@` 里整片消失且没有任何解释。放开后产物目录
+ * 会真的进索引（本仓库实测 `temp/` 796 条、`apps/web/dist/` 1791 条），配额（默认
+ * 20000）因此更早被吃满、BFS 尾部的深层源码更早被截断——这是明确的取舍，不要为省
+ * 配额把 `.gitignore` 加回来。写保护不受影响：`.gitignore` 命中的文件仍然能被列出，
+ * 写入 / 编辑由 `shouldProtect` 那条链路决定。
  */
 
 /** agent 文件遍历工具的 denylist：仅 VCS 元数据与依赖目录，语义不得变更。 */
@@ -85,8 +86,8 @@ export const WORKSPACE_CORE_IGNORED_DIRS: ReadonlySet<string> = new Set([
  * 配置加进来——加进去的后果是用户在自己的工作台里看不到自己仓库的目录，
  * 且没有任何提示说明为什么。
  *
- * **不影响** `.gitignore` / `.agentignore` 的访问控制：那些规则约束的是
- * read / write / edit 能否落盘，树的可见性不归它们管。
+ * **不影响** `.gitignore` / `.agentignore` 的写保护：那些规则约束的是 write / edit
+ * 能否落盘，树的可见性不归它们管（读取 / 展示也不受 `.agentignore` 排除影响）。
  */
 export const WORKSPACE_TREE_IGNORED_DIRS: ReadonlySet<string> = new Set(['node_modules']);
 
@@ -102,7 +103,7 @@ export const WORKSPACE_TREE_IGNORED_DIRS: ReadonlySet<string> = new Set(['node_m
  * 索引配额、拖慢全文扫描（见文件头注释）。构建产物（`dist` / `build` / `out` /
  * `target` / `coverage`）、工具状态（`.husky` / `.codegraph` / `.claude`）与 IDE
  * 配置（`.vscode` / `.idea`）**仍不在集合里**——它们属于「项目相关噪音」，
- * 由该仓库自己的 `.gitignore` / `.agentignore` 表达。
+ * 由该仓库自己的 `.gitignore` 表达；`.agentignore` 只约束写入，不参与检索剪枝。
  */
 export const WORKSPACE_SEARCH_IGNORED_DIRS: ReadonlySet<string> = new Set([
   ...WORKSPACE_TREE_IGNORED_DIRS,

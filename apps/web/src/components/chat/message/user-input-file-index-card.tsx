@@ -6,9 +6,10 @@ import { CollapsibleUserContent } from './collapsible-user-content.js';
  * 用户长输入「文件索引」卡。
  *
  * 网关在落库时把超长用户正文写成工作区文件，并在 text part 上挂
- * `metadata.userInputFile`（原文仍在 part.text 里）。消息气泡默认展示这张卡而不是
- * 几万字的原文：用户一眼就能看到「内容已转成文件索引、模型按需用 read 工具读取」，
- * 而不是以为原文还是照旧整段发给了模型。需要对照原文时点「查看原文」展开。
+ * `metadata.userInputFile`（原文仍在 part.text 里）。消息气泡展示这张卡说明
+ * 「内容已转成文件索引、模型按需用 read 工具读取」，但**原文内容默认展开可见**
+ * （限高滚动），避免用户只看到路径 / 体量却看不见自己发出去的内容；需要精简时
+ * 可点「收起原文」，收起后保留开头摘录。
  *
  * 与 `CollapsibleUserContent` 的折叠不同：折叠只是把原文收起来，卡片是把**索引**
  * 显式摆出来（路径 / 体量 / 章节），两者承载的语义不同。
@@ -20,7 +21,7 @@ export function UserInputFileIndexCard({
   meta: UserInputFileMeta;
   content: string;
 }) {
-  const [showOriginal, setShowOriginal] = useState(false);
+  const [showOriginal, setShowOriginal] = useState(true);
 
   return (
     <div className="chat-user-input-file-index" data-testid="user-input-file-index">
@@ -44,6 +45,9 @@ export function UserInputFileIndexCard({
             <li key={entry}>{entry}</li>
           ))}
         </ul>
+      ) : null}
+      {!showOriginal && meta.preview.trim().length > 0 ? (
+        <p className="chat-user-input-file-index-preview">{meta.preview}</p>
       ) : null}
       <button
         type="button"

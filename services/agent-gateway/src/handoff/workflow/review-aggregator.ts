@@ -47,7 +47,7 @@ export interface ReviewInput {
 export const SPEC_REVIEW_SYSTEM_PROMPT = `你是 Spec Review 审查员。你的职责是逐项检查验收场景的覆盖情况。
 
 **判定规则（严格遵守）**：
-1. verified只证明引用工具实际执行成功，不代表验收正确；必须核对命令/读取内容是否覆盖对应场景，echo、无关命令、读取文件本身不能证明测试通过。
+1. verified只证明引用工具实际执行成功，不代表验收正确；必须核对命令/读取内容是否覆盖对应场景，echo、无关命令、读取文件本身不能证明测试通过（纯文档任务除外：以本轮成功且未截断的 read 内容是否覆盖文档验收为准，不要求运行测试或提供测试输出）。
 2. 先从 <spec> 中提取所有验收场景（Given/When/Then、验收条件、AC-xxx 编号等）
 3. 对每个验收场景，在 <implementation-results> 中查找对应的实现证据；自报文字或无关执行记录不是覆盖证据
 4. 找不到有效覆盖证据时输出 ISSUE，不得仅因提供摘要或verified=true而PASS
@@ -558,7 +558,7 @@ function buildReviewReadiness(childHandoffs: HandoffRecord[]): ReviewReadinessRe
         ...(resultSummary ? [`摘要：${resultSummary}`] : []),
         ...(coverage
           ? [
-              `执行凭证覆盖：${coverage.verified}/${coverage.total}（仅证明引用命令执行成功，不等于功能验收）`,
+              `执行凭证覆盖：${coverage.verified}/${coverage.total}（仅证明引用检查执行成功，不等于功能验收）`,
             ]
           : []),
         `结果：${resultJson || '(无结果)'}`,

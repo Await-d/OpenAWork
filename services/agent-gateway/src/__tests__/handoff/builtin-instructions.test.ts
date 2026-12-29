@@ -233,8 +233,12 @@ describe('invokeInstruction 合法路径', () => {
     expect(artifactRow?.title).toBe('My Spec');
   });
 
-  it('reception 调 route_to_orchestrate → 创建 reception→pm1 handoff', async () => {
+  it('reception 调 route_to_orchestrate → 创建 reception→pm1 handoff 并写接管确认', async () => {
     seedSession('reception');
+    dbModule.sqliteRun(`UPDATE sessions SET metadata_json = ? WHERE id = ?`, [
+      JSON.stringify({ teamWorkspaceId: 'team-ws-route' }),
+      SESSION_ID,
+    ]);
     const result = await builtin.invokeInstruction({
       ctx: { callerLayer: 'reception', sessionId: SESSION_ID, userId: USER_ID },
       instructionName: 'route_to_orchestrate',
@@ -245,11 +249,33 @@ describe('invokeInstruction 合法路径', () => {
     });
     expect(result.ok).toBe(true);
 
-    const handoffRow = dbModule.sqliteGet<{ from_role_layer: string; to_role_layer: string }>(
-      `SELECT from_role_layer, to_role_layer FROM handoff_records ORDER BY created_at DESC LIMIT 1`,
+    const handoffRow = dbModule.sqliteGet<{
+      id: string;
+      from_role_layer: string;
+      to_role_layer: string;
+      payload_json: string;
+    }>(
+      `SELECT id, from_role_layer, to_role_layer, payload_json FROM handoff_records ORDER BY created_at DESC LIMIT 1`,
     );
     expect(handoffRow?.from_role_layer).toBe('reception');
     expect(handoffRow?.to_role_layer).toBe('pm1');
+    // 模型没传可选 teamWorkspaceId 时从会话 metadata 回填，避免下游 payload 恒为 null。
+    expect(
+      (JSON.parse(handoffRow?.payload_json ?? '{}') as { teamWorkspaceId?: unknown })
+        .teamWorkspaceId,
+    ).toBe('team-ws-route');
+
+    // route_to_orchestrate 是终结指令，本轮不再回到模型；必须自己落一条用户可见确认。
+    const { listSessionMessagesV2 } = await import('../../message/message-v2-adapter.js');
+    const ack = listSessionMessagesV2({ sessionId: SESSION_ID, userId: USER_ID }).find(
+      (message) => message.clientRequestId === `handoff:${handoffRow?.id}:reception-ack`,
+    );
+    expect(ack).toBeTruthy();
+    const ackText = (ack?.content ?? [])
+      .flatMap((part) => (part.type === 'text' ? [part.text] : []))
+      .join('\n');
+    expect(ackText).toContain('已收到你的需求，团队开始接管');
+    expect(ackText).toContain('生成 OAuth 集成模块');
   });
 
   it('pm2 调 dispatch_package → 创建 pm2→executor handoff', async () => {

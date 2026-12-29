@@ -58,6 +58,23 @@ const CopyLinkIcon = () => (
   </svg>
 );
 
+const SendIcon = () => (
+  <svg
+    width="13"
+    height="13"
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="2"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+  >
+    <line x1="22" y1="2" x2="11" y2="13" />
+    <polygon points="22 2 15 22 11 13 2 9 22 2" />
+  </svg>
+);
+
 const CloseIcon = () => (
   <svg
     width="13"
@@ -127,6 +144,10 @@ export interface BrowserTabContextMenuProps {
   readonly onCloseTabsToRight: () => void;
   readonly onCopyUrl: () => void;
   readonly onReload: () => void;
+  /** 把被右键的标签页链接引用到对话输入框。 */
+  readonly onSendToChat: () => void;
+  /** 新标签页 / 空地址没有可引用页面，置灰该项。 */
+  readonly canSendToChat: boolean;
 }
 
 function MenuItem({
@@ -194,9 +215,11 @@ export function BrowserTabContextMenu({
   onCloseTabsToRight,
   onCopyUrl,
   onReload,
+  onSendToChat,
+  canSendToChat,
 }: BrowserTabContextMenuProps) {
   const menuRef = useRef<HTMLDivElement | null>(null);
-  const itemCount = active ? 5 : 4;
+  const itemCount = active ? 6 : 5;
   const position = resolveContextMenuPosition(x, y, {
     width: MENU_WIDTH,
     height: itemCount * MENU_ITEM_HEIGHT + MENU_CHROME_HEIGHT,
@@ -299,6 +322,12 @@ export function BrowserTabContextMenu({
         </>
       ) : null}
 
+      <MenuItem
+        label="引用到对话"
+        icon={<SendIcon />}
+        disabled={!canSendToChat}
+        onClick={() => runAction(onSendToChat)}
+      />
       <MenuItem label="复制链接" icon={<CopyLinkIcon />} onClick={() => runAction(onCopyUrl)} />
       <hr className="browser-tab-menu__separator" />
 

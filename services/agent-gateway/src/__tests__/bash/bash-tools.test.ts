@@ -355,6 +355,28 @@ describe('bash-tools', () => {
         );
       },
     );
+
+    it.each([
+      'echo PATH=$PATH',
+      'echo "PATH=/tmp"',
+      "printf '%s' 'PATH=/tmp'",
+      'command -v cargo || true; echo PATH=$PATH',
+    ])('普通参数中的 PATH= 不是环境覆盖，不拦截：%s', (command) => {
+      expect(() => assertSafeShellCommand(command, { isPowerShell: false })).not.toThrow();
+    });
+
+    it.each([
+      'PATH=/tmp ls',
+      'echo hi && PATH=/tmp ls',
+      'echo hi; PATH=/tmp ls',
+      'export PATH=/tmp:$PATH',
+      'env PATH=/tmp ls',
+      'FOO=1 PATH=/tmp ls',
+    ])('命令位置的 PATH= 仍拦截：%s', (command) => {
+      expect(() => assertSafeShellCommand(command, { isPowerShell: false })).toThrow(
+        /Environment variable overrides/,
+      );
+    });
   });
 
   describe('description template', () => {

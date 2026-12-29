@@ -314,7 +314,7 @@ describe('buildStudioAgents · 生产数据 → 部门圆桌成员', () => {
     expect(agents[2]?.note).toBe('实现圆桌视图');
   });
 
-  it('同一 personaKey 的多个会话合并为一人（取最活跃状态）；与绑定成员同 id 时沿用外部身份', () => {
+  it('同一 personaKey 的多个会话各自成为独立成员；首个会话认领外部绑定成员', () => {
     const agents = buildStudioAgents({
       officeAgents: [
         {
@@ -355,20 +355,31 @@ describe('buildStudioAgents · 生产数据 → 部门圆桌成员', () => {
       ],
       runtimeStatus: 'running',
     });
-    expect(agents).toHaveLength(2);
+    expect(agents).toHaveLength(3);
     const bound = agents.find((a) => a.id === 'executor')!;
     expect(bound.external).toBe(true);
+    expect(bound.sessionId).toBe('s1');
     expect(bound.name).toBe('执行者');
     expect(getSeatLayout(bound.seat).zone).toBe('work');
     expect(bound.status).toBe('working');
     expect(bound.statusLabel).toBe('工作中');
     expect(bound.task).toBe('任务 A');
+    // 活跃会话优先作为主成员：s3(running) 接管 executor:frontend，s2(pending) 独立成额外成员。
     const front = agents.find((a) => a.id === 'executor:frontend')!;
     expect(front.external).toBe(false);
-    expect(getSeatLayout(front.seat).zone).toBe('work');
-    expect(front.seat).not.toBe(bound.seat);
+    expect(front.sessionId).toBe('s3');
+    expect(front.name).toBe('前端实现 #1');
     expect(front.status).toBe('working');
     expect(front.note).toBe('任务 B');
+    expect(getSeatLayout(front.seat).zone).toBe('work');
+    const parallel = agents.find((a) => a.id === 'layer:executor:s2')!;
+    expect(parallel.external).toBe(false);
+    expect(parallel.sessionId).toBe('s2');
+    expect(parallel.name).toBe('前端实现 #2');
+    expect(parallel.status).toBe('discussing');
+    expect(parallel.statusLabel).toBe('等待中');
+    expect(getSeatLayout(parallel.seat).zone).toBe('department');
+    expect(parallel.seat).not.toBe(bound.seat);
   });
 
   it('部门成员超过 16 人时只展示圆桌容量内的成员', () => {
@@ -652,7 +663,7 @@ describe('团队编制 · AI 创建的角色名称与部门成员', () => {
     expect(agents.some((a) => a.name === '负责人')).toBe(false);
   });
 
-  it('层级节点按 personaKey 合并进编制成员（状态 / 任务取会话），未命中编制的会话作为额外成员追加', () => {
+  it('层级节点按 personaKey 接管编制槽位；同 personaKey 的并行会话独立成成员', () => {
     const agents = buildStudioAgents({
       officeAgents: buildAgents(),
       rosterSlots: ROSTER,
@@ -697,21 +708,31 @@ describe('团队编制 · AI 创建的角色名称与部门成员', () => {
       'executor:frontend',
       'executor:scene-experience',
       'executor:extra',
+      'layer:executor:s2',
       'reviewer:code-review',
     ]);
     expect(agents.map((a) => a.name)).toEqual([
       '产品规划师',
       '任务拆解师',
-      '前端开发者',
+      '前端开发者 #1',
       '3D 视觉体验官',
       '临时协作成员',
+      '前端开发者 #2',
       '代码评审员',
     ]);
     const front = agents.find((a) => a.id === 'executor:frontend')!;
+    expect(front.sessionId).toBe('s1');
     expect(front.status).toBe('working');
     expect(front.statusLabel).toBe('工作中');
     expect(front.note).toBe('实现部门圆桌');
     expect(front.task).toBe('实现部门圆桌');
+    const parallel = agents.find((a) => a.id === 'layer:executor:s2')!;
+    expect(parallel.sessionId).toBe('s2');
+    expect(parallel.name).toBe('前端开发者 #2');
+    expect(parallel.role).toBe('前端');
+    expect(parallel.status).toBe('discussing');
+    expect(parallel.statusLabel).toBe('等待中');
+    expect(parallel.note).toBe('补充用例');
     const planner = agents.find((a) => a.id === 'pm1:task-planning')!;
     expect(planner.status).toBe('discussing');
     expect(planner.statusLabel).toBe('等待中');
@@ -1325,5 +1346,339 @@ describe('applyStudioAgentLatestMessages · 流式最新消息增量映射', () 
 
     // 相同输入再次应用：没有任何变化时保持同一数组引用。
     expect(applyStudioAgentLatestMessages(next, layerNodes, layerMessages)).toBe(next);
+  });
+
+  it('同名成员：sessionId / personaKey 精确映射不受影响，按显示名兜底歧义时跳过', () => {
+    const rosterSlots: StudioRosterSlotLike[] = [
+      {
+        id: 'executor-a',
+        layer: 'executor',
+        specialty: 'custom',
+        displayName: '全栈工程师',
+        personaKey: 'executor:a',
+      },
+      {
+        id: 'executor-b',
+        layer: 'executor',
+        specialty: 'custom',
+        displayName: '全栈工程师',
+        personaKey: 'executor:b',
+      },
+    ];
+    const layerNodes: StudioLayerNodeLike[] = [
+      {
+        sessionId: 's-a',
+        roleLayer: 'executor',
+        state: 'running',
+        personaKey: 'executor:a',
+        displayName: '全栈工程师',
+      },
+      {
+        sessionId: 's-b',
+        roleLayer: 'executor',
+        state: 'running',
+        personaKey: 'executor:b',
+        displayName: '全栈工程师',
+      },
+    ];
+    const base = buildStudioAgents({
+      officeAgents: [],
+      rosterSlots,
+      layerNodes,
+      runtimeStatus: 'running',
+    });
+    const next = applyStudioAgentLatestMessages(base, layerNodes, [
+      {
+        sessionIds: ['s-b'],
+        layer: 'executor',
+        displayName: '全栈工程师',
+        messages: [{ id: 'mb', role: 'assistant', content: 'B 更新' }],
+      },
+    ]);
+    expect(next.find((agent) => agent.id === 'executor:a')?.latestMessage).toBeUndefined();
+    expect(next.find((agent) => agent.id === 'executor:b')?.latestMessage).toBe('B 更新');
+
+    // 无 personaKey 的同名节点无法按名字区分：不挂到任意一方。
+    const ambiguousNodes: StudioLayerNodeLike[] = [
+      { sessionId: 's-x', roleLayer: 'executor', state: 'running', displayName: '全栈工程师' },
+    ];
+    const ambiguous = applyStudioAgentLatestMessages(base, ambiguousNodes, [
+      {
+        sessionIds: ['s-x'],
+        layer: 'executor',
+        displayName: '全栈工程师',
+        messages: [{ id: 'mx', role: 'assistant', content: '未知归属' }],
+      },
+    ]);
+    expect(ambiguous).toBe(base);
+  });
+});
+
+describe('同名成员消歧', () => {
+  it('同部门同名成员追加 #N 展示名并保留原始 baseName；不同部门同名不互相影响', () => {
+    const rosterSlots: StudioRosterSlotLike[] = [
+      {
+        id: 'exec-a',
+        layer: 'executor',
+        specialty: 'custom',
+        displayName: '全栈工程师',
+        personaKey: 'executor:a',
+      },
+      {
+        id: 'exec-b',
+        layer: 'executor',
+        specialty: 'custom',
+        displayName: '全栈工程师',
+        personaKey: 'executor:b',
+      },
+      {
+        id: 'exec-c',
+        layer: 'executor',
+        specialty: 'custom',
+        displayName: '独立角色',
+        personaKey: 'executor:c',
+      },
+      {
+        id: 'review-a',
+        layer: 'reviewer',
+        specialty: 'custom',
+        displayName: '全栈工程师',
+        personaKey: 'reviewer:a',
+      },
+    ];
+    const agents = buildStudioAgents({
+      officeAgents: [],
+      rosterSlots,
+      runtimeStatus: 'running',
+    });
+    expect(agents.map((agent) => agent.id)).toEqual([
+      'executor:a',
+      'executor:b',
+      'executor:c',
+      'reviewer:a',
+    ]);
+    expect(agents.map((agent) => agent.name)).toEqual([
+      '全栈工程师 #1',
+      '全栈工程师 #2',
+      '独立角色',
+      '全栈工程师',
+    ]);
+    expect(agents.map((agent) => agent.baseName)).toEqual([
+      '全栈工程师',
+      '全栈工程师',
+      '独立角色',
+      '全栈工程师',
+    ]);
+  });
+
+  it('同名成员的 layerMessages 仅按 sessionId 精确归属，显示名兜底歧义时跳过', () => {
+    const rosterSlots: StudioRosterSlotLike[] = [
+      {
+        id: 'exec-a',
+        layer: 'executor',
+        specialty: 'custom',
+        displayName: '全栈工程师',
+        personaKey: 'executor:a',
+      },
+      {
+        id: 'exec-b',
+        layer: 'executor',
+        specialty: 'custom',
+        displayName: '全栈工程师',
+        personaKey: 'executor:b',
+      },
+    ];
+    const layerNodes: StudioLayerNodeLike[] = [
+      {
+        sessionId: 's-a',
+        roleLayer: 'executor',
+        state: 'running',
+        personaKey: 'executor:a',
+        displayName: '全栈工程师',
+      },
+      {
+        sessionId: 's-b',
+        roleLayer: 'executor',
+        state: 'running',
+        personaKey: 'executor:b',
+        displayName: '全栈工程师',
+      },
+    ];
+    const agents = buildStudioAgents({
+      officeAgents: [],
+      rosterSlots,
+      layerNodes,
+      runtimeStatus: 'running',
+      layerMessages: [
+        {
+          sessionIds: ['s-b'],
+          layer: 'executor',
+          displayName: '全栈工程师',
+          messages: [{ id: 'm1', role: 'assistant', content: 'B 的消息' }],
+        },
+        {
+          sessionIds: ['unknown-session'],
+          layer: 'executor',
+          displayName: '全栈工程师',
+          messages: [{ id: 'm2', role: 'assistant', content: '无法归属' }],
+        },
+      ],
+    });
+    expect(agents.find((agent) => agent.id === 'executor:a')?.latestMessage).toBeUndefined();
+    expect(agents.find((agent) => agent.id === 'executor:b')?.latestMessage).toBe('B 的消息');
+  });
+
+  it('同一 personaKey 的并行角色会话各自成为独立成员，已结束会话不额外占座', () => {
+    const rosterSlots: StudioRosterSlotLike[] = [
+      {
+        id: 'executor-frontend',
+        layer: 'executor',
+        specialty: 'frontend',
+        displayName: '前端开发者',
+        personaKey: 'executor:frontend',
+      },
+    ];
+    const layerNodes: StudioLayerNodeLike[] = [
+      {
+        sessionId: 's-1',
+        roleLayer: 'executor',
+        state: 'running',
+        personaKey: 'executor:frontend',
+        displayName: '前端开发者',
+        title: '任务 1',
+        substate: 'implementing',
+      },
+      {
+        sessionId: 's-2',
+        roleLayer: 'executor',
+        state: 'running',
+        personaKey: 'executor:frontend',
+        displayName: '前端开发者',
+        title: '任务 2',
+        substate: 'implementing',
+      },
+      {
+        sessionId: 's-3',
+        roleLayer: 'executor',
+        state: 'completed',
+        personaKey: 'executor:frontend',
+        displayName: '前端开发者',
+        title: '任务 3',
+      },
+      {
+        sessionId: 's-4',
+        roleLayer: 'executor',
+        state: 'idle',
+        personaKey: 'executor:frontend',
+        displayName: '前端开发者',
+        title: '任务 4',
+      },
+    ];
+    const agents = buildStudioAgents({
+      officeAgents: [],
+      rosterSlots,
+      layerNodes,
+      runtimeStatus: 'running',
+      layerMessages: [
+        {
+          sessionIds: ['s-2'],
+          layer: 'executor',
+          displayName: '前端开发者',
+          messages: [{ id: 'm2', role: 'assistant', content: '会话 2 的消息' }],
+        },
+      ],
+    });
+    expect(agents.map((agent) => [agent.id, agent.sessionId, agent.name, agent.status])).toEqual([
+      ['executor:frontend', 's-1', '前端开发者 #1', 'working'],
+      ['layer:executor:s-2', 's-2', '前端开发者 #2', 'working'],
+    ]);
+    expect(agents.map((agent) => agent.task)).toEqual(['任务 1', '任务 2']);
+    expect(agents.find((agent) => agent.sessionId === 's-2')?.latestMessage).toBe('会话 2 的消息');
+    expect(agents.find((agent) => agent.sessionId === 's-1')?.latestMessage).toBeUndefined();
+    expect(agents.some((agent) => agent.sessionId === 's-3' || agent.sessionId === 's-4')).toBe(
+      false,
+    );
+  });
+
+  it('已完成的历史并行会话不挤占 16 席容量，运行中的并行角色全部可见', () => {
+    const rosterSlots: StudioRosterSlotLike[] = [
+      ['frontend', '前端开发者'],
+      ['backend', '后端开发者'],
+      ['data', '数据工程师'],
+      ['workflow', '工作流工程师'],
+      ['integration', '集成工程师'],
+      ['qa', '测试验证工程师'],
+      ['docs', '文档工程师'],
+      ['devops', 'DevOps 工程师'],
+      ['platform', '平台工程师'],
+    ].map(([specialty, displayName]) => ({
+      id: `executor-${specialty}`,
+      layer: 'executor',
+      specialty,
+      displayName,
+      personaKey: `executor:${specialty}`,
+    }));
+    const layerNodes: StudioLayerNodeLike[] = [
+      ...Array.from({ length: 5 }, (_, index) => ({
+        sessionId: `data-done-${index}`,
+        roleLayer: 'executor',
+        state: 'completed',
+        personaKey: 'executor:data',
+        displayName: '数据工程师',
+        title: '数据工程师',
+      })),
+      ...Array.from({ length: 4 }, (_, index) => ({
+        sessionId: `front-done-${index}`,
+        roleLayer: 'executor',
+        state: 'completed',
+        personaKey: 'executor:frontend',
+        displayName: '前端开发者',
+        title: '前端开发者',
+      })),
+      ...Array.from({ length: 2 }, (_, index) => ({
+        sessionId: `integration-run-${index}`,
+        roleLayer: 'executor',
+        state: 'running',
+        personaKey: 'executor:integration',
+        displayName: '集成工程师',
+        title: '集成工程师',
+        substate: 'implementing',
+      })),
+      ...Array.from({ length: 3 }, (_, index) => ({
+        sessionId: `workflow-run-${index}`,
+        roleLayer: 'executor',
+        state: 'running',
+        personaKey: 'executor:workflow',
+        displayName: '工作流工程师',
+        title: '工作流工程师',
+        substate: 'implementing',
+      })),
+    ];
+    const agents = buildStudioAgents({
+      officeAgents: [],
+      rosterSlots,
+      layerNodes,
+      runtimeStatus: 'running',
+    });
+    expect(agents).toHaveLength(12);
+    expect(agents.filter((agent) => agent.name.startsWith('数据工程师'))).toHaveLength(1);
+    expect(agents.filter((agent) => agent.name.startsWith('前端开发者'))).toHaveLength(1);
+    expect(
+      agents
+        .filter((agent) => agent.name.startsWith('集成工程师'))
+        .map((agent) => [agent.name, agent.status]),
+    ).toEqual([
+      ['集成工程师 #1', 'working'],
+      ['集成工程师 #2', 'working'],
+    ]);
+    expect(
+      agents
+        .filter((agent) => agent.name.startsWith('工作流工程师'))
+        .map((agent) => [agent.name, agent.status]),
+    ).toEqual([
+      ['工作流工程师 #1', 'working'],
+      ['工作流工程师 #2', 'working'],
+      ['工作流工程师 #3', 'working'],
+    ]);
   });
 });

@@ -21,6 +21,7 @@ import { SshReconnectScheduler } from './ssh-reconnect.js';
  */
 
 import { requireOwnedSshSession } from './ssh-session-ownership.js';
+import { normalizeSshRemoteWorkingDirectory } from '../session/session-workspace-metadata.js';
 
 import {
   SSHConnectionManagerImpl,
@@ -425,13 +426,35 @@ export class SshService {
 
   // ─── Bindings ────────────────────────────────────────────────────────────
 
-  bindSession(userId: string, sessionId: string, connectionId: string): SshBindingView {
+  bindSession(
+    userId: string,
+    sessionId: string,
+    connectionId: string,
+    options?: { workingDirectory?: string | null },
+  ): SshBindingView {
     requireOwnedSshSession(userId, sessionId);
     this.requireOwnedConnection(userId, connectionId);
     sqliteRun(
       "UPDATE sessions SET metadata_json = json_set(COALESCE(metadata_json, '{}'), '$.sshConnectionId', ?) WHERE id = ? AND user_id = ?",
       [connectionId, sessionId, userId],
     );
+    // 可选指定 / 清空远端工作目录：`@ssh:` 引用只绑定连接而不提供远端路径时，
+    // 必须清掉旧的 workingDirectory（可能是本机路径或上一台主机的目录），
+    // 否则会被当成远端绝对路径执行；清掉后工具基准目录回退到远端 $HOME。
+    if (options?.workingDirectory === null) {
+      sqliteRun(
+        "UPDATE sessions SET metadata_json = json_remove(COALESCE(metadata_json, '{}'), '$.workingDirectory', '$.workspace') WHERE id = ? AND user_id = ?",
+        [sessionId, userId],
+      );
+    } else if (typeof options?.workingDirectory === 'string') {
+      const normalized = normalizeSshRemoteWorkingDirectory(options.workingDirectory);
+      if (normalized) {
+        sqliteRun(
+          "UPDATE sessions SET metadata_json = json_set(json_remove(COALESCE(metadata_json, '{}'), '$.workspace'), '$.workingDirectory', ?) WHERE id = ? AND user_id = ?",
+          [normalized, sessionId, userId],
+        );
+      }
+    }
     upsertSshBinding(userId, sessionId, connectionId);
     this.bindings.bind(sessionId, connectionId);
     upsertSshDialog({ userId, connectionId, touch: true });

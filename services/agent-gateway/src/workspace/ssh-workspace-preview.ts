@@ -98,7 +98,8 @@ function isLocalWorkspaceRoot(workspaceRoot: string | undefined): boolean {
  * 被反复重试，用户侧表现是「文件预览完全打不开」）。
  *
  * 收窄而非放宽：命中本判据只是回到本地分支，仍要过
- * `resolveLocalFilePath` / `checkUserWorkspaceAccess` / `shouldProtect` 全套校验。
+ * `resolveLocalFilePath` / `checkUserWorkspaceAccess` / `shouldProtectForPreview`
+ * 全套校验。
  *
  * 导出仅为回归测试使用（`__tests__/workspace/ssh-local-workspace-request.test.ts`），
  * 生产调用方一律经 {@link resolveSshPreviewContext}。

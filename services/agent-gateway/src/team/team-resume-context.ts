@@ -284,6 +284,14 @@ const WORKSPACE_ARTIFACT_PHASE_BY_FILE: Readonly<Record<string, string>> = {
   'tasks.md': 'tasks',
 };
 
+/** reviewer 按任务落盘的报告（`review-report-<taskId>.md`）仍归属 review_report。 */
+function resolveWorkspaceArtifactPhaseByFile(file: string): string | undefined {
+  const exact = WORKSPACE_ARTIFACT_PHASE_BY_FILE[file];
+  if (exact) return exact;
+  if (/^review-report-.+\.md$/.test(file)) return 'review_report';
+  return undefined;
+}
+
 async function buildWorkspaceTaskResumeFallback(input: {
   metadataJson: string | null;
   rootSessionId: string;
@@ -321,10 +329,13 @@ async function buildWorkspaceTaskResumeFallback(input: {
     updatedAt: 0,
   });
   const artifacts: TeamResumeArtifact[] = snapshot.artifactFiles
-    .map((file) => ({ file, phase: WORKSPACE_ARTIFACT_PHASE_BY_FILE[file] }))
+    .map((file) => ({ file, phase: resolveWorkspaceArtifactPhaseByFile(file) }))
     .filter((entry): entry is { file: string; phase: string } => entry.phase !== undefined)
     .map(({ file, phase }) => ({
-      id: `workspace:${phase}`,
+      id:
+        file === `${phase}.md` || (phase === 'review_report' && file === 'review-report.md')
+          ? `workspace:${phase}`
+          : `workspace:${phase}:${file}`,
       phase,
       sessionId: input.rootSessionId,
       title: `工作区 .agentdocs/${file}`,

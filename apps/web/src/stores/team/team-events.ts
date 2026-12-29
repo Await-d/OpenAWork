@@ -850,9 +850,31 @@ export const useTeamPlanningProgressStore = create<TeamPlanningProgressStoreStat
     });
   },
   replaceFromRuntime: (records) =>
-    set(() => ({
-      entries: new Map(records.map((record) => [record.handoffId, { ...record }])),
-    })),
+    set((state) => {
+      const entries = new Map<string, TeamPlanningProgressEntry>();
+      let newestRuntimeUpdatedAt = 0;
+      for (const record of records) {
+        const existing = state.entries.get(record.handoffId);
+        // 运行时快照可能早于 WS 心跳到达：已有条目的 updatedAt 更新时保留本地，
+        // 避免快照把「最近心跳」回退成旧时间，误显示为几十秒前没有心跳。
+        if (existing && existing.updatedAt > record.updatedAt) {
+          entries.set(record.handoffId, existing);
+        } else {
+          entries.set(record.handoffId, { ...record });
+        }
+        if (record.updatedAt > newestRuntimeUpdatedAt) {
+          newestRuntimeUpdatedAt = record.updatedAt;
+        }
+      }
+      // 快照请求发出后才开始的规划任务：保留比快照更新的本地条目，等下一次快照对齐。
+      for (const [handoffId, existing] of state.entries) {
+        if (entries.has(handoffId)) continue;
+        if (existing.updatedAt > newestRuntimeUpdatedAt) {
+          entries.set(handoffId, existing);
+        }
+      }
+      return { entries };
+    }),
   clear: () => set({ entries: new Map() }),
 }));
 

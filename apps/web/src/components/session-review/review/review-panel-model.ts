@@ -11,6 +11,8 @@ export type DiffViewMode = 'unified' | 'split';
 export interface ReviewPanelReviewTarget {
   readonly filePath: string;
   readonly requestId: string;
+  /** 团队合并变更时该条记录所属的后代会话 id。 */
+  readonly sessionId?: string;
 }
 
 export interface ReviewPanelConflictDetails {
@@ -158,7 +160,11 @@ export function selectReviewPanelReviewTarget(
   if (!file.requestId || isReviewPanelManualRevert(file)) {
     return null;
   }
-  return { filePath: file.file, requestId: file.requestId };
+  return {
+    filePath: file.file,
+    requestId: file.requestId,
+    ...(file.sessionId ? { sessionId: file.sessionId } : {}),
+  };
 }
 
 export function getReviewPanelActionErrorMessage(error: unknown, fallback: string): string {

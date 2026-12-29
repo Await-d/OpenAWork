@@ -33,6 +33,7 @@ import {
 } from '../../../../components/chat/session/ChatPageSections.js';
 import { groupChatRenderEntries } from '../../../../components/conversation-runtime/messages/group-render-entries.js';
 import { getComparableCreatedAt } from '../../../../components/conversation-runtime/messages/message-coercion.js';
+import { isMessageInActiveTurn } from '../../../../components/conversation-runtime/messages/request-id.js';
 import {
   getRoleLayerIdentity,
   getRoleLayerIdentityFromAgentId,
@@ -485,14 +486,14 @@ export function rawListToEntries(
     // 而不是某个全局「当前会话」—— team feed 里每层可能来自不同会话。
     const layerSessionId = layerData.sessionIds[0];
     /**
-     * 「该层是否在跑」= 该层存在流式占位消息（View 层注入，流式结束即被正式消息取代）。
+     * 该层活跃流的请求 id：只有「属于当前活跃请求」的历史消息才展开执行过程段。
      *
-     * team 拿不到 chat 那种「单条活跃请求 id」：多层级各自跑、各自有 requestId，
-     * 而主会话的 startStream 也没把 requestId 落进 state，所以按层近似——这一层
-     * 在跑时它的历史轮次保持展开，跑完再折。取舍见 `build-team-message-entries.tsx`
-     * 同名参数处的注释（多展开不丢信息，反过来才会把正在跑的那轮提前折掉）。
+     * 不能拿「该层是否存在 streamingMessage」当整层历史消息的 turnActive：那会在
+     * 发送/流式瞬间把该层全部历史回合的过程段一起展开（旧方案 / 历史工具输出整屏
+     * 铺出），刷新回快照后又全部折回。按请求 id 判定后只展开正在跑的这一轮（含
+     * 中间轮 `:assistant:N`，由 `isMessageInActiveTurn` 统一处理派生 id）。
      */
-    const layerStreaming = layerData.streamingMessage != null;
+    const activeLayerRequestId = layerData.streamingMessage?.clientRequestId ?? null;
     const renderContent =
       message.status === 'streaming'
         ? (m: ChatMessage) =>
@@ -514,7 +515,7 @@ export function rawListToEntries(
               presentationMode: 'team',
               resolveInlinePermissionActions,
               ...(layerSessionId ? { sessionId: layerSessionId } : {}),
-              turnActive: layerStreaming,
+              turnActive: isMessageInActiveTurn(message.clientRequestId, activeLayerRequestId),
             });
           };
 
@@ -641,7 +642,7 @@ export function TeamMultiLayerFeed({
         sig += `${lastMsg.id}:${lastMsg.content?.length ?? 0};`;
       }
       if (layer.streamingMessage) {
-        sig += `stream:${layer.streamingMessage.content?.length ?? 0};`;
+        sig += `stream:${layer.streamingMessage.clientRequestId ?? ''}:${layer.streamingMessage.content?.length ?? 0};`;
       }
     }
     return sig;

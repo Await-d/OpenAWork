@@ -42,10 +42,10 @@ import {
   withFileReview,
 } from '../session/session-file-changes-view.js';
 import {
-  listSessionFileDiffs,
-  listSessionFileDiffsWithText,
-} from '../session/session-file-diff-store.js';
-import { listReviewDecisions } from '../session/session-file-review-decision-store.js';
+  loadSessionFileChangesForTree,
+  resolveFileChangeActionSession,
+} from '../session/session-file-changes-tree.js';
+import { listSessionFileDiffs } from '../session/session-file-diff-store.js';
 import { listSessionRunEvents } from '../session/session-run-events.js';
 import { listSessionSnapshots } from '../session/session-snapshot-store.js';
 import { reconcileSessionRuntime } from '../session/session-runtime-reconciler.js';
@@ -467,15 +467,13 @@ export async function registerSessionSharedReadRoutes(app: FastifyInstance): Pro
       }
 
       const ownerUserId = sharedAccess.ownerUserId;
-      const fileDiffs = query.includeText
-        ? await listSessionFileDiffsWithText({ sessionId, userId: ownerUserId })
-        : listSessionFileDiffs({ sessionId, userId: ownerUserId });
-      const reviewDecisions = listReviewDecisions({ sessionId, userId: ownerUserId });
-      const reviewIndex = buildReviewDecisionIndex(reviewDecisions);
-      const fileChanges = buildSessionFileChangesProjection({
-        fileDiffs,
-        snapshots: listSessionSnapshots({ sessionId, userId: ownerUserId }),
+      const { fileChanges, reviewDecisions } = await loadSessionFileChangesForTree({
+        includeDescendants: query.includeDescendants,
+        includeText: query.includeText,
+        rootSessionId: sessionId,
+        userId: ownerUserId,
       });
+      const reviewIndex = buildReviewDecisionIndex(reviewDecisions);
 
       step.succeed(undefined, {
         diffCount: fileChanges.summary.totalFileDiffs,
@@ -532,10 +530,17 @@ export async function registerSessionSharedReadRoutes(app: FastifyInstance): Pro
         return reply.status(404).send({ error: '目标共享会话不存在。' });
       }
 
-      const outcome = await applySessionFileReviewDecision({
-        body,
+      const target = resolveFileChangeActionSession({
         session,
         sessionId,
+        sourceSessionId: body.sourceSessionId,
+        userId: sharedAccess.ownerUserId,
+      });
+      const outcome = await applySessionFileReviewDecision({
+        body,
+        eventSessionId: sessionId,
+        session: target.session,
+        sessionId: target.sessionId,
         step,
         userId: sharedAccess.ownerUserId,
       });
@@ -593,10 +598,17 @@ export async function registerSessionSharedReadRoutes(app: FastifyInstance): Pro
         return reply.status(404).send({ error: '目标共享会话不存在。' });
       }
 
-      const outcome = await applySessionFileContentRevert({
-        body,
+      const target = resolveFileChangeActionSession({
         session,
         sessionId,
+        sourceSessionId: body.sourceSessionId,
+        userId: sharedAccess.ownerUserId,
+      });
+      const outcome = await applySessionFileContentRevert({
+        body,
+        eventSessionId: sessionId,
+        session: target.session,
+        sessionId: target.sessionId,
         step,
         userId: sharedAccess.ownerUserId,
       });

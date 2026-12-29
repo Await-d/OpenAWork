@@ -19,7 +19,7 @@ import { lstatSync, readlinkSync, realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, posix, relative, resolve, sep } from 'node:path';
 import { sqliteGet } from '../infra/db.js';
 import { logGatewayWarn } from '../infra/gateway-logger.js';
-import { isSharedWorkspacePath } from '../handoff/capability/shared-workspace-files.js';
+import { isGlobalSharedWorkspacePath } from '../handoff/capability/shared-workspace-files.js';
 import {
   getSessionWorkingDirectory,
   getSessionWorkspaceRoot,
@@ -51,7 +51,7 @@ export class ExecutorWriteScopeError extends Error {
     const taskLabel = input.scope.taskId
       ? `${input.scope.taskId}${input.scope.goal ? `（${truncateGoal(input.scope.goal)}）` : ''}`
       : '当前任务';
-    const sharedHint = isSharedWorkspacePath(displayPath)
+    const sharedHint = isGlobalSharedWorkspacePath(displayPath)
       ? `该路径属于共享文件（入口/配置/依赖清单/注册表），只能由负责它的收口任务统一修改。`
       : '';
     const message = [
@@ -233,6 +233,14 @@ export function isPathAllowedByOwnedPaths(input: {
     canonicalize,
   );
   const targetRel = resolveRelativeTarget(targetAbs, workspaceRoot);
+  // 工作区之外的路径（如 /tmp 临时脚本）不归 ownedPaths 管：文件工具的工作区外
+  // 访问已由 workspace-path-tiers 分级（scratch / user-output / configurable）把关，
+  // shell 写边界（shell-write-scope-guard）对工作区外路径同样直接放行。若这里仍按
+  // ownedPaths 拒绝，模型会按 bash 提示去 /tmp 写脚本却被 write 工具拦住
+  // （2026-12-29 排障包：13+ 条 write_outside_owned_paths 都指向 /tmp 脚本）。
+  // 用 realpath 后的 targetRel 判断：/tmp/link -> 工作区共享文件会解析回工作区内，
+  // 继续走 ownedPaths 校验。
+  if (rawWorkspaceRoot !== null && targetRel === null) return true;
   const targetKind = input.targetKind ?? 'file';
   for (const raw of input.ownedPaths) {
     const cleaned = stripOwnedPathSyntax(raw);

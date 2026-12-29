@@ -160,7 +160,7 @@ describe('planTeamInit', () => {
     );
   });
 
-  it('空目录带首个目标时才启用工具绑定与项目记忆骨架', async () => {
+  it('空目录带首个目标时仅启用项目记忆骨架，工具绑定始终自动完成', async () => {
     const emptyDir = join(workspaceRoots[0]!, 'empty-project-with-goal');
     mkdirSync(emptyDir, { recursive: true });
 
@@ -173,9 +173,11 @@ describe('planTeamInit', () => {
 
     expect(state.projectKind).toBe('empty');
     expect(state.phase).toBe('proposed');
-    expect(state.steps.find((s) => s.key === 'bind-tools-per-layer')?.status).toBe('proposed');
+    expect(state.steps.find((s) => s.key === 'bind-tools-per-layer')?.status).toBe(
+      'not_applicable',
+    );
+    expect(state.steps.find((s) => s.key === 'bind-tools-per-layer')?.requiresConfirm).toBe(false);
     expect(state.steps.find((s) => s.key === 'scaffold-memory')?.status).toBe('proposed');
-    expect(state.steps.find((s) => s.key === 'bind-tools-per-layer')?.title).toContain('首个目标');
   });
 
   it('无可用工作目录时判定 unknown，并且不触发项目化初始化步骤', async () => {
@@ -643,8 +645,8 @@ describe('team-init-store + runner', () => {
     expect(result.ok).toBe(true);
     const step = result.state?.steps.find((s) => s.key === 'bind-tools-per-layer');
     expect(step?.status).toBe('done');
-    expect(step?.result?.['mode']).toBe('waiting-for-goal');
-    expect(result.state?.bindings.perLayer.executor).toBeUndefined();
+    expect(step?.result?.['mode']).toBe('project-context');
+    expect(result.state?.bindings.perLayer.executor).toBeDefined();
 
     const row = dbModule.sqliteGet<{ metadata_json: string | null }>(
       `SELECT metadata_json FROM sessions WHERE id = ? AND user_id = ? LIMIT 1`,
@@ -653,8 +655,13 @@ describe('team-init-store + runner', () => {
     const metadata = JSON.parse(row?.metadata_json ?? '{}') as Record<string, unknown>;
     const teamDefinition = metadata['teamDefinition'] as
       { memberSlots?: Array<{ skillIds?: string[]; mcpServerIds?: string[] }> } | undefined;
-    expect(teamDefinition?.memberSlots?.[0]?.skillIds).toBeUndefined();
-    expect(teamDefinition?.memberSlots?.[0]?.mcpServerIds).toBeUndefined();
+    expect(teamDefinition?.memberSlots?.[0]?.skillIds).toEqual([]);
+    expect(teamDefinition?.memberSlots?.[0]?.mcpServerIds).toEqual([
+      'open_websearch',
+      'grep_app',
+      'codegraph',
+      'lsp',
+    ]);
   });
 
   it('markTeamInitSkipped 把整体 phase 置 skipped', async () => {
@@ -930,7 +937,7 @@ describe('ensureTeamInitBeforeTask（任务前自动初始化）', () => {
     );
   });
 
-  it('空项目收到首个目标 → 自动激活并执行工具绑定与记忆骨架', async () => {
+  it('空项目收到首个目标 → 自动执行记忆骨架，工具绑定保持自动注入', async () => {
     const dir = join(workspaceRoots[0]!, 'autorun-empty-with-goal');
     mkdirSync(dir, { recursive: true });
     const state = await planner.planTeamInit({
@@ -951,8 +958,9 @@ describe('ensureTeamInitBeforeTask（任务前自动初始化）', () => {
     });
 
     expect(result.ran).toBe(true);
-    expect(result.executedSteps).toContain('bind-tools-per-layer');
+    expect(result.executedSteps).not.toContain('bind-tools-per-layer');
     expect(result.executedSteps).toContain('scaffold-memory');
+    expect(result.state?.bindings.perLayer.executor).toBeDefined();
     expect(result.state?.phase).toBe('completed');
     const scaffold = result.state?.steps.find((s) => s.key === 'scaffold-memory');
     expect(scaffold?.status).toBe('done');
@@ -1010,5 +1018,35 @@ describe('ensureTeamInitBeforeTask（任务前自动初始化）', () => {
     });
     expect(result.ran).toBe(false);
     expect(result.reason).toBe('no-plan');
+  });
+
+  it('SSH 远端会话跳过自动初始化，不执行本地 fs 扫描', async () => {
+    const dir = join(workspaceRoots[0]!, 'autorun-ssh-remote');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'package.json'), '{"name":"remote-demo"}', 'utf8');
+    const state = await planner.planTeamInit({
+      workingRoot: dir,
+      teamWorkspaceId: TEAM_WORKSPACE_ID,
+      userId: USER_ID,
+    });
+    seedSessionWithMetadata('s-autorun-ssh', {
+      teamWorkspaceId: TEAM_WORKSPACE_ID,
+      workingDirectory: dir,
+      sshConnectionId: 'ssh-init-conn',
+      teamInit: state,
+    });
+
+    const result = await autorun.ensureTeamInitBeforeTask({
+      sessionId: 's-autorun-ssh',
+      userId: USER_ID,
+    });
+
+    expect(result.ran).toBe(false);
+    expect(result.reason).toBe('ssh-remote-unsupported');
+    const after = store.loadTeamInitSessionContext('s-autorun-ssh', USER_ID);
+    expect(after?.workspaceRemote).toBe(true);
+    expect(after?.teamInit?.steps.find((s) => s.key === 'read-project-level1')?.status).toBe(
+      'proposed',
+    );
   });
 });

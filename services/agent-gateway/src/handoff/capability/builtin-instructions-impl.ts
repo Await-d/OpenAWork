@@ -56,6 +56,48 @@ function resolveInstructionTurnClientRequestId(ctx: InstructionContext): string 
   return resolveSessionTurnClientRequestId(ctx.sessionId, ctx.clientRequestId);
 }
 
+/**
+ * 读会话 metadata 里的 teamWorkspaceId：模型调用 `route_to_orchestrate` 时经常
+ * 省略可选参数 `teamWorkspaceId`，不回填会让 handoff payload 与下游链一直为 null。
+ * 读取失败只降级为 null（不阻断派发）。
+ */
+function readSessionTeamWorkspaceId(sessionId: string, userId: string): string | null {
+  try {
+    const row = sqliteGet<{ metadata_json: string | null }>(
+      'SELECT metadata_json FROM sessions WHERE id = ? AND user_id = ? LIMIT 1',
+      [sessionId, userId],
+    );
+    if (!row?.metadata_json) return null;
+    const parsed = JSON.parse(row.metadata_json) as Record<string, unknown>;
+    const value = parsed['teamWorkspaceId'];
+    return typeof value === 'string' && value.trim().length > 0 ? value.trim() : null;
+  } catch (err) {
+    logGatewayWarn(
+      `[route_to_orchestrate] 读取会话 teamWorkspaceId 失败：${
+        err instanceof Error ? err.message : String(err)
+      }`,
+    );
+    return null;
+  }
+}
+
+/** `route_to_orchestrate` 的用户可见接管确认（与旧 reception-orchestrator 的 ack 同口径）。 */
+function buildRouteToOrchestrateAck(input: {
+  rewrittenIntent: string;
+  recommendedRole: string;
+  handoffId: string;
+}): string {
+  return [
+    '已收到你的需求，团队开始接管。',
+    '',
+    `**改写后的意图**：${input.rewrittenIntent}`,
+    `**推荐起点角色**：${input.recommendedRole}`,
+    '**下一步**：PM1 规划层正在整理 spec / plan / tasks，完成后会自动转交 PM2 管控层安排执行。',
+    '',
+    `_派发记录：handoff \`${input.handoffId.slice(0, 8)}\`_`,
+  ].join('\n');
+}
+
 // ─── b: reception 层指令 ────────────────────────────────────────────────────
 
 /**
@@ -102,6 +144,13 @@ registerInstruction({
         }`,
       );
     }
+    const recommendedRole = args.recommendedRole ?? 'planner';
+    const explicitTeamWorkspaceId =
+      typeof args.teamWorkspaceId === 'string' && args.teamWorkspaceId.trim().length > 0
+        ? args.teamWorkspaceId.trim()
+        : null;
+    const teamWorkspaceId =
+      explicitTeamWorkspaceId ?? readSessionTeamWorkspaceId(ctx.sessionId, ctx.userId);
     const handoff = createHandoff({
       userId: ctx.userId,
       fromSessionId: ctx.sessionId,
@@ -111,8 +160,8 @@ registerInstruction({
       payload: {
         sourceIntent: args.sourceIntent,
         rewrittenIntent: args.rewrittenIntent,
-        recommendedRole: args.recommendedRole ?? 'planner',
-        teamWorkspaceId: args.teamWorkspaceId ?? null,
+        recommendedRole,
+        teamWorkspaceId,
       },
     });
     publishHandoffEvent({
@@ -120,6 +169,45 @@ registerInstruction({
       record: handoff,
       payload: { orchestrator: 'instruction:route_to_orchestrate' },
     });
+    // 终结指令执行成功后本轮不再回到模型（stream 直接收尾），若这里不落消息，
+    // 主会话在用户选完选项后会完全静默、看起来像卡死。按 handoff id 幂等写入，
+    // 重放不会重复；写失败只 warn，绝不回滚已创建的 handoff。
+    try {
+      const { appendSessionMessageV2, getSessionMessageByRequestId } =
+        await import('../../message/message-v2-adapter.js');
+      const ackRequestId = `handoff:${handoff.id}:reception-ack`;
+      const existing = getSessionMessageByRequestId({
+        sessionId: ctx.sessionId,
+        userId: ctx.userId,
+        clientRequestId: ackRequestId,
+        role: 'assistant',
+      });
+      if (!existing) {
+        appendSessionMessageV2({
+          sessionId: ctx.sessionId,
+          userId: ctx.userId,
+          role: 'assistant',
+          agentId: 'interaction-agent',
+          clientRequestId: ackRequestId,
+          content: [
+            {
+              type: 'text',
+              text: buildRouteToOrchestrateAck({
+                rewrittenIntent: args.rewrittenIntent,
+                recommendedRole,
+                handoffId: handoff.id,
+              }),
+            },
+          ],
+        });
+      }
+    } catch (ackErr) {
+      logGatewayWarn(
+        `[route_to_orchestrate] 写接管确认消息失败：${
+          ackErr instanceof Error ? ackErr.message : String(ackErr)
+        }`,
+      );
+    }
     return {
       ok: true,
       message: `已派发到 PM1（handoff=${handoff.id.slice(0, 8)}）`,
@@ -838,7 +926,7 @@ registerInstruction({
     '【必须】executor 提交结构化执行结果。没有调用本工具，runner 不会把任务视为合法完成。' +
     '优先提交 taskId、status、changedFiles、checklist（逐项 pass/fail/blocked + evidence）、summary、verification；' +
     '至少提供 summary 或 content 的简要总结，缺失的任务字段会从当前 handoff 归一化。' +
-    '仅摘要不算验证。逐项提交 verificationRefs:[{terminalId,command}]，引用本任务bash结果返回的terminalId与原命令；派发为docs的任务也可用{toolCallId,path}引用本轮成功且未截断的read结果。verified仅代表检查执行凭证由服务器核验，不是功能验收；不能自行声明。后台必须退出码0，运行中不算。',
+    '仅摘要不算验证。逐项提交 verificationRefs：非文档任务用 {terminalId,command} 引用本任务 bash 结果返回的 terminalId 与原命令；docs 任务是纯文档任务，不要运行测试/构建/启动服务，用 {toolCallId,path} 引用本轮成功且未截断的 read 结果即可。verified仅代表检查执行凭证由服务器核验，不是功能验收；不能自行声明。后台必须退出码0，运行中不算。',
   schema: submitExecutionResultSchema,
   handler: async (ctx, args): Promise<InstructionResult> => {
     const handoff = resolveActiveHandoffForSession(ctx.sessionId, ctx.userId, ctx.handoffId);
@@ -851,6 +939,12 @@ registerInstruction({
     }
 
     const payload = parseJsonObject(handoff.payload_json);
+    const taskProfileRaw = payload?.['taskProfile'];
+    const isDocsTask =
+      typeof taskProfileRaw === 'object' &&
+      taskProfileRaw !== null &&
+      !Array.isArray(taskProfileRaw) &&
+      (taskProfileRaw as Record<string, unknown>)['kind'] === 'docs';
     const expectedTaskId = readTaskIdFromPayload(payload);
     if (args.taskId && expectedTaskId && expectedTaskId !== args.taskId) {
       return {
@@ -911,7 +1005,25 @@ registerInstruction({
       .filter((item) => item.status === 'fail' || item.status === 'blocked')
       .map((item) => item.id);
 
-    const artifactId = randomUUID();
+    // 同一 handoff 的重复提交（典型场景：首次未核验被 execution-evidence-required
+    // 打回后补证据重提）复用上一条 execution-result artifact 原地更新，而不是
+    // 每提交一次就插一条同标题记录——否则 artifacts 列表里同一任务会出现多份
+    // execution-result 副本。
+    const artifactTitle = `execution-result:${taskId}`;
+    const previousResult = parseJsonObject(handoff.result_json);
+    const previousArtifactId =
+      typeof previousResult?.['artifactId'] === 'string' ? previousResult['artifactId'] : null;
+    const existingArtifact =
+      previousArtifactId === null
+        ? null
+        : sqliteGet<{ id: string }>(
+            `SELECT id FROM artifacts
+              WHERE id = ? AND session_id = ? AND user_id = ?
+                AND phase = 'implementation' AND title = ?
+              LIMIT 1`,
+            [previousArtifactId, ctx.sessionId, ctx.userId, artifactTitle],
+          );
+    const artifactId = existingArtifact?.id ?? randomUUID();
     const artifactBody = [
       `# Execution Result`,
       '',
@@ -934,21 +1046,29 @@ registerInstruction({
       ...(verification.length > 0 ? verification.map((step) => `- ${step}`) : ['- (none)']),
       ...(blockedReason ? ['', `## Blocked Reason`, blockedReason] : []),
     ].join('\n');
+    const teamWorkspaceId =
+      typeof payload?.['teamWorkspaceId'] === 'string' ? payload['teamWorkspaceId'] : null;
 
-    sqliteRun(
-      `INSERT INTO artifacts (
-         id, session_id, user_id, type, title, content, version,
-         phase, team_workspace_id, parent_artifact_id
-       ) VALUES (?, ?, ?, 'markdown', ?, ?, 1, 'implementation', ?, NULL)`,
-      [
-        artifactId,
-        ctx.sessionId,
-        ctx.userId,
-        `execution-result:${taskId}`,
-        artifactBody,
-        typeof payload?.['teamWorkspaceId'] === 'string' ? payload['teamWorkspaceId'] : null,
-      ],
-    );
+    if (existingArtifact) {
+      sqliteRun(
+        `UPDATE artifacts
+            SET title = ?,
+                content = ?,
+                version = version + 1,
+                team_workspace_id = ?,
+                updated_at = datetime('now')
+          WHERE id = ? AND session_id = ? AND user_id = ?`,
+        [artifactTitle, artifactBody, teamWorkspaceId, artifactId, ctx.sessionId, ctx.userId],
+      );
+    } else {
+      sqliteRun(
+        `INSERT INTO artifacts (
+           id, session_id, user_id, type, title, content, version,
+           phase, team_workspace_id, parent_artifact_id
+         ) VALUES (?, ?, ?, 'markdown', ?, ?, 1, 'implementation', ?, NULL)`,
+        [artifactId, ctx.sessionId, ctx.userId, artifactTitle, artifactBody, teamWorkspaceId],
+      );
+    }
 
     const resultJson = {
       protocol: SUBMIT_EXECUTION_RESULT_PROTOCOL,
@@ -985,11 +1105,13 @@ registerInstruction({
     });
 
     if (status === 'completed' && !checklist.some((item) => item.verified)) {
+      const evidenceHint = isDocsTask
+        ? '文档任务无需运行测试/构建或启动服务：请将本轮成功且未截断的 read 结果以 {toolCallId, path} 写入 checklist.verificationRefs 后再次提交；只有验收明确要求实测命令时才引用 terminalId 和原命令。不要结束回合或自行填写 verified。'
+        : '请执行本任务检查并在checklist.verificationRefs中引用真实terminalId和原命令，再次提交；不要结束回合或自行填写verified。';
       return {
         ok: false,
         errorCode: 'execution-evidence-required',
-        message:
-          '自报结果已保存为未核验记录，尚未验收。请执行本任务检查并在checklist.verificationRefs中引用真实terminalId和原命令，再次提交；不要结束回合或自行填写verified。',
+        message: `自报结果已保存为未核验记录，尚未验收。${evidenceHint}`,
         data: { handoffId: handoff.id, artifactId, verified: false, verificationRequired: true },
       };
     }
@@ -1096,6 +1218,7 @@ registerInstruction({
     writeTeamArtifactWorkspaceFile({
       sessionId: ctx.sessionId,
       phase: 'review_report',
+      taskId,
       content,
     });
 
@@ -1147,10 +1270,10 @@ function resolveActiveHandoffForSession(
   sessionId: string,
   userId: string,
   handoffId?: string,
-): { id: string; payload_json: string | null } | null {
+): { id: string; payload_json: string | null; result_json: string | null } | null {
   if (handoffId) {
-    const byId = sqliteGet<{ id: string; payload_json: string | null }>(
-      `SELECT id, payload_json FROM handoff_records
+    const byId = sqliteGet<{ id: string; payload_json: string | null; result_json: string | null }>(
+      `SELECT id, payload_json, result_json FROM handoff_records
         WHERE id = ? AND user_id = ?
         LIMIT 1`,
       [handoffId, userId],
@@ -1158,8 +1281,8 @@ function resolveActiveHandoffForSession(
     if (byId) return byId;
   }
   return (
-    sqliteGet<{ id: string; payload_json: string | null }>(
-      `SELECT id, payload_json FROM handoff_records
+    sqliteGet<{ id: string; payload_json: string | null; result_json: string | null }>(
+      `SELECT id, payload_json, result_json FROM handoff_records
         WHERE to_session_id = ? AND user_id = ?
           AND state IN ('running', 'claimed')
         ORDER BY updated_at DESC

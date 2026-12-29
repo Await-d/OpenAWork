@@ -65,7 +65,7 @@ import {
   SOUL_ROLE_LAYER_ORDER,
 } from '../team-phase-a-content/index.js';
 import { parseSessionMetadataJson } from '../session/session-workspace-metadata.js';
-import { resolveSessionWorkspacePath } from '../session/session-workspace-resolution.js';
+import { resolveSessionWorkspaceResolution } from '../session/session-workspace-resolution.js';
 import { getTeamWorkspaceForUser } from '../team/team-workspace-store.js';
 
 const constitutionUpdateSchema = z.object({
@@ -830,6 +830,7 @@ export async function teamPhaseARoutes(app: FastifyInstance): Promise<void> {
       }
 
       let workspaceRoot: string | null = null;
+      let workspaceRemote = false;
       if (query.sessionId) {
         const sessionRow = sqliteGet<SessionWorkspaceRow>(
           `SELECT id, COALESCE(metadata_json, '{}') as metadata_json
@@ -842,11 +843,13 @@ export async function teamPhaseARoutes(app: FastifyInstance): Promise<void> {
           sessionRow &&
           sessionMatchesTeamWorkspace(sessionRow.metadata_json, query.teamWorkspaceId)
         ) {
-          workspaceRoot = resolveSessionWorkspacePath({
+          const resolution = resolveSessionWorkspaceResolution({
             metadataJson: sessionRow.metadata_json,
             sessionId: sessionRow.id,
             userId: user.sub,
           });
+          workspaceRoot = resolution?.path ?? null;
+          workspaceRemote = resolution?.remote === true;
         }
       }
       if (!workspaceRoot && workspace) {
@@ -859,6 +862,7 @@ export async function teamPhaseARoutes(app: FastifyInstance): Promise<void> {
       const result = await buildTeamInstructionStack({
         userId: user.sub,
         workspaceRoot,
+        workspaceRemote,
         teamWorkspaceId: query.teamWorkspaceId ?? null,
         roleLayer: validRoleLayer,
         personaKey: query.personaKey,
@@ -909,12 +913,19 @@ export async function teamPhaseARoutes(app: FastifyInstance): Promise<void> {
         return reply.status(404).send({ error: 'Session not found' });
       }
 
-      // 解析工作区路径
-      const workspaceRoot = resolveSessionWorkspacePath({
+      // 解析工作区路径（远端 SSH 工作区只做只读评估，不把任务追加到本机路径）
+      const workspaceResolution = resolveSessionWorkspaceResolution({
         metadataJson: sessionRow.metadata_json ?? '{}',
         sessionId,
         userId: user.sub,
       });
+      if (workspaceResolution?.remote) {
+        step.fail('ssh remote workspace unsupported');
+        return reply.status(400).send({
+          error: 'SSH 远端工作区暂不支持 converge 一致性评估：网关不会读取或修改本机同名路径。',
+        });
+      }
+      const workspaceRoot = workspaceResolution?.path ?? null;
       const metadata = parseSessionMetadataJson(sessionRow.metadata_json ?? '{}');
       const metadataTeamWorkspaceId =
         typeof metadata['teamWorkspaceId'] === 'string' && metadata['teamWorkspaceId'].length > 0

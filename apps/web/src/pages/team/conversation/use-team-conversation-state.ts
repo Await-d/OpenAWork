@@ -386,6 +386,7 @@ export function useTeamConversationState(
   }, [messages]);
 
   const {
+    activeStreamClientRequestId,
     startStream,
     stopStream,
     attachToSessionStream,
@@ -455,6 +456,7 @@ export function useTeamConversationState(
     dispatchAnchors,
     setMessages,
     streaming,
+    activeStreamClientRequestId,
     stoppingStream,
     streamBuffer,
     streamThinkingBuffer,

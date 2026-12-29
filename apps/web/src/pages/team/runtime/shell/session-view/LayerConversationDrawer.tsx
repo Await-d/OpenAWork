@@ -1,12 +1,12 @@
 /**
- * LayerConversationDrawer · 层级对话抽屉
+ * LayerConversationDrawer · 层级对话面板
  *
  * 从团队主会话 / 卡片墙 / 状态栏打开某个层级角色实例的只读完整会话。
- * 重构要点：
- *   - 节点按当前团队会话作用域过滤（不再把所有团队的 layer 节点混进导航）；
- *   - 桌面端左侧按层级分组导航 + 右侧只读会话，窄屏收成横向层级胶囊；
+ * 视觉与交互要点：
+ *   - 右侧浮动面板（带遮罩），默认接近整页高度，给完整会话足够的阅读空间；
+ *   - 桌面端左侧按层级分组的导航 + 右侧上下文头 + 内嵌会话卡片，窄屏收成全屏；
+ *   - 左边缘可拖拽 / 键盘调整宽度，Esc、遮罩、关闭按钮均可关闭；
  *   - 状态 / 子状态统一中文文案，不再把 `running` / `completed` 直接暴露给用户；
- *   - 顶部拖拽条可调整高度（键盘 ↑/↓ 也可调），Esc 关闭；
  *   - 头部折叠按钮、关闭按钮与导航项均为真实 button，带 aria 状态。
  */
 
@@ -17,6 +17,7 @@ import {
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
+  type ReactElement,
 } from 'react';
 import { useLayerStore } from '../../../../../stores/team/team-events.js';
 import { TeamConversationView } from '../../../conversation/TeamConversationView.js';
@@ -27,18 +28,95 @@ import {
 } from './layer-conversation-drawer-model.js';
 import './layer-conversation-drawer.css';
 
-const DEFAULT_DRAWER_HEIGHT = 420;
-const MIN_DRAWER_HEIGHT = 260;
-const RESIZE_STEP = 24;
+const DEFAULT_DRAWER_WIDTH = 1040;
+const MIN_DRAWER_WIDTH = 560;
+const DRAWER_VIEWPORT_MARGIN = 24;
+const RESIZE_STEP = 32;
 
-function clampDrawerHeight(value: number): number {
-  const viewportMax = typeof window === 'undefined' ? 720 : Math.round(window.innerHeight * 0.86);
-  const max = Math.max(MIN_DRAWER_HEIGHT + 40, viewportMax);
-  return Math.min(Math.max(value, MIN_DRAWER_HEIGHT), max);
+function clampDrawerWidth(value: number, containerWidth?: number): number {
+  const fallbackViewport = typeof window === 'undefined' ? 1280 : window.innerWidth;
+  const available = containerWidth && containerWidth > 0 ? containerWidth : fallbackViewport;
+  const max = Math.max(320, Math.round(available - DRAWER_VIEWPORT_MARGIN));
+  const min = Math.min(MIN_DRAWER_WIDTH, max);
+  return Math.min(Math.max(value, min), max);
 }
 
 function iconBackground(color: string): string {
-  return `color-mix(in srgb, ${color} 14%, transparent)`;
+  return `color-mix(in srgb, ${color} 15%, transparent)`;
+}
+
+function LayersIcon(): ReactElement {
+  return (
+    <svg
+      aria-hidden="true"
+      width="17"
+      height="17"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      <path d="m12 3 9 5-9 5-9-5 9-5Z" />
+      <path d="m3 13 9 5 9-5" />
+    </svg>
+  );
+}
+
+function ChevronDownIcon(): ReactElement {
+  return (
+    <svg
+      aria-hidden="true"
+      width="16"
+      height="16"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      <path d="m6 9 6 6 6-6" />
+    </svg>
+  );
+}
+
+function CloseIcon(): ReactElement {
+  return (
+    <svg
+      aria-hidden="true"
+      width="16"
+      height="16"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      <path d="M6 6l12 12M18 6 6 18" />
+    </svg>
+  );
+}
+
+function LockIcon(): ReactElement {
+  return (
+    <svg
+      aria-hidden="true"
+      width="11"
+      height="11"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      <rect x="5" y="11" width="14" height="9" rx="2" />
+      <path d="M8 11V8a4 4 0 0 1 8 0v3" />
+    </svg>
+  );
 }
 
 export interface LayerConversationDrawerProps {
@@ -67,9 +145,9 @@ export function LayerConversationDrawer({
   const nodes = useLayerStore((s) => s.nodes);
   const [collapsed, setCollapsed] = useState(false);
   const [activeTab, setActiveTab] = useState<string | null>(() => target?.sessionId ?? null);
-  const [drawerHeight, setDrawerHeight] = useState<number | null>(null);
+  const [drawerWidth, setDrawerWidth] = useState<number | null>(null);
   const drawerRef = useRef<HTMLElement | null>(null);
-  const dragStateRef = useRef<{ startY: number; startHeight: number } | null>(null);
+  const dragStateRef = useRef<{ startX: number; startWidth: number } | null>(null);
 
   const targetSessionId = target?.sessionId ?? null;
   const targetNonce = target?.nonce ?? null;
@@ -99,6 +177,14 @@ export function LayerConversationDrawer({
     setActiveTab(targetSessionId);
   }, [targetSessionId, targetNonce]);
 
+  const dismiss = () => {
+    if (onClose) {
+      onClose();
+    } else {
+      setCollapsed(true);
+    }
+  };
+
   // Esc 关闭抽屉（未提供 onClose 时退回收起）。
   useEffect(() => {
     if (!visible || collapsed) return undefined;
@@ -121,17 +207,30 @@ export function LayerConversationDrawer({
     ? (items.find((item) => item.sessionId === selectedSessionId) ?? null)
     : null;
   const selectedMeta = selectedItem
-    ? [selectedItem.layerLabel, selectedItem.stateLabel, selectedItem.substateLabel]
+    ? [
+        selectedItem.label === selectedItem.layerLabel ? null : selectedItem.layerLabel,
+        selectedItem.substateLabel,
+      ]
         .filter(Boolean)
-        .join(' · ')
+        .join(' · ') || '完整会话记录'
     : '';
+  const headerContext = selectedItem
+    ? `${selectedItem.label} · ${selectedItem.stateLabel}${selectedItem.substateLabel ? ` · ${selectedItem.substateLabel}` : ''}`
+    : '按层级查看角色会话';
 
-  const readCurrentHeight = (): number =>
-    drawerRef.current?.getBoundingClientRect().height ?? drawerHeight ?? DEFAULT_DRAWER_HEIGHT;
+  const readCurrentWidth = (): number =>
+    drawerRef.current?.getBoundingClientRect().width || drawerWidth || DEFAULT_DRAWER_WIDTH;
+
+  const resolveMaxContainerWidth = (): number | undefined => {
+    const container = drawerRef.current?.parentElement;
+    if (!container) return undefined;
+    const { width } = container.getBoundingClientRect();
+    return width > 0 ? width : undefined;
+  };
 
   const handleResizePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (event.pointerType === 'mouse' && event.button !== 0) return;
-    dragStateRef.current = { startY: event.clientY, startHeight: readCurrentHeight() };
+    dragStateRef.current = { startX: event.clientX, startWidth: readCurrentWidth() };
     if (typeof event.currentTarget.setPointerCapture === 'function') {
       event.currentTarget.setPointerCapture(event.pointerId);
     }
@@ -140,7 +239,12 @@ export function LayerConversationDrawer({
   const handleResizePointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
     const dragState = dragStateRef.current;
     if (!dragState) return;
-    setDrawerHeight(clampDrawerHeight(dragState.startHeight + (dragState.startY - event.clientY)));
+    setDrawerWidth(
+      clampDrawerWidth(
+        dragState.startWidth + (dragState.startX - event.clientX),
+        resolveMaxContainerWidth(),
+      ),
+    );
   };
 
   const handleResizePointerUp = (event: ReactPointerEvent<HTMLDivElement>) => {
@@ -154,166 +258,197 @@ export function LayerConversationDrawer({
   };
 
   const handleResizeKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
-    if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
+    if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
     event.preventDefault();
-    const delta = event.key === 'ArrowUp' ? RESIZE_STEP : -RESIZE_STEP;
-    setDrawerHeight(clampDrawerHeight(readCurrentHeight() + delta));
+    const delta = event.key === 'ArrowLeft' ? RESIZE_STEP : -RESIZE_STEP;
+    setDrawerWidth(clampDrawerWidth(readCurrentWidth() + delta, resolveMaxContainerWidth()));
   };
 
-  const rootStyle = !collapsed && drawerHeight !== null ? { height: drawerHeight } : undefined;
+  const rootStyle = !collapsed && drawerWidth !== null ? { width: drawerWidth } : undefined;
 
   return (
-    <section
-      ref={drawerRef}
-      className="team-layer-drawer"
-      data-collapsed={collapsed ? 'true' : 'false'}
-      style={rootStyle}
-      aria-label="层级对话"
-    >
+    <div className="team-layer-drawer-layer" data-collapsed={collapsed ? 'true' : 'false'}>
       {!collapsed ? (
-        <div
-          className="team-layer-drawer__resize-handle"
-          role="separator"
-          aria-orientation="horizontal"
-          aria-label="调整层级对话高度"
-          tabIndex={0}
-          onPointerDown={handleResizePointerDown}
-          onPointerMove={handleResizePointerMove}
-          onPointerUp={handleResizePointerUp}
-          onPointerCancel={handleResizePointerUp}
-          onKeyDown={handleResizeKeyDown}
-        />
+        <div className="team-layer-drawer__backdrop" aria-hidden="true" onClick={dismiss} />
       ) : null}
-
-      <header className="team-layer-drawer__header">
-        <button
-          type="button"
-          className="team-layer-drawer__toggle"
-          aria-expanded={!collapsed}
-          onClick={() => setCollapsed((value) => !value)}
-        >
-          <span className="team-layer-drawer__chevron" aria-hidden="true">
-            {collapsed ? '▲' : '▼'}
-          </span>
-          <span className="team-layer-drawer__title">层级对话</span>
-          <span className="team-layer-drawer__count">{items.length}</span>
-        </button>
-        <span className="team-layer-drawer__header-hint">
-          {collapsed && selectedItem
-            ? `${selectedItem.label} · ${selectedItem.stateLabel}`
-            : '按层级查看角色会话'}
-        </span>
-        <button
-          type="button"
-          className="team-layer-drawer__icon-btn"
-          aria-label="关闭层级对话"
-          title="关闭"
-          onClick={() => {
-            if (onClose) {
-              onClose();
-            } else {
-              setCollapsed(true);
-            }
-          }}
-        >
-          ×
-        </button>
-      </header>
-
-      {!collapsed ? (
-        <div className="team-layer-drawer__body">
-          <nav className="team-layer-drawer__nav" aria-label="层级角色列表">
-            {groups.map((group) => (
-              <div key={group.key} className="team-layer-drawer__group">
-                <div className="team-layer-drawer__group-title">{group.label}</div>
-                {group.items.map((item) => {
-                  const isActive = item.sessionId === selectedSessionId;
-                  const meta = [item.stateLabel, item.substateLabel].filter(Boolean).join(' · ');
-                  const accessibleName =
-                    item.label === item.layerLabel
-                      ? `${item.label} · ${item.stateLabel}`
-                      : `${item.layerLabel} · ${item.label} · ${item.stateLabel}`;
-                  return (
-                    <button
-                      key={item.sessionId}
-                      type="button"
-                      className="team-layer-drawer__item"
-                      data-active={isActive ? 'true' : 'false'}
-                      data-state-tone={item.stateTone}
-                      aria-current={isActive ? 'true' : undefined}
-                      aria-label={accessibleName}
-                      title={accessibleName}
-                      onClick={() => setActiveTab(item.sessionId)}
-                    >
-                      <span
-                        className="team-layer-drawer__item-icon"
-                        aria-hidden="true"
-                        style={{
-                          color: item.layerColor,
-                          background: iconBackground(item.layerColor),
-                        }}
-                      >
-                        {item.layerIcon}
-                      </span>
-                      <span className="team-layer-drawer__item-main">
-                        <span className="team-layer-drawer__item-label">{item.label}</span>
-                        <span className="team-layer-drawer__item-meta">{meta}</span>
-                      </span>
-                      <span
-                        className="team-layer-drawer__state-dot"
-                        data-tone={item.stateTone}
-                        aria-hidden="true"
-                      />
-                    </button>
-                  );
-                })}
-              </div>
-            ))}
-          </nav>
-
+      <section
+        ref={drawerRef}
+        className="team-layer-drawer"
+        data-collapsed={collapsed ? 'true' : 'false'}
+        style={rootStyle}
+        aria-label="层级对话"
+      >
+        {!collapsed ? (
           <div
-            className="team-layer-drawer__content"
-            role="region"
-            aria-label={
-              selectedItem ? `${selectedItem.layerLabel} ${selectedItem.label}` : '层级会话'
-            }
+            className="team-layer-drawer__resize-handle"
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="调整层级对话宽度"
+            tabIndex={0}
+            onPointerDown={handleResizePointerDown}
+            onPointerMove={handleResizePointerMove}
+            onPointerUp={handleResizePointerUp}
+            onPointerCancel={handleResizePointerUp}
+            onKeyDown={handleResizeKeyDown}
+          />
+        ) : null}
+
+        <header className="team-layer-drawer__header">
+          <button
+            type="button"
+            className="team-layer-drawer__toggle"
+            aria-expanded={!collapsed}
+            onClick={() => setCollapsed((value) => !value)}
           >
-            {selectedItem ? (
-              <>
-                <div className="team-layer-drawer__context">
-                  <span
-                    className="team-layer-drawer__context-icon"
-                    aria-hidden="true"
-                    style={{
-                      color: selectedItem.layerColor,
-                      background: iconBackground(selectedItem.layerColor),
-                    }}
-                  >
-                    {selectedItem.layerIcon}
-                  </span>
-                  <div className="team-layer-drawer__context-main">
-                    <span className="team-layer-drawer__context-label">{selectedItem.label}</span>
-                    <span className="team-layer-drawer__context-meta">{selectedMeta}</span>
+            <span className="team-layer-drawer__brand-icon" aria-hidden="true">
+              <LayersIcon />
+            </span>
+            <span className="team-layer-drawer__title">层级对话</span>
+            <span className="team-layer-drawer__count" title={`共 ${items.length} 个角色实例`}>
+              {items.length}
+            </span>
+          </button>
+          {collapsed ? (
+            <span className="team-layer-drawer__header-context" title={headerContext}>
+              {headerContext}
+            </span>
+          ) : null}
+          {!collapsed ? (
+            <button
+              type="button"
+              className="team-layer-drawer__icon-btn"
+              aria-label="收起层级对话"
+              title="收起"
+              onClick={() => setCollapsed(true)}
+            >
+              <ChevronDownIcon />
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className="team-layer-drawer__icon-btn"
+            aria-label="关闭层级对话"
+            title="关闭"
+            onClick={dismiss}
+          >
+            <CloseIcon />
+          </button>
+        </header>
+
+        {!collapsed ? (
+          <div className="team-layer-drawer__body">
+            <nav className="team-layer-drawer__nav" aria-label="层级角色列表">
+              {groups.map((group) => (
+                <div key={group.key} className="team-layer-drawer__group">
+                  <div className="team-layer-drawer__group-head">
+                    <span
+                      className="team-layer-drawer__group-dot"
+                      aria-hidden="true"
+                      style={{ background: group.color }}
+                    />
+                    <span className="team-layer-drawer__group-title">{group.label}</span>
+                    <span className="team-layer-drawer__group-count">{group.items.length}</span>
                   </div>
-                  <span className="team-layer-drawer__readonly">只读</span>
+                  {group.items.map((item) => {
+                    const isActive = item.sessionId === selectedSessionId;
+                    const meta = [item.stateLabel, item.substateLabel].filter(Boolean).join(' · ');
+                    const accessibleName =
+                      item.label === item.layerLabel
+                        ? `${item.label} · ${item.stateLabel}`
+                        : `${item.layerLabel} · ${item.label} · ${item.stateLabel}`;
+                    return (
+                      <button
+                        key={item.sessionId}
+                        type="button"
+                        className="team-layer-drawer__item"
+                        data-active={isActive ? 'true' : 'false'}
+                        data-state-tone={item.stateTone}
+                        aria-current={isActive ? 'true' : undefined}
+                        aria-label={accessibleName}
+                        title={accessibleName}
+                        onClick={() => setActiveTab(item.sessionId)}
+                      >
+                        <span
+                          className="team-layer-drawer__item-icon"
+                          aria-hidden="true"
+                          style={{
+                            color: item.layerColor,
+                            background: iconBackground(item.layerColor),
+                          }}
+                        >
+                          {item.layerIcon}
+                        </span>
+                        <span className="team-layer-drawer__item-main">
+                          <span className="team-layer-drawer__item-label">{item.label}</span>
+                          <span className="team-layer-drawer__item-meta">{meta}</span>
+                        </span>
+                        <span className="team-layer-drawer__state" aria-hidden="true">
+                          <span className="team-layer-drawer__state-dot" />
+                        </span>
+                      </button>
+                    );
+                  })}
                 </div>
-                <div className="team-layer-drawer__conversation">
-                  <TeamConversationView
-                    key={selectedItem.sessionId}
-                    sessionId={selectedItem.sessionId}
-                    compact
-                    readOnly
-                    soloMode
-                    topBar={null}
-                  />
-                </div>
-              </>
-            ) : (
-              <div className="team-layer-drawer__empty">选择一个层级会话查看详情</div>
-            )}
+              ))}
+            </nav>
+
+            <div
+              className="team-layer-drawer__content"
+              role="region"
+              aria-label={
+                selectedItem ? `${selectedItem.layerLabel} ${selectedItem.label}` : '层级会话'
+              }
+            >
+              {selectedItem ? (
+                <>
+                  <header className="team-layer-drawer__context">
+                    <span
+                      className="team-layer-drawer__context-icon"
+                      aria-hidden="true"
+                      style={{
+                        color: selectedItem.layerColor,
+                        background: iconBackground(selectedItem.layerColor),
+                      }}
+                    >
+                      {selectedItem.layerIcon}
+                    </span>
+                    <div className="team-layer-drawer__context-main">
+                      <div className="team-layer-drawer__context-title-row">
+                        <span className="team-layer-drawer__context-label">
+                          {selectedItem.label}
+                        </span>
+                        <span
+                          className="team-layer-drawer__context-state"
+                          data-tone={selectedItem.stateTone}
+                        >
+                          {selectedItem.stateLabel}
+                        </span>
+                      </div>
+                      <span className="team-layer-drawer__context-meta">{selectedMeta}</span>
+                    </div>
+                    <span className="team-layer-drawer__readonly" title="该会话以只读方式展示">
+                      <LockIcon />
+                      只读
+                    </span>
+                  </header>
+                  <div className="team-layer-drawer__conversation">
+                    <TeamConversationView
+                      key={selectedItem.sessionId}
+                      sessionId={selectedItem.sessionId}
+                      compact
+                      readOnly
+                      soloMode
+                      topBar={null}
+                    />
+                  </div>
+                </>
+              ) : (
+                <div className="team-layer-drawer__empty">选择一个层级会话查看详情</div>
+              )}
+            </div>
           </div>
-        </div>
-      ) : null}
-    </section>
+        ) : null}
+      </section>
+    </div>
   );
 }

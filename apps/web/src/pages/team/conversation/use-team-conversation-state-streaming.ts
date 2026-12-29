@@ -93,6 +93,7 @@ export interface UseTeamConversationStreamingOptions {
 }
 
 export interface UseTeamConversationStreamingResult {
+  activeStreamClientRequestId: string | null;
   startStream: TeamConversationState['startStream'];
   stopStream: TeamConversationState['stopStream'];
   attachToSessionStream: TeamConversationState['attachToSessionStream'];
@@ -278,6 +279,22 @@ export function useTeamConversationStreaming(
   // Rid the gateway persists against for the current stream; stamped on each
   // locally committed round so snapshot reconciliation can match by identity.
   const streamClientRequestIdRef = useRef<string | null>(null);
+  /**
+   * 同一份 rid 的渲染态镜像：历史消息的过程段展开（`turnActive`）必须按「这条
+   * 消息是否属于当前活跃请求」判定，不能拿全局 `visibleStreaming` 近似——那会把
+   * 全部历史回合的过程段在发送瞬间一起展开，刷新回快照后又全部折回。
+   */
+  const [activeStreamClientRequestId, setActiveStreamClientRequestId] = useState<string | null>(
+    null,
+  );
+  const setStreamRequestId = useCallback((requestId: string | null) => {
+    writeRefCurrent(streamClientRequestIdRef, requestId);
+    setActiveStreamClientRequestId(requestId);
+  }, []);
+
+  useEffect(() => {
+    setStreamRequestId(null);
+  }, [sessionId, setStreamRequestId]);
 
   const stream = useConversationStream(
     {
@@ -315,12 +332,15 @@ export function useTeamConversationStreaming(
       getMessages,
       onChatOnlyEvent: (event) => onChatOnlyEventRef.current?.(event),
       onStreamDone: () => {
+        // 本轮已结算：清掉活跃请求 id，让历史消息的过程段按显示偏好重新折叠。
+        setStreamRequestId(null);
         // Mirror finalized assistant message back through reload so the
         // gateway-persisted id replaces the locally generated message id
         // (keeps subsequent rounds aligned with backend state).
         void reload();
       },
       onStreamError: () => {
+        setStreamRequestId(null);
         // streamError state is already set by the consumer; no-op here.
       },
     },
@@ -427,6 +447,7 @@ export function useTeamConversationStreaming(
         setStreaming(false);
         setStoppingStream(false);
         setActiveStreamStartedAt(null);
+        setStreamRequestId(null);
         // Re-enable multi-attach if it's still connected.
         // We do this synchronously in onDone (rather than relying on
         // checkAndRegister) to avoid a window where streamingRef is false
@@ -452,6 +473,7 @@ export function useTeamConversationStreaming(
         writeRefCurrent(streamingRef, false);
         setStreaming(false);
         setStoppingStream(false);
+        setStreamRequestId(null);
         setStreamError(formatGatewayStreamErrorMessage(code, message, technicalDetail));
         // Re-enable multi-attach on error too, if still connected.
         if (sessionId) {
@@ -472,7 +494,7 @@ export function useTeamConversationStreaming(
     });
     // `stream()` mints the rid synchronously; capture it before any event
     // arrives so both the intermediate and final commits carry it.
-    writeRefCurrent(streamClientRequestIdRef, gatewayClient.getActiveStreamClientRequestId());
+    setStreamRequestId(gatewayClient.getActiveStreamClientRequestId());
   };
 
   // 同上：去手写 memo 包装，交给编译器自动 memoize。
@@ -497,6 +519,7 @@ export function useTeamConversationStreaming(
           // streaming false eagerly so the UI reflects the user's intent.
           writeRefCurrent(streamingRef, false);
           setStreaming(false);
+          setStreamRequestId(null);
         }
         return ok;
       },
@@ -539,6 +562,9 @@ export function useTeamConversationStreaming(
 
     // 预分配 assistant 流式消息 id，供 useConversationStream 累积 segments。
     writeRefCurrent(currentAssistantStreamMessageIdRef, makeOrderedMessageId());
+    // attach 前先清掉上一轮的 rid，避免连接建立期间（新 rid 尚未回填）把旧请求
+    // 对应的历史回合误判为活跃回合而展开。
+    setStreamRequestId(null);
     setRequestStartedAt(Date.now());
     // attach 路径下 provider/model 未知（后端使用 session 默认配置），
     // 仅设置 agentId 以便流式消息能显示正确的角色身份。
@@ -571,6 +597,7 @@ export function useTeamConversationStreaming(
         setStreaming(false);
         setStoppingStream(false);
         setActiveStreamStartedAt(null);
+        setStreamRequestId(null);
         // Re-enable multi-attach if it's still connected (same as startStream's onDone).
         if (sessionId) {
           const maStatus = useMultiAttachStore.getState().sessions.get(sessionId);
@@ -594,6 +621,7 @@ export function useTeamConversationStreaming(
         setStreaming(false);
         setStoppingStream(false);
         setActiveStreamStartedAt(null);
+        setStreamRequestId(null);
         // Attach 失败不一定是错误——可能后端 direct 路径已完成或走了
         // orchestrate 路径（无活跃流）。仅在非"无活跃流"错误时提示。
         if (code !== 'NO_ACTIVE_STREAM' && code !== 'ATTACH_NO_ACTIVE_STREAM') {
@@ -619,7 +647,7 @@ export function useTeamConversationStreaming(
     // attach 成功：重置重试计数。
     if (attachResult.status === 'attached') {
       attachRetryCountRef.current = 0;
-      writeRefCurrent(streamClientRequestIdRef, gatewayClient.getActiveStreamClientRequestId());
+      setStreamRequestId(gatewayClient.getActiveStreamClientRequestId());
     }
     // attach 未成功（无活跃流等）：回滚 streaming 状态，避免 UI 卡在
     // "streaming" 模式。onError 回调已处理错误场景的清理。
@@ -629,6 +657,7 @@ export function useTeamConversationStreaming(
       writeRefCurrent(streamingRef, false);
       setStreaming(false);
       setActiveStreamStartedAt(null);
+      setStreamRequestId(null);
       // 重置 attach 标记：attach 失败可能是时序问题（后端流尚未注册），
       // 允许自动 attach effect 在下一次 reload 检测到 running 时重试。
       attachAttemptedSessionRef.current = null;
@@ -721,6 +750,7 @@ export function useTeamConversationStreaming(
           setStreaming(false);
           setActiveStreamStartedAt(null);
         }
+        setStreamRequestId(null);
       }
     };
 
@@ -739,7 +769,7 @@ export function useTeamConversationStreaming(
       if (streamingRef.current && !multiAttachActiveRef.current) return;
       const multiAttachRid = meta.clientRequestId?.trim();
       if (multiAttachRid) {
-        writeRefCurrent(streamClientRequestIdRef, multiAttachRid);
+        setStreamRequestId(multiAttachRid);
       }
 
       // 只有真实内容事件才把 UI 切进「流式生成中」（多路 SSE 的连接是常驻的，
@@ -751,6 +781,7 @@ export function useTeamConversationStreaming(
         writeRefCurrent(streamingRef, true);
         setActiveStreamStartedAt(Date.now());
         setActiveStreamFirstTokenLatencyMs(null);
+        setStreamRequestId(multiAttachRid ?? null);
       }
 
       streamRef.current.handleEvent(event);
@@ -764,6 +795,7 @@ export function useTeamConversationStreaming(
         setStreaming(false);
         setStoppingStream(false);
         setActiveStreamStartedAt(null);
+        setStreamRequestId(null);
         void reloadRef.current();
       }
     };
@@ -787,6 +819,7 @@ export function useTeamConversationStreaming(
     setStoppingStream,
     setActiveStreamStartedAt,
     setActiveStreamFirstTokenLatencyMs,
+    setStreamRequestId,
   ]);
 
   // ─── 子 session 流式：为 childSessions 里的每个子 session 注册 handler ──
@@ -843,7 +876,7 @@ export function useTeamConversationStreaming(
 
       const handleChildEvent = (
         event: RunEvent,
-        _meta: { rowId: number; clientRequestId?: string },
+        meta: { rowId: number; clientRequestId?: string },
       ) => {
         if (event.type === 'text_delta' && typeof event.delta === 'string') {
           // 累积流式文本到 per-child buffer
@@ -851,6 +884,7 @@ export function useTeamConversationStreaming(
           const current = buffers.get(childSessionId) ?? '';
           buffers.set(childSessionId, current + event.delta);
           const buffer = buffers.get(childSessionId) ?? '';
+          const childRequestId = meta.clientRequestId?.trim() || undefined;
 
           // 更新 childSessions：在对应子 session 的 messages 末尾
           // 追加或更新一条流式 assistant 消息
@@ -867,6 +901,7 @@ export function useTeamConversationStreaming(
                   ...lastMsg,
                   content: buffer,
                   status: 'streaming',
+                  ...(childRequestId ? { clientRequestId: childRequestId } : {}),
                 };
                 return { ...cs, messages: updatedMessages };
               }
@@ -879,6 +914,7 @@ export function useTeamConversationStreaming(
                     id: streamingMsgId,
                     role: 'assistant' as const,
                     content: buffer,
+                    ...(childRequestId ? { clientRequestId: childRequestId } : {}),
                     createdAt: Date.now(),
                     status: 'streaming',
                   } as ChatMessage,
@@ -1009,6 +1045,7 @@ export function useTeamConversationStreaming(
   };
 
   return {
+    activeStreamClientRequestId,
     startStream,
     stopStream,
     attachToSessionStream,

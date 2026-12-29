@@ -156,6 +156,8 @@ import {
 } from './TeamFusionSuperbarSummary.js';
 import {
   buildTeamSessionRoute,
+  isTeamSessionOwnedByWorkspace,
+  readTeamSessionMetadataWorkspaceId,
   resolveTeamSessionWorkspacePath,
   resolveTeamWorkspaceIdForWorkspacePath,
 } from '../../../utils/session/team-session-route.js';
@@ -227,12 +229,20 @@ export default function TeamPageV2() {
   const [searchParams, setSearchParams] = useSearchParams();
   const workspaceState = useTeamWorkspaceState(teamWorkspaceId);
   const resolvedTeamWorkspaceId = teamWorkspaceId ?? workspaceState.workspaces[0]?.id ?? null;
-  const activeWorkspaceName = workspaceState.activeWorkspace?.name.trim();
+  const listedActiveWorkspace =
+    workspaceState.workspaces.find((workspace) => workspace.id === resolvedTeamWorkspaceId) ?? null;
+  // 切换工作区时详情接口尚未返回，activeWorkspace 可能还停在旧工作区；先按当前
+  // workspaceId 从列表摘要里取同名工作区，避免文件树 / 默认会话在切换瞬间仍用旧根目录。
+  const activeWorkspaceForPage =
+    resolvedTeamWorkspaceId === null
+      ? null
+      : workspaceState.activeWorkspace?.id === resolvedTeamWorkspaceId
+        ? workspaceState.activeWorkspace
+        : listedActiveWorkspace;
+  const activeWorkspaceName = activeWorkspaceForPage?.name.trim();
   // /team 路由（未带 workspaceId）时 activeWorkspace 详情尚未加载，但工作区列表
   // 已带 name；先回退到列表里的名称，最后才退回 id，避免顶栏显示 UUID。
-  const listedWorkspaceName = workspaceState.workspaces
-    .find((workspace) => workspace.id === resolvedTeamWorkspaceId)
-    ?.name.trim();
+  const listedWorkspaceName = listedActiveWorkspace?.name.trim();
   const teamWorkspaceDisplayName =
     activeWorkspaceName && activeWorkspaceName.length > 0
       ? activeWorkspaceName
@@ -422,7 +432,8 @@ export default function TeamPageV2() {
   const teamClient = useMemo(() => createTeamClient(gatewayUrl), [gatewayUrl]);
 
   const data = useResolvedTeamRuntimeReferenceData({
-    activeWorkspace: workspaceState.activeWorkspace,
+    activeWorkspace: activeWorkspaceForPage,
+    activeWorkspaceId: resolvedTeamWorkspaceId,
     collaborationEnabled: Boolean(resolvedTeamWorkspaceId),
     teamWorkspaceId: resolvedTeamWorkspaceId,
     activeWorkspaceSnapshot: workspaceSnapshotState.snapshot,
@@ -437,6 +448,36 @@ export default function TeamPageV2() {
   const clearFocusedHandoff = useCallback(() => {
     setFocusedHandoffId(null);
   }, []);
+  // 会话 metadata 中记录的工作区 id 是精确归属（多个工作区可能共用同一个根目录）。
+  // 路由同步与侧栏切换都用它优先定位工作区，避免仅按路径落到同根的另一个工作区。
+  const sessionMetadataWorkspaceIdById = useMemo(() => {
+    const workspaceIdBySessionId = new Map<string, string>();
+    for (const session of data.sessions) {
+      const workspaceId = readTeamSessionMetadataWorkspaceId(session.metadataJson);
+      if (workspaceId) {
+        workspaceIdBySessionId.set(session.id, workspaceId);
+      }
+    }
+    return workspaceIdBySessionId;
+  }, [data.sessions]);
+  const setSelectedSharedSessionId = data.setSelectedSharedSessionId;
+  const previousResolvedWorkspaceIdRef = useRef(resolvedTeamWorkspaceId);
+  // 切换团队工作区时清掉上一工作区的会话选中态：否则 `selectedTeamId` 会继续指向
+  // 旧工作区的会话，团队的「变更 / 源代码」tab 会读取旧会话与旧仓库，与当前工作区不一致。
+  // 跨工作区选会话（pendingSelectedTeamIdRef）由各自的恢复流程接管，这里不动 pending。
+  useEffect(() => {
+    const previousWorkspaceId = previousResolvedWorkspaceIdRef.current;
+    previousResolvedWorkspaceIdRef.current = resolvedTeamWorkspaceId;
+    if (previousWorkspaceId === resolvedTeamWorkspaceId) {
+      return;
+    }
+    if (!pendingSelectedTeamIdRef.current) {
+      userSelectedTeamRef.current = false;
+    }
+    setSelectedTeamId('');
+    setFocusedHandoffId(null);
+    setSelectedSharedSessionId(null);
+  }, [resolvedTeamWorkspaceId, setSelectedSharedSessionId]);
   useTeamRouteSessionSync({
     active: pageActive,
     defaultSessionId: data.defaultSelectedTeamId,
@@ -446,6 +487,7 @@ export default function TeamPageV2() {
     searchParams,
     selectTeam: data.selectTeam,
     selectedTeamId,
+    sessionWorkspaceIds: sessionMetadataWorkspaceIdById,
     setSearchParams,
     setSelectedTeamId,
     teamWorkspaceId,
@@ -529,19 +571,99 @@ export default function TeamPageV2() {
     }
     return null;
   }, [effectiveWorkspaceGroups, selectedTeamId]);
-
-  // 文件树的 workspacePath：优先取选中会话的 workingDirectory（仅当它
-  // 属于当前工作区的 defaultWorkingRoot 子路径时），否则回退到 defaultWorkingRoot。
-  // 不能跨工作区——后端会校验路径必须在 workspaceRoot 范围内。
-  const workspaceRoot = workspaceState.activeWorkspace?.defaultWorkingRoot ?? null;
-  const fileTreeWorkspacePath = useMemo(() => {
-    if (workspaceRoot && selectedTeam?.workingDirectory) {
-      if (isPathWithinRoot(selectedTeam.workingDirectory, workspaceRoot)) {
-        return selectedTeam.workingDirectory;
+  const selectedTeamGroupWorkspacePath = useMemo(() => {
+    if (!selectedTeamId) return null;
+    for (const group of effectiveWorkspaceGroups) {
+      if (group.sessions.some((session) => session.id === selectedTeamId)) {
+        return group.workspacePath ?? null;
       }
     }
+    return null;
+  }, [effectiveWorkspaceGroups, selectedTeamId]);
+  const selectedSessionRecord = useMemo(
+    () =>
+      selectedTeamId
+        ? (data.sessions.find((session) => session.id === selectedTeamId) ?? null)
+        : null,
+    [data.sessions, selectedTeamId],
+  );
+  const selectedSessionWorkspacePath =
+    selectedSessionRecord?.workspacePath ??
+    selectedTeam?.workingDirectory ??
+    selectedTeamGroupWorkspacePath ??
+    null;
+  /**
+   * 选中会话是否属于当前团队工作区。
+   *
+   * 团队页侧栏展示所有工作区的会话，而全局会话列表里也可能残留切换工作区前的
+   * 选中态；如果不校验归属，文件树会用新工作区根目录、git/变更 tab 却仍指向旧
+   * 工作区会话与仓库。元数据带 `teamWorkspaceId` 时以它为准（嵌套根目录也精确）。
+   */
+  const selectedTeamOwnsActiveWorkspace = useMemo(() => {
+    if (!selectedTeamId || !resolvedTeamWorkspaceId) {
+      return true;
+    }
+    // 共享会话没有本地团队工作区归属（变更 tab 走共享端点与 share.workspacePath），
+    // 不能因为它的远端路径不在当前本地工作区根下就被当成「跨工作区残留」清掉。
+    if (selectedTeam?.isSharedSession) {
+      return true;
+    }
+    const metadataWorkspaceId = readTeamSessionMetadataWorkspaceId(
+      selectedSessionRecord?.metadataJson,
+    );
+    if (!metadataWorkspaceId && !selectedSessionWorkspacePath && !selectedTeamGroupWorkspacePath) {
+      return true;
+    }
+    return isTeamSessionOwnedByWorkspace({
+      metadataJson: selectedSessionRecord?.metadataJson,
+      workspacePath: selectedSessionWorkspacePath,
+      teamWorkspaceId: resolvedTeamWorkspaceId,
+      workspaces: workspaceState.workspaces,
+    });
+  }, [
+    resolvedTeamWorkspaceId,
+    selectedSessionRecord?.metadataJson,
+    selectedSessionWorkspacePath,
+    selectedTeam?.isSharedSession,
+    selectedTeamGroupWorkspacePath,
+    selectedTeamId,
+    workspaceState.workspaces,
+  ]);
+
+  // 文件树的 workspacePath：优先取选中会话的 workingDirectory（仅当它属于当前
+  // 工作区且落在 defaultWorkingRoot 子路径内），否则回退到 defaultWorkingRoot。
+  // 不能跨工作区——后端会校验路径必须在 workspaceRoot 范围内。
+  const workspaceRoot = activeWorkspaceForPage?.defaultWorkingRoot ?? null;
+  const fileTreeWorkspacePath = useMemo(() => {
+    if (
+      workspaceRoot &&
+      selectedTeamOwnsActiveWorkspace &&
+      selectedTeam?.workingDirectory &&
+      isPathWithinRoot(selectedTeam.workingDirectory, workspaceRoot)
+    ) {
+      return selectedTeam.workingDirectory;
+    }
     return workspaceRoot;
-  }, [selectedTeam?.workingDirectory, workspaceRoot]);
+  }, [selectedTeam?.workingDirectory, selectedTeamOwnsActiveWorkspace, workspaceRoot]);
+
+  // 归属校验：若选中会话明确属于其他工作区（或已不在任何工作区根目录内），
+  // 立即清掉选中态，让路由同步重新落到当前工作区的默认会话（没有则停留在欢迎页）。
+  useEffect(() => {
+    if (!selectedTeamId || !resolvedTeamWorkspaceId || selectedTeamOwnsActiveWorkspace) {
+      return;
+    }
+    if (!pendingSelectedTeamIdRef.current) {
+      userSelectedTeamRef.current = false;
+    }
+    setSelectedTeamId('');
+    setSelectedSharedSessionId(null);
+    setFocusedHandoffId(null);
+  }, [
+    resolvedTeamWorkspaceId,
+    selectedTeamId,
+    selectedTeamOwnsActiveWorkspace,
+    setSelectedSharedSessionId,
+  ]);
 
   useEffect(() => {
     if (selectedTeam || !selectedTeamId) {
@@ -613,19 +735,16 @@ export default function TeamPageV2() {
         isSharedSession: isSelectedSharedSession,
         sharedPermission: selectedSharedSession?.share.permission ?? null,
         sharedWorkspacePath: selectedSharedSession?.share.workspacePath ?? null,
-        sessionWorkspacePath:
-          data.sessions.find((session) => session.id === selectedTeamId)?.workspacePath ??
-          selectedTeam?.workingDirectory ??
-          null,
+        sessionWorkspacePath: selectedTeamOwnsActiveWorkspace ? selectedSessionWorkspacePath : null,
         fallbackWorkspacePath: fileTreeWorkspacePath,
       }),
     [
-      data.sessions,
       fileTreeWorkspacePath,
       isSelectedSharedSession,
+      selectedSessionWorkspacePath,
       selectedSharedSession?.share.permission,
       selectedSharedSession?.share.workspacePath,
-      selectedTeam?.workingDirectory,
+      selectedTeamOwnsActiveWorkspace,
       selectedTeamId,
     ],
   );
@@ -789,14 +908,20 @@ export default function TeamPageV2() {
       // 自动切换 URL 到那个工作区，让 activeWorkspace / snapshot / 文件树
       // 全部跟随切换。跨工作区切换时先清空 selectedTeamId，避免新工作区
       // 数据加载完成前用旧工作区的 sessionId 去加载对话内容。
+      const metadataWorkspaceId = sessionMetadataWorkspaceIdById.get(teamId);
+      const metadataWorkspaceExists =
+        metadataWorkspaceId !== undefined &&
+        workspaceState.workspaces.some((workspace) => workspace.id === metadataWorkspaceId);
       const sessionWorkspaceId =
+        (metadataWorkspaceExists ? metadataWorkspaceId : undefined) ??
         resolveTeamWorkspaceIdForWorkspacePath({
           workspacePath: resolveTeamSessionWorkspacePath({
             groups: data.workspaceGroups,
             sessionId: teamId,
           }),
           workspaces: workspaceState.workspaces,
-        }) ?? resolvedTeamWorkspaceId;
+        }) ??
+        resolvedTeamWorkspaceId;
       let isCrossWorkspaceNavigation = false;
       if (sessionWorkspaceId && sessionWorkspaceId !== resolvedTeamWorkspaceId) {
         navigate(buildTeamSessionRoute(sessionWorkspaceId, teamId));
@@ -826,6 +951,7 @@ export default function TeamPageV2() {
       navigate,
       resolvedTeamWorkspaceId,
       searchParams,
+      sessionMetadataWorkspaceIdById,
       setSearchParams,
       teamWorkspaceId,
       workspaceState.workspaces,
@@ -1209,7 +1335,7 @@ export default function TeamPageV2() {
   // 文件目录点击 → 编辑器浮层。文件状态 / 浮层开关 / pane / 预览地址的接线已收敛到
   // useTeamEditorOverlay。viewState 显式注入：本组件自己渲染
   // <TeamSessionViewStateProvider>，组件体不在该 Provider 内，读不到 context。
-  const editorWorkspacePath = workspaceState.activeWorkspace?.defaultWorkingRoot ?? null;
+  const editorWorkspacePath = workspaceRoot;
   const editorOverlay = useTeamEditorOverlay({
     workspacePath: editorWorkspacePath,
     isMobile,

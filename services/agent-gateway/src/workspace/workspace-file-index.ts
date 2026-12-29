@@ -124,9 +124,9 @@ function clampMaxEntries(maxEntries: number | undefined): number {
  * - `files.length === maxEntries` 后不再收集，若仍能发现下一个文件则
  *   `truncated: true`。
  *
- * 默认的 `shouldIgnore` 只认**安全策略**（`shouldProtect`：内置敏感模式 + `.agentignore`
- * + 全局 + runtime），**不看 `.gitignore`**——后者只表达「不进版本库」，不决定
- * 工作台里的可见性。
+ * 默认的 `shouldIgnore` 只认**内置敏感模式**（`shouldProtectForRead`），**不看
+ * `.gitignore`**，也**不应用 `.agentignore` / 全局 / runtime 排除策略**——前者只表达
+ * 「不进版本库」，后者只约束写入，均不决定工作台里的读取 / 展示可见性。
  */
 export async function collectWorkspaceFileIndex(
   input: CollectWorkspaceFileIndexInput,
@@ -134,7 +134,7 @@ export async function collectWorkspaceFileIndex(
   const { rootPath } = input;
   const maxEntries = clampMaxEntries(input.maxEntries);
   const shouldIgnore =
-    input.shouldIgnore ?? ((path: string) => defaultIgnoreManager.shouldProtect(path));
+    input.shouldIgnore ?? ((path: string) => defaultIgnoreManager.shouldProtectForRead(path));
   const files: string[] = [];
   let visited = 0;
 
@@ -418,7 +418,7 @@ async function buildWorkspaceFileIndex(
   const ignoreManager = await getWorkspaceIgnoreManager(input.ignoreRoot ?? rootPath);
   const collected = await collectWorkspaceFileIndex({
     rootPath,
-    shouldIgnore: (absolutePath) => ignoreManager.shouldProtect(absolutePath),
+    shouldIgnore: (absolutePath) => ignoreManager.shouldProtectForRead(absolutePath),
   });
   const { files, directories } = buildWorkspaceFileIndexEntries(collected.files);
   const previous = fileIndexCache.get(cacheKey);
@@ -681,6 +681,66 @@ export function invalidateWorkspaceFileIndex(targetPath?: string): void {
   // 写盘之后立刻排一次后台重建（防抖 + 最小间隔），让用户下一次 `@` 直接命中新索引。
   for (const rootPath of invalidatedRoots) {
     scheduleBackgroundWorkspaceFileIndexBuild({ rootPath });
+  }
+}
+
+/**
+ * 对 `targetPath` 命中的根目录做「保留基线的重新校验」：不删除缓存条目、
+ * **不立刻推进版本**，只把缓存标为过期并排后台重建；重建后由 `hasSameFileList`
+ * 判定文件清单是否真的变化，只有变了才推进版本。
+ *
+ * 为什么需要它：`bash` / `interactive_bash` / `run_bash_in_background` 这类工具
+ * 可能写盘也可能只是 `ls` / `sed -n` / `grep` / `python -c` 等只读查询，无法
+ * 静态区分。若像写文件工具那样直接 `invalidateWorkspaceFileIndex`（删缓存 +
+ * 立即 bump 版本），Agent 每跑一条只读命令都会让 `/workspace/files/index-version`
+ * 前进一次，前端浏览器预览跟着整页 reload——表现为「每隔几秒闪一下」。
+ *
+ * 代价：shell 命令真正修改文件内容但未改变文件清单时不会推进预览版本（预览
+ * 需要手动刷新或等下一次显式写工具触发）；对只读命令占绝大多数的 Agent 会话，
+ * 这个取舍换来预览不再被误触发。
+ */
+export function revalidateWorkspaceFileIndex(targetPath?: string): void {
+  const markStaleAndSchedule = (key: string, rootPath: string): void => {
+    const cached = fileIndexCache.get(key);
+    if (cached !== undefined) {
+      fileIndexCache.set(key, { ...cached, builtAt: 0 });
+    }
+    scheduleBackgroundWorkspaceFileIndexBuild({ rootPath });
+  };
+
+  if (targetPath === undefined) {
+    for (const [key, cached] of [...fileIndexCache.entries()]) {
+      markStaleAndSchedule(key, cached.rootPath);
+    }
+    for (const key of inFlightIndexBuilds.keys()) {
+      bumpInvalidationEpoch(key);
+    }
+    return;
+  }
+
+  const normalizedTarget = normalizeCachePath(targetPath);
+  const affectedRoots = new Map<string, string>();
+  for (const [key, cached] of fileIndexCache) {
+    const normalizedKey = normalizeCachePath(key);
+    if (
+      isSamePathOrAncestor(normalizedKey, normalizedTarget) ||
+      isSamePathOrAncestor(normalizedTarget, normalizedKey)
+    ) {
+      affectedRoots.set(key, cached.rootPath);
+    }
+  }
+  for (const [key, rootPath] of affectedRoots) {
+    markStaleAndSchedule(key, rootPath);
+  }
+  // 正在构建中的目录结果可能漏掉刚刚的写盘，标成不可信（builtAt=0），等它结束
+  // 后下一次读取会再排一轮重建；不在这里提前推进版本。
+  for (const key of inFlightIndexBuilds.keys()) {
+    if (
+      isSamePathOrAncestor(key, normalizedTarget) ||
+      isSamePathOrAncestor(normalizedTarget, key)
+    ) {
+      bumpInvalidationEpoch(key);
+    }
   }
 }
 

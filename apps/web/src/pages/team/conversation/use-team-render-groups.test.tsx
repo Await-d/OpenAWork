@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, renderHook } from '@testing-library/react';
+import { cleanup, render, renderHook } from '@testing-library/react';
 import {
   createAssistantTraceContent,
   type ChatMessage,
@@ -122,6 +122,55 @@ describe('useTeamRenderGroups', () => {
     expect(streamingEntry?.identityOverride?.displayName).toBe('执行层');
   });
 
+  it('主对话流式期间按请求 id 判定历史消息 turnActive，不展开其它历史回合的过程段', () => {
+    const historyMessage: ChatMessage = {
+      id: 'history-turn',
+      role: 'assistant',
+      clientRequestId: 'req-old',
+      content: '',
+      parts: [
+        { id: 'r1', type: 'reasoning', text: '旧回合的思考' },
+        {
+          id: 't1',
+          type: 'tool',
+          toolCallId: 'old-tool',
+          toolName: 'bash',
+          input: {},
+          output: '旧回合输出',
+          status: 'completed',
+        },
+      ],
+    };
+    const { result, rerender } = renderGroups({
+      messages: [historyMessage],
+      roleLayer: 'pm1',
+      visibleStreaming: true,
+      activeStreamClientRequestId: 'req-new',
+      streamBuffer: '新回合输出',
+      streamingSegments: [],
+      buildEntryActions: () => [],
+    });
+    const oldEntry = requireMessageGroup(result.current[0]).entries[0];
+    expect(oldEntry).toBeTruthy();
+    const oldRender = render(<>{oldEntry?.renderContent(oldEntry.message)}</>);
+    expect(oldRender.container.querySelector('.execution-trace-body')).toBeNull();
+    oldRender.unmount();
+
+    rerender({
+      messages: [historyMessage],
+      roleLayer: 'pm1',
+      visibleStreaming: true,
+      activeStreamClientRequestId: 'req-old',
+      streamBuffer: '旧回合续跑输出',
+      streamingSegments: [],
+      buildEntryActions: () => [],
+    });
+    const currentEntry = requireMessageGroup(result.current[0]).entries[0];
+    expect(currentEntry).toBeTruthy();
+    const currentRender = render(<>{currentEntry?.renderContent(currentEntry.message)}</>);
+    expect(currentRender.container.querySelector('.execution-trace-body')).not.toBeNull();
+  });
+
   it('恢复态 assistant trace 中存在待审批工具调用时，renderContent 可正常构造', () => {
     const renderMarker: ResolveInlinePermissionActionsFn = vi.fn(() => ({
       items: [
@@ -194,6 +243,65 @@ describe('useTeamRenderGroups', () => {
     const tailEntries = requireMessageGroup(result.current[1]).entries;
     expect(tailEntries).toHaveLength(3);
     expect(tailEntries[2]?.message.content).toBe('流式 AB');
+  });
+
+  it('流式占位始终在消息流最末尾，晚于历史消息的叠加层群组也不落到它下方', () => {
+    const { result } = renderGroups({
+      messages: [
+        { id: 'u1', role: 'user', content: '开始', createdAt: 1_000 },
+        { id: 'a1', role: 'assistant', agentId: 'executor', content: '已有回复', createdAt: 2_000 },
+      ],
+      roleLayer: 'executor',
+      visibleStreaming: true,
+      streamBuffer: '流式内容',
+      streamingSegments: [],
+      dispatchAnchors: [
+        {
+          kind: 'dispatch-card',
+          key: 'dispatch:d1',
+          createdAt: 3_000,
+          dispatchId: 'd1',
+          itemCount: 2,
+        },
+      ],
+      buildEntryActions: () => [],
+    });
+
+    expect(result.current.map((group) => group.key)).toEqual([
+      'u1',
+      'a1',
+      'dispatch:d1',
+      TEAM_STREAMING_MESSAGE_ID,
+    ]);
+    expect(result.current.at(-1)?.key).toBe(TEAM_STREAMING_MESSAGE_ID);
+  });
+
+  it('实时流式消息与同层历史消息合并进同一分组，不再在下方另起一个分组', () => {
+    const { result } = renderGroups({
+      messages: [
+        { id: 'u1', role: 'user', content: '开始', createdAt: 1_000 },
+        {
+          id: 'a1',
+          role: 'assistant',
+          agentId: 'hephaestus',
+          content: '已有回复',
+          createdAt: 2_000,
+        },
+      ],
+      roleLayer: 'executor',
+      visibleStreaming: true,
+      streamBuffer: '流式内容',
+      streamingSegments: [],
+      buildEntryActions: () => [],
+    });
+
+    expect(result.current).toHaveLength(2);
+    const assistantGroup = requireMessageGroup(result.current[1]);
+    expect(assistantGroup.entries.map((entry) => entry.message.id)).toEqual([
+      'a1',
+      TEAM_STREAMING_MESSAGE_ID,
+    ]);
+    expect(result.current.at(-1)?.key).toBe('a1');
   });
 
   it('流式结束后移除占位 entry，尾部组回到历史内容', () => {

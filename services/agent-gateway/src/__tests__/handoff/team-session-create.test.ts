@@ -157,6 +157,28 @@ describe('findOrCreateTeamRoleSession', () => {
         [reused.sessionId],
       )?.messages_json,
     ).toBe('[]');
+    dbModule.sqliteRun(
+      `INSERT INTO handoff_records (
+         id, user_id, from_session_id, from_role_layer, to_role_layer, to_session_id, payload_json, state, completed_at
+       ) VALUES ('history-reused', ?, ?, 'pm2', 'executor', ?, ?, 'completed', datetime('now'))`,
+      [
+        USER_ID,
+        root.sessionId,
+        reused.sessionId,
+        JSON.stringify({ taskProfile: { kind: 'build', surface: 'ui' } }),
+      ],
+    );
+    const reusedAgain = teamSessionCreate.findOrCreateTeamRoleSession({
+      userId: USER_ID,
+      roleLayer: 'executor',
+      teamParentSessionId: root.sessionId,
+      personaKey: 'executor:another-new-slot',
+      displayName: '另一个新角色',
+      taskProfile: { kind: 'fix', surface: 'ui' },
+    });
+    expect(readSessionMetadata(reusedAgain.sessionId)).toMatchObject({
+      teamRoleInstance: { personaKey: 'executor:role-0' },
+    });
   });
 
   it('画像类型不匹配时创建空白对话且不增加角色身份数', () => {

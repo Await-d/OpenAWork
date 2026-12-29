@@ -21,6 +21,7 @@ import {
   mergeSessionMetadataForUpdate,
   parseSessionMetadataJson,
 } from '../../session/session-workspace-metadata.js';
+import { resolveSessionWorkspaceResolution } from '../../session/session-workspace-resolution.js';
 
 interface SessionRow {
   id: string;
@@ -34,6 +35,8 @@ export interface TeamInitSessionContext {
   userId: string;
   roleLayer: string | null;
   workingDirectory: string | null;
+  /** 工作区绑定 SSH 远端主机（team init 本地 fs 扫描必须跳过，避免误读本机同名路径）。 */
+  workspaceRemote: boolean;
   teamWorkspaceId: string | null;
   teamInit: TeamInitState | null;
   taskGoal?: string | null;
@@ -57,12 +60,18 @@ export function loadTeamInitSessionContext(
     typeof metadata['workingDirectory'] === 'string' ? metadata['workingDirectory'] : null;
   const teamWorkspaceId =
     typeof metadata['teamWorkspaceId'] === 'string' ? metadata['teamWorkspaceId'] : null;
+  const workspaceResolution = resolveSessionWorkspaceResolution({
+    metadataJson: row.metadata_json ?? '{}',
+    sessionId: row.id,
+    userId: row.user_id,
+  });
 
   return {
     sessionId: row.id,
     userId: row.user_id,
     roleLayer: row.role_layer,
     workingDirectory,
+    workspaceRemote: workspaceResolution?.remote === true,
     teamWorkspaceId,
     teamInit,
   };

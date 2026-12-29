@@ -183,6 +183,8 @@ export interface TeamRuntimeReferenceViewData {
 
 export interface TeamRuntimeReferenceDataOptions {
   activeWorkspace?: TeamWorkspaceDetail | null;
+  /** 当前路由选中的团队工作区 id；详情尚未加载时仍能约束默认会话归属。 */
+  activeWorkspaceId?: string | null;
   collaborationEnabled?: boolean;
   teamWorkspaceId?: string | null;
   activeWorkspaceSnapshot?: TeamWorkspaceSnapshot | null;

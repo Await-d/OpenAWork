@@ -230,9 +230,16 @@ describe('agentdocs-orchestrator 任务方案合同', () => {
     expect(planTemplate.TASKS_SYSTEM_INSTRUCTION).toContain('**验收**');
     expect(planTemplate.TASKS_SYSTEM_INSTRUCTION).toContain('**依赖**');
     expect(planTemplate.TASKS_SYSTEM_INSTRUCTION).toContain('**验证**');
+    expect(planTemplate.TASKS_SYSTEM_INSTRUCTION).toContain('纯文档任务');
+    expect(planTemplate.TASKS_SYSTEM_INSTRUCTION).toContain('不要求运行测试');
     expect(planTemplate.TASKS_SYSTEM_INSTRUCTION).toContain('共享文件');
     expect(planTemplate.TASKS_SYSTEM_INSTRUCTION).toContain('收口任务');
     expect(planTemplate.TASKS_SYSTEM_INSTRUCTION).toContain('集成收口');
+    // 小改动过度拆分防护：任务数按改动面收敛，禁止按文件/测试/文档/QA 拆成多层。
+    expect(planTemplate.TASKS_SYSTEM_INSTRUCTION).toContain('小改动');
+    expect(planTemplate.TASKS_SYSTEM_INSTRUCTION).toContain('1–3 个');
+    expect(planTemplate.PLAN_SYSTEM_INSTRUCTION).toContain('小改动');
+    expect(planTemplate.TASKS_TEMPLATE).toContain('小改动收敛');
     // 模板示例本身必须通过当前任务校验（含并行度/结构/共享文件规则），避免教模型输出违规样例。
     expect(planningValidation.validateTasksOutput(planTemplate.TASKS_TEMPLATE)).toEqual({
       ok: true,

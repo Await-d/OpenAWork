@@ -6,7 +6,10 @@ import { resolveSessionRuntimePolicy } from '../session/session-runtime-policy.j
 import { isTerminatedChildSession } from '../session/child-session-terminal-guard.js';
 import { parseSessionMetadataJson } from '../session/session-workspace-metadata.js';
 import { isBotSessionMetadata } from '../tools/bot-tools.js';
-import { resolveSessionWorkspacePath } from '../session/session-workspace-resolution.js';
+import {
+  resolveSessionWorkspacePath,
+  resolveSessionWorkspaceResolution,
+} from '../session/session-workspace-resolution.js';
 import { resolveFrozenWorkspaceContext } from '../session/workspace-context-snapshot.js';
 import { resolveFrozenTeamInstructionStack } from '../session/team-instruction-snapshot.js';
 import {
@@ -363,9 +366,11 @@ async function continueFromApprovedToolResult(input: {
   // 现统一经 `resolveStreamInteractionModes` 解析（`stream.ts:1039` 同源），来源会话归零
   // 语义由该函数内部的 `isSourceManagedSessionMetadata` 分支保证，无需在此重复判定。
   // 一次解析同时取 dialogueMode 与 yoloMode，避免两处独立投影漂移。
-  const interactionModes = resolveStreamInteractionModes({
+  const interactionModes = await resolveStreamInteractionModes({
     metadataJson: sessionContext.metadataJson,
     requestData,
+    userId: input.userId,
+    sessionId: input.sessionId,
   });
   const effectiveDialogueMode = interactionModes.dialogueMode;
   const runtimePolicy = resolveSessionRuntimePolicy(sessionMeta);
@@ -470,7 +475,6 @@ async function continueFromApprovedToolResult(input: {
       sessionMeta,
       roleLayer: roleLayerForTools,
       runtimePolicy,
-      dialogueMode: effectiveDialogueMode,
       baseTools,
       dynamicToolDefs,
       deferToolLoading: route.deferToolLoading === true || sessionMeta['deferToolLoading'] === true,
@@ -492,11 +496,12 @@ async function continueFromApprovedToolResult(input: {
     typeof sessionMeta['teamWorkspaceId'] === 'string' ? sessionMeta['teamWorkspaceId'] : null;
   // 递归解析 workingDirectory：子 session 可能没有直接设置 workingDirectory，
   // 需要通过 DB 列 team_parent_session_id 向上查找父 session 链。
-  const workingDirectoryForStack = resolveSessionWorkspacePath({
+  const workspaceResolutionForStack = resolveSessionWorkspaceResolution({
     metadataJson: sessionContext.metadataJson,
     sessionId: input.sessionId,
     userId: input.userId,
   });
+  const workingDirectoryForStack = workspaceResolutionForStack?.path ?? null;
   const roleLayerForStack = roleLayerForTools;
   // 与正常轮共用同一份会话级冻结：这一段进 stable system 前缀，而它读的
   // `.agentdocs/*` / `user_memory_md` / workspace knowledge 在会话内会被改动。
@@ -511,6 +516,7 @@ async function continueFromApprovedToolResult(input: {
       buildTeamInstructionStack({
         userId: input.userId,
         workspaceRoot: workingDirectoryForStack,
+        workspaceRemote: workspaceResolutionForStack?.remote === true,
         teamWorkspaceId: teamWorkspaceIdForStack,
         roleLayer: roleLayerForStack,
       }).then((result) => result.stableBlock),

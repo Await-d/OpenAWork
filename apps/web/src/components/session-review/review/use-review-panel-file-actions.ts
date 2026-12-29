@@ -58,6 +58,7 @@ export type ReviewPanelReviewFileChange = (
     filePath: string;
     forceConflicts?: boolean;
     requestId: string;
+    sourceSessionId?: string;
   },
 ) => Promise<unknown>;
 
@@ -245,11 +246,14 @@ export function useReviewPanelFileActions({
               submitSessionId,
               submitInput,
             ));
+        const sourceSessionId =
+          target.sessionId && target.sessionId !== sessionId ? target.sessionId : undefined;
         await submit(token, sessionId, {
           decision,
           filePath: target.filePath,
           requestId: target.requestId,
           ...(forceConflicts ? { forceConflicts: true } : {}),
+          ...(sourceSessionId ? { sourceSessionId } : {}),
         });
         return { ok: true } as MutationOutcome;
       },

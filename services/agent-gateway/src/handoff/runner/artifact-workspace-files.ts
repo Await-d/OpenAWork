@@ -32,9 +32,40 @@ const PHASE_FILE_NAMES: Readonly<Record<string, string>> = {
   review: 'review.md',
 };
 
-export function resolveTeamArtifactFileName(phase: string | null | undefined): string | null {
+/**
+ * 把任务编号收敛成安全文件名片段：只保留字母数字 / `_` / `-`，防止任务编号里的
+ * `/`、`..` 等字符改变目标路径或逃出 `.agentdocs`。
+ */
+function sanitizeTaskIdForFileName(taskId: string | null | undefined): string | null {
+  if (typeof taskId !== 'string') return null;
+  const cleaned = taskId
+    .trim()
+    .replace(/[^A-Za-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64);
+  return cleaned.length > 0 ? cleaned : null;
+}
+
+/**
+ * 解析产物落盘文件名。
+ *
+ * `review_report` 由 PM2 架构评审与各任务 reviewer 共用 phase：不传 `taskId` 时
+ * 使用聚合文件名 `review-report.md`；传入 `taskId` 时写成
+ * `review-report-<taskId>.md`，避免并行 reviewer 互相覆盖（也避免覆盖 PM2 的
+ * 架构评审报告）。
+ */
+export function resolveTeamArtifactFileName(
+  phase: string | null | undefined,
+  options: { taskId?: string | null } = {},
+): string | null {
   if (!phase) {
     return null;
+  }
+  if (phase === 'review_report') {
+    const safeTaskId = sanitizeTaskIdForFileName(options.taskId);
+    if (safeTaskId) {
+      return `review-report-${safeTaskId}.md`;
+    }
   }
   return PHASE_FILE_NAMES[phase] ?? null;
 }
@@ -52,6 +83,8 @@ export interface WriteTeamArtifactFileInput {
   sessionId: string;
   phase: string | null | undefined;
   content: string;
+  /** 任务编号：`review_report` 按任务分文件（`review-report-<taskId>.md`），避免并行覆盖。 */
+  taskId?: string | null;
   /** true：目标文件已存在时跳过（历史补写用，避免覆盖用户手改的文档）。 */
   onlyIfMissing?: boolean;
 }
@@ -74,7 +107,7 @@ function readLstatOrNull(path: string): ReturnType<typeof lstatSync> | null {
 }
 
 export function writeTeamArtifactWorkspaceFile(input: WriteTeamArtifactFileInput): string | null {
-  const fileName = resolveTeamArtifactFileName(input.phase);
+  const fileName = resolveTeamArtifactFileName(input.phase, { taskId: input.taskId });
   if (!fileName) {
     return null;
   }
@@ -173,6 +206,14 @@ export function writeTeamArtifactWorkspaceFile(input: WriteTeamArtifactFileInput
   return filePath;
 }
 
+/** 从 reviewer 产物标题 `review-report:<taskId>` 还原任务编号（架构评审标题为 Architecture Review）。 */
+function readReviewTaskIdFromArtifactTitle(title: string | null): string | null {
+  if (typeof title !== 'string') return null;
+  const match = /^review-report\s*[:：]\s*(.+)$/i.exec(title.trim());
+  const taskId = match?.[1]?.trim() ?? '';
+  return taskId.length > 0 ? taskId : null;
+}
+
 /** 单次启动补写上限：防止大库启动时在 listen 之前同步遍历 / 写入过多历史产物。 */
 export const TEAM_ARTIFACT_BACKFILL_DEFAULT_LIMIT = 2000;
 
@@ -184,7 +225,8 @@ export interface BackfillTeamArtifactOptions {
 /**
  * 网关启动时给历史产物补写 `.agentdocs/*.md`。
  *
- * 每个 (session, phase) 只取最新一条；`onlyIfMissing` 保证用户手改过的文件不被覆盖。
+ * 每个 (session, phase) 只取最新一条（`review_report` 按标题区分任务，保留每任务最新一条）；
+ * `onlyIfMissing` 保证用户手改过的文件不被覆盖。
  * 有界：用窗口函数在 SQL 内去重并 LIMIT，避免大库把所有产物正文读进内存。
  * 只补已存在的工作区目录，避免为已删除的工作区重新创建目录。
  * 任何异常都吞掉，只记日志 —— 补写失败不能阻塞网关启动。
@@ -205,17 +247,24 @@ export function backfillTeamArtifactWorkspaceFiles(options: BackfillTeamArtifact
     const rows = sqliteAll<{
       session_id: string;
       phase: string | null;
+      title: string | null;
       content: string;
     }>(
-      `SELECT session_id, phase, content, created_at, id
+      `SELECT session_id, phase, title, content, created_at, id
          FROM (
            SELECT session_id,
                   phase,
+                  title,
                   content,
                   created_at,
                   id,
                   ROW_NUMBER() OVER (
-                    PARTITION BY session_id, phase
+                    PARTITION BY session_id,
+                                 phase,
+                                 CASE
+                                   WHEN phase = 'review_report' THEN COALESCE(title, '')
+                                   ELSE ''
+                                 END
                     ORDER BY datetime(created_at) DESC, id DESC
                   ) AS rn
              FROM artifacts
@@ -237,7 +286,9 @@ export function backfillTeamArtifactWorkspaceFiles(options: BackfillTeamArtifact
       }
       scanned += 1;
       const workspaceRoot = resolveLocalWorkspaceRoot(row.session_id);
-      const fileName = resolveTeamArtifactFileName(phase);
+      const reviewTaskId =
+        phase === 'review_report' ? readReviewTaskIdFromArtifactTitle(row.title) : null;
+      const fileName = resolveTeamArtifactFileName(phase, { taskId: reviewTaskId });
       if (!workspaceRoot || !fileName || !existsSync(workspaceRoot)) {
         continue;
       }
@@ -248,6 +299,7 @@ export function backfillTeamArtifactWorkspaceFiles(options: BackfillTeamArtifact
       writeTeamArtifactWorkspaceFile({
         sessionId: row.session_id,
         phase,
+        taskId: reviewTaskId,
         content: row.content,
         onlyIfMissing: true,
       });

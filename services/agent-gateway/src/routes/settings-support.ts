@@ -46,7 +46,10 @@ interface UserSettingRow {
 }
 
 const AUDIT_PAYLOAD_MAX_STRING_LENGTH = 1000;
-const AUDIT_PAYLOAD_MAX_DEPTH = 4;
+// 深度 4 会把 submit_execution_result 的 `checklist[].verificationRefs[]` 对象整层
+// 替换成 `[Max depth reached]`，排障包里看不到模型提交的 read / terminal 凭证，
+// 无法区分「模型没给」还是「服务端核验失败」。留到 6 覆盖该层对象及其字段。
+const AUDIT_PAYLOAD_MAX_DEPTH = 6;
 const AUDIT_PAYLOAD_MAX_ARRAY_ITEMS = 20;
 const REDACTED_VALUE = '[REDACTED]';
 const TRUNCATED_SUFFIX = '…[truncated]';

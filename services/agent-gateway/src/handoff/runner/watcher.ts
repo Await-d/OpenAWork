@@ -393,6 +393,15 @@ export class HandoffWatcher {
               if (typeof parentMeta['workingDirectory'] === 'string') {
                 inherited['workingDirectory'] = parentMeta['workingDirectory'];
               }
+              // SSH 绑定必须随 workingDirectory 一起继承：子会话若只继承远端路径而
+              // 丢失 sshConnectionId，resolveSessionWorkspaceResolution 会把远端路径
+              // 误判成本机工作区（团队 artifact 落盘 / 任务图 / converge 会读写错主机）。
+              if (
+                typeof parentMeta['sshConnectionId'] === 'string' &&
+                parentMeta['sshConnectionId'].trim().length > 0
+              ) {
+                inherited['sshConnectionId'] = parentMeta['sshConnectionId'];
+              }
               // 继承权限档位：team 成员在后台运行，无法与用户交互审批。
               // permissionMode 是规范键，仅在父会话确实表达过档位时才继承（已写规范键，
               // 或历史布尔 yoloMode === true）——auto-edit 父会话的子会话不得降级为 ask；
@@ -955,31 +964,30 @@ export class HandoffWatcher {
                   clientRequestId: `handoff:${input.handoff.id}:auto-chain-pm2`,
                 });
 
-                // 如果 PM1 是质量反馈退回的重新规划，也向 reception session 写消息
-                // 让用户在接待层对话流中看到"已修正并重新提交"的反馈。
-                const isQualityFeedback = originalPayload?.['isQualityFeedback'] === true;
-                if (isQualityFeedback) {
-                  const receptionSessionId = sqliteGet<{ from_session_id: string }>(
-                    `SELECT from_session_id FROM handoff_records
-                     WHERE to_role_layer = 'pm1' AND to_session_id = ?
-                     ORDER BY created_at DESC LIMIT 1`,
-                    [input.toSessionId],
-                  )?.from_session_id;
-                  if (receptionSessionId) {
-                    appendSessionMessageV2({
-                      sessionId: receptionSessionId,
-                      userId: input.handoff.userId,
-                      role: 'assistant',
-                      agentId: 'interaction-agent',
-                      content: [
-                        {
-                          type: 'text',
-                          text: '✅ 已根据反馈更新方案，接下来会重新整理任务并继续执行。',
-                        },
-                      ],
-                      clientRequestId: `handoff:${input.handoff.id}:replan-submitted`,
-                    });
-                  }
+                // 向 reception 主会话写进度消息：下游规划全部在子会话里跑，主对话
+                // 此前只在失败 / 退回时才有反馈，正常完成规划到 PM2 派发期间用户会
+                // 以为卡住。质量反馈退回的重新规划沿用原有文案与幂等键。
+                const receptionSessionId =
+                  input.handoff.fromRoleLayer === 'reception' ? input.handoff.fromSessionId : null;
+                if (receptionSessionId) {
+                  const isQualityFeedback = originalPayload?.['isQualityFeedback'] === true;
+                  appendSessionMessageV2({
+                    sessionId: receptionSessionId,
+                    userId: input.handoff.userId,
+                    role: 'assistant',
+                    agentId: 'interaction-agent',
+                    content: [
+                      {
+                        type: 'text',
+                        text: isQualityFeedback
+                          ? '✅ 已根据反馈更新方案，接下来会重新整理任务并继续执行。'
+                          : '📋 方案和任务清单已整理完成，已转交 PM2 管控层安排执行。',
+                      },
+                    ],
+                    clientRequestId: isQualityFeedback
+                      ? `handoff:${input.handoff.id}:replan-submitted`
+                      : `handoff:${input.handoff.id}:auto-chain-pm2-reception`,
+                  });
                 }
               } catch (msgErr) {
                 logGatewayWarn(

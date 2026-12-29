@@ -7,7 +7,7 @@ import {
   validateParsedTasks,
   type ParsedTaskLine,
 } from './dispatch-package.js';
-import { findSharedWorkspacePaths } from './shared-workspace-files.js';
+import { findGlobalSharedWorkspacePaths } from './shared-workspace-files.js';
 
 export interface ValidationRule {
   name: string;
@@ -332,7 +332,7 @@ function findSharedFileTaskOffenders(
 ): Array<{ taskId: string; shared: string[] }> {
   const sharedByTaskId = new Map<string, string[]>();
   for (const task of tasks) {
-    const shared = findSharedWorkspacePaths(taskValidationPaths(task));
+    const shared = findGlobalSharedWorkspacePaths(taskValidationPaths(task));
     if (shared.length > 0) {
       sharedByTaskId.set(task.taskId, shared);
     }
@@ -369,6 +369,10 @@ export function describeTasksValidationFailure(
   const details: string[] = [];
   if (failed.includes('任务图具备并行度')) {
     details.push(formatTaskGraphConcurrencyFeedback(tasks));
+  }
+  if (failed.includes('任务粒度合理')) {
+    const granularityIssue = checkTaskGranularity(content);
+    if (granularityIssue) details.push(granularityIssue);
   }
   if (failed.includes('任务结构符合派发约定')) {
     const parsedIssues = validateParsedTasks(tasks);
@@ -436,6 +440,46 @@ export function checkPlanTaskParallelAlignment(input: {
     return `tasks 与 plan 并行度不一致：plan 声明 parallel_streams=${declared}，但 tasks 最大同批就绪 ${stats.maxReadyBatch} 个（不得低报实际并行批次）`;
   }
   return null;
+}
+
+/**
+ * 判断任务文件路径是否属于「非源头文件」（文档 / 测试 / 验收目录）。
+ *
+ * 用于任务粒度校验：只统计真正要改的源文件数，避免把文档、测试、QA 任务
+ * 算成独立改动面，从而放过「3 个源文件被拆成 7 个任务」的过度拆分。
+ */
+function isNonSourceTaskPath(path: string): boolean {
+  const normalized = path.trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
+  if (normalized.length === 0) return true;
+  if (/\.(md|mdx|rst|txt)$/i.test(normalized)) return true;
+  if (/(^|\/)(docs?|\.agentdocs)(\/|$)/i.test(normalized)) return true;
+  if (/(^|\/)(__tests__|tests?|specs?|__pycache__)(\/|$)/i.test(normalized)) return true;
+  if (/\.(test|spec)\.[cm]?[jt]sx?$/i.test(normalized)) return true;
+  if (/(^|\/)test_[^/]+\.py$/i.test(normalized)) return true;
+  return false;
+}
+
+/**
+ * 任务粒度防过度拆分：小改动（源文件 ≤3 个）被拆成 4 个以上任务时拒绝。
+ *
+ * 典型反例：一次入口接线只改 3 个源文件，却按「源文件 / 文档 / 测试 / QA」
+ * 拆成 T001–T007，派生 5 个 executor 会话与 7 条 handoff，既慢又制造「多层」
+ * 观感。小改动应合并为 1–3 个可交付任务（实现 + 测试 + 文档放进同一任务或
+ * 同一任务的验收项）。源文件足够多（>3）的复杂改动不受此限制。
+ */
+export function checkTaskGranularity(content: string): string | null {
+  const tasks = parseAllTasks(content);
+  if (tasks.length <= 3) return null;
+  const sourceFiles = new Set<string>();
+  for (const task of tasks) {
+    for (const entry of task.fileEntries) {
+      const normalized = entry.path.trim().replace(/\\/g, '/').replace(/^\.\//, '');
+      if (isNonSourceTaskPath(normalized)) continue;
+      sourceFiles.add(normalized.replace(/\/+$/, ''));
+    }
+  }
+  if (sourceFiles.size > 3) return null;
+  return `仅 ${sourceFiles.size} 个源文件的小改动被拆成 ${tasks.length} 个任务：应按最小任务数收敛为 1–3 个任务，把实现、测试与文档合并进同一任务或同一任务的验收项；不要按文件 / 测试 / 文档 / QA 单独拆任务`;
 }
 
 export const TASKS_VALIDATION_RULES: ValidationRule[] = [
@@ -550,6 +594,10 @@ export const TASKS_VALIDATION_RULES: ValidationRule[] = [
     },
   },
   {
+    name: '任务粒度合理',
+    check: (c) => checkTaskGranularity(c) === null,
+  },
+  {
     name: '任务正文完整',
     // 上游偶发返回中途截断的响应（finishReason 仍为 stop）：例如只输出到 T001 的
     // 检查点句子中间就结束，任务后续章节/T002-T006 全部缺失。仅靠字段规则无法发现
@@ -567,6 +615,47 @@ export function validateSpecOutput(content: string): { ok: boolean; failed: stri
 
 export function validatePlanOutput(content: string): { ok: boolean; failed: string[] } {
   return validateOutput(content, PLAN_VALIDATION_RULES);
+}
+
+const DEPENDENCY_MANIFEST_PATH_PATTERN =
+  /(?:^|\/)(?:package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|package-lock\.json|yarn\.lock|bun\.lockb?|Cargo\.toml|Cargo\.lock|pyproject\.toml|requirements(?:-[\w-]+)?\.txt|go\.mod|go\.sum)$/i;
+const DEPENDENCY_LOCKFILE_PATH_PATTERN =
+  /(?:^|\/)(?:pnpm-lock\.yaml|package-lock\.json|yarn\.lock|bun\.lockb?|Cargo\.lock|poetry\.lock|uv\.lock|go\.sum)$/i;
+const PLAN_MENTIONS_LOCKFILE_PATTERN =
+  /(?:lockfile|lock\s*file|pnpm-lock\.yaml|package-lock\.json|yarn\.lock|bun\.lockb?|Cargo\.lock|poetry\.lock|uv\.lock|frozen-lockfile|锁文件)/i;
+
+/**
+ * 依赖升级任务覆盖校验：plan 明确要求升级/新增依赖时，tasks 必须至少有一个
+ * 任务的文件清单包含依赖清单；若 plan 明确要求重生成 / 校验锁文件，还必须有
+ * 任务覆盖对应锁文件。避免模型把 Phase 0 依赖升级只在备注中「并入」业务/
+ * 集成任务后实际丢失。
+ */
+export function checkPlanDependencyTaskCoverage(input: {
+  planContent: string;
+  tasksContent: string;
+}): string | null {
+  const mentionsDependencyUpgrade =
+    /(?:依赖升级|依赖.{0,12}升级|升级.{0,24}(?:依赖|版本|库)|(?:新增|引入|添加).{0,24}(?:依赖|库|three|@react-three)|(?:升级|更新).{0,12}到最新)/i.test(
+      input.planContent,
+    );
+  if (!mentionsDependencyUpgrade) return null;
+  const tasks = parseAllTasks(input.tasksContent);
+  const normalizedPaths = tasks.flatMap((task) =>
+    task.fileEntries.map((entry) => entry.path.trim().replace(/\\/g, '/')),
+  );
+  const manifestCovered = normalizedPaths.some((path) =>
+    DEPENDENCY_MANIFEST_PATH_PATTERN.test(path),
+  );
+  if (!manifestCovered) {
+    return 'plan 声明了依赖升级/新增依赖，但 tasks 中没有任何任务的文件清单包含 package.json / pnpm-lock.yaml / Cargo.toml / Cargo.lock 等依赖清单；请新增独立的 Phase 0 依赖升级任务（列出这些清单文件并作为后续任务前置依赖），不要只在备注里声称并入其它任务';
+  }
+  if (
+    PLAN_MENTIONS_LOCKFILE_PATTERN.test(input.planContent) &&
+    !normalizedPaths.some((path) => DEPENDENCY_LOCKFILE_PATH_PATTERN.test(path))
+  ) {
+    return 'plan 要求重生成/校验锁文件，但 tasks 中没有任何任务的文件清单包含 pnpm-lock.yaml / package-lock.json / yarn.lock / Cargo.lock 等锁文件；请在 Phase 0 依赖升级任务中显式列出锁文件并包含重生成与 frozen-lockfile 校验验收';
+  }
+  return null;
 }
 
 export function validateTasksOutput(content: string): { ok: boolean; failed: string[] } {

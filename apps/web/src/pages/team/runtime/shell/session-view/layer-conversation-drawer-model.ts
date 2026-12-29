@@ -211,7 +211,26 @@ export function buildLayerDrawerItems(input: BuildLayerDrawerItemsInput): LayerD
     });
   }
 
-  return items.sort((left, right) => {
+  // 同层存在多个同名角色（例如三个「测试验证工程师」或并行执行时的多个「前端开发者」）
+  // 时附加序号，否则导航里同名条目无法区分，选中高亮也会让人分不清看的是哪一个实例。
+  const labelTotalsByLayer = new Map<LayerDrawerLayerKey, Map<string, number>>();
+  for (const item of items) {
+    const totals = labelTotalsByLayer.get(item.layerKey) ?? new Map<string, number>();
+    totals.set(item.label, (totals.get(item.label) ?? 0) + 1);
+    labelTotalsByLayer.set(item.layerKey, totals);
+  }
+  const labelSeenByLayer = new Map<LayerDrawerLayerKey, Map<string, number>>();
+  const disambiguatedItems = items.map((item) => {
+    const totals = labelTotalsByLayer.get(item.layerKey);
+    if (!totals || (totals.get(item.label) ?? 0) <= 1) return item;
+    const seen = labelSeenByLayer.get(item.layerKey) ?? new Map<string, number>();
+    const occurrence = (seen.get(item.label) ?? 0) + 1;
+    seen.set(item.label, occurrence);
+    labelSeenByLayer.set(item.layerKey, seen);
+    return { ...item, label: `${item.label} #${occurrence}` };
+  });
+
+  return disambiguatedItems.sort((left, right) => {
     const leftRank = left.roleLayer ? (LAYER_RANK.get(left.roleLayer) ?? 99) : 99;
     const rightRank = right.roleLayer ? (LAYER_RANK.get(right.roleLayer) ?? 99) : 99;
     return leftRank - rightRank;

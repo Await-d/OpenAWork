@@ -920,11 +920,19 @@ export function useTeamConversationSnapshot(
     void reload();
   }, [enabled, reload, resetRetry, sessionId, teamEventsRecoveredAt]);
 
+  // 当前快照持有的团队子树 session id（子会话来自 recovery.children）。用 ref 读取，
+  // 避免 childSessions 每次更新重订阅并重置事件水位（会把旧事件反复当新事件 reload）。
+  const relatedTeamSessionIdsRef = useRef<string[]>([]);
+  useEffect(() => {
+    relatedTeamSessionIdsRef.current = childSessions.map((child) => child.id);
+  }, [childSessions]);
+
   // ─── 订阅 team events：reception orchestrator 异步落 ack 消息后，
   //     通过 'session.inbound.submitted' / 'session.substate.changed'
   //     事件通知前端再 reload。也覆盖 handoff completed / failed 之后
   //     pm1 在子 session 写产物完后 reception 端自动刷新。
-  //     判定逻辑（按 payload 两端匹配 + 扫整批事件）见 team-event-reload-policy.ts。
+  //     判定逻辑（按 payload 两端匹配 + 子树 sessionId + 扫整批事件）见
+  //     team-event-reload-policy.ts。
   useEffect(() => {
     if (!sessionId || !enabled) return undefined;
     let lastSeenTimestamp = 0;
@@ -935,6 +943,7 @@ export function useTeamConversationSnapshot(
         events,
         sessionId,
         lastSeenTimestamp,
+        relatedSessionIds: relatedTeamSessionIdsRef.current,
       });
       lastSeenTimestamp = nextTeamEventWatermark(events, lastSeenTimestamp);
       if (shouldReload) {

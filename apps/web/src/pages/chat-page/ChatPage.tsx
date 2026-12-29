@@ -667,14 +667,19 @@ export default function ChatPage() {
   // 文件树 / @ 引用在无工作区会话里也能浏览 Agent 创建的文件。绑定 chip 与
   // 编辑器作用域仍使用 effectiveWorkingDirectory（未绑定语义不变）。
   const fileBrowseRoot = effectiveWorkingDirectory ?? workspace.fallbackWorkspacePath;
+  // `@ssh:` 只绑定连接、没有远端工作目录时 workingDirectory 为 null，但网关会按
+  // 会话绑定解析远端基准目录（$HOME）。这里用 '/' 占位让检索请求照常发出——
+  // 带 sessionId 的 SSH 分支会忽略客户端 path，只认服务端解析出的 baseDir。
+  const mentionSearchRoot =
+    fileBrowseRoot ?? (currentSessionId && workspace.sshConnectionId ? '/' : null);
   // 编译器把「hook 返回对象上的方法调用」推断为整个对象依赖(workspace),与源码里更
   // 具体的 workspace.searchFileIndex 不匹配,会放弃优化整个 ChatPage。先取成局部量即可
   // 精确对应(useWorkspace 内该方法为 useCallback,引用身份与原先完全一致)。
   const { searchFileIndex } = workspace;
   const searchMentionFiles = useMemo<MentionFileSearchFn>(
     () => (query, signal, options) =>
-      fileBrowseRoot
-        ? searchFileIndex(fileBrowseRoot, {
+      mentionSearchRoot
+        ? searchFileIndex(mentionSearchRoot, {
             query,
             limit: MENTION_SEARCH_LIMIT,
             signal,
@@ -687,7 +692,7 @@ export default function ChatPage() {
               : { sshConnectionId: selectedSshConnectionId }),
           })
         : Promise.resolve({ files: [], directories: [] }),
-    [currentSessionId, fileBrowseRoot, selectedSshConnectionId, searchFileIndex],
+    [currentSessionId, mentionSearchRoot, selectedSshConnectionId, searchFileIndex],
   );
   const uiWorkspaceScope = resolveChatUiWorkspaceScope(effectiveWorkingDirectory, currentSessionId);
   // 浏览器预览按会话隔离：不同会话（哪怕同一工作区）各有自己的预览 URL / 标签历史。

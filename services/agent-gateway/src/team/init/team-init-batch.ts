@@ -5,7 +5,7 @@
  *   - read-project-level1 先行（其余分析步骤复用其证据）；
  *   - extract-project-memory / understand-architecture / scaffold-memory 依赖 level1，
  *     彼此可并发；
- *   - bind-tools-per-layer 需要架构摘要与项目记忆要点，等 extract / understand 完成后执行。
+ *   - bind-tools-per-layer 由会话创建流程自动绑定，不进入交互批量执行。
  *
  * 整个批量执行持有 session 锁；每一步仍经 runTeamInitStep（保留同 step in-flight
  * 守卫与基于最新 state 的合并写回），同 stage 内按 concurrency 上限有限并发。
@@ -50,7 +50,7 @@ export interface RunTeamInitStepsInput {
  *   - read-project-level1 先行（其余分析步骤复用其证据）。
  *   - extract-project-memory / understand-architecture / scaffold-memory 依赖 level1，
  *     彼此可并发。
- *   - bind-tools-per-layer 需要架构摘要与项目记忆要点，等 extract / understand 完成后执行。
+ *   - bind-tools-per-layer 由会话创建流程自动绑定，不进入交互批量执行。
  */
 const TEAM_INIT_STEP_DEPENDENCIES: Record<TeamInitStepKey, TeamInitStepKey[]> = {
   'scan-shared-record': [],
@@ -59,11 +59,7 @@ const TEAM_INIT_STEP_DEPENDENCIES: Record<TeamInitStepKey, TeamInitStepKey[]> = 
   'read-project-level1': ['init-git-repo'],
   'extract-project-memory': ['read-project-level1'],
   'understand-architecture': ['read-project-level1'],
-  'bind-tools-per-layer': [
-    'read-project-level1',
-    'extract-project-memory',
-    'understand-architecture',
-  ],
+  'bind-tools-per-layer': [],
   'scaffold-memory': ['read-project-level1'],
 };
 
@@ -118,7 +114,7 @@ export async function runTeamInitSteps(
     if (!ctx?.teamInit) {
       return { state: null, results: [] };
     }
-    const teamInit = ctx.teamInit;
+    let teamInit = ctx.teamInit;
     // 用户已显式跳过整个初始化阶段：批量入口不再复活执行（保持 skipped 终态）。
     if (teamInit.phase === 'skipped') {
       const skippedResults: TeamInitStepRunOutcome[] = (input.stepKeys ?? []).map((stepKey) => ({
@@ -131,8 +127,9 @@ export async function runTeamInitSteps(
     const includeFailed = input.includeFailed !== false;
 
     const orderedKeys: TeamInitStepKey[] = input.stepKeys
-      ? Array.from(new Set(input.stepKeys))
+      ? Array.from(new Set(input.stepKeys)).filter((stepKey) => stepKey !== 'bind-tools-per-layer')
       : TEAM_INIT_STEP_ORDER.filter((stepKey) => {
+          if (stepKey === 'bind-tools-per-layer') return false;
           const step = teamInit.steps.find((s) => s.key === stepKey);
           if (!step) return false;
           if (step.status === 'proposed') return true;

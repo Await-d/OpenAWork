@@ -166,6 +166,16 @@
   box-decoration-break: clone;
 }
 
+/* `@` 引用（文件 / Bot / SSH 配置）与 `/` token 同样高亮，用 info 色区分。 */
+.composer-mention-token-highlight {
+  color: transparent;
+  background: color-mix(in oklch, var(--info) 16%, transparent);
+  border-radius: 5px;
+  box-shadow: inset 0 0 0 1px color-mix(in oklch, var(--info) 32%, transparent);
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+}
+
 .chat-composer__textarea {
   position: relative;
   z-index: 1;

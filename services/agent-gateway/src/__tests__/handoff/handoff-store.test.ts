@@ -214,6 +214,45 @@ describe('claimHandoff（并发互斥）', () => {
     ).not.toBeNull();
   });
 
+  it('执行并发上限按用户隔离：一个用户占满执行槽不阻塞其它用户', () => {
+    const OTHER_USER_ID = 'u-handoff-other';
+    seedUser(OTHER_USER_ID, 'handoff-other@example.com');
+    seedSession('s-from-other', OTHER_USER_ID);
+    const createFor = (userId: string, fromSessionId: string) =>
+      store.createHandoff({
+        userId,
+        fromSessionId,
+        fromRoleLayer: 'pm2',
+        toRoleLayer: 'executor',
+      });
+
+    const a1 = createFor(USER_ID, FROM_SESSION_ID);
+    const a2 = createFor(USER_ID, FROM_SESSION_ID);
+    expect(
+      store.claimHandoff({
+        handoffId: a1.id,
+        claimToken: 'user-a-1',
+        maxActiveExecutionHandoffs: 2,
+      }),
+    ).not.toBeNull();
+    expect(
+      store.claimHandoff({
+        handoffId: a2.id,
+        claimToken: 'user-a-2',
+        maxActiveExecutionHandoffs: 2,
+      }),
+    ).not.toBeNull();
+
+    const b1 = createFor(OTHER_USER_ID, 's-from-other');
+    expect(
+      store.claimHandoff({
+        handoffId: b1.id,
+        claimToken: 'user-b-1',
+        maxActiveExecutionHandoffs: 2,
+      }),
+    ).not.toBeNull();
+  });
+
   it('第一次 claim 成功，第二次 claim 同一记录返回 null', () => {
     const created = store.createHandoff({
       userId: USER_ID,

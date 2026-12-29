@@ -1478,3 +1478,143 @@ describe('BuiltInBrowser · Tauri 原生窗口采集', () => {
     await waitFor(() => expect(screen.getByLabelText('浏览器实时预览')).toBeTruthy());
   });
 });
+
+describe('BuiltInBrowser · 引用到对话', () => {
+  const WS = 'E:\\01.Projects\\OpenAWork';
+  const KEY = `${STORAGE_KEY_PREFIX}:${WS}`;
+
+  function captureComposerInsertTexts(): { texts: string[]; dispose: () => void } {
+    const texts: string[] = [];
+    const listener = (event: Event): void => {
+      const detail = (event as CustomEvent<{ text?: string }>).detail;
+      if (typeof detail?.text === 'string') texts.push(detail.text);
+    };
+    window.addEventListener(COMPOSER_INSERT_EVENT, listener);
+    return {
+      texts,
+      dispose: () => window.removeEventListener(COMPOSER_INSERT_EVENT, listener),
+    };
+  }
+
+  it('标签页右键菜单「引用到对话」把该标签的标题与链接插入输入框', () => {
+    localStorage.setItem(
+      KEY,
+      JSON.stringify({
+        version: 1,
+        activeTabId: 'tab-a',
+        tabs: [
+          {
+            id: 'tab-a',
+            url: 'https://example.test/a',
+            title: '页面 A',
+            history: ['about:blank', 'https://example.test/a'],
+            historyIndex: 1,
+          },
+        ],
+      }),
+    );
+    const captured = captureComposerInsertTexts();
+    try {
+      render(<BuiltInBrowser workspacePath={WS} />);
+      fireEvent.contextMenu(screen.getByRole('tab'));
+      fireEvent.click(screen.getByText('引用到对话'));
+      expect(captured.texts).toEqual(['[页面 A](https://example.test/a)']);
+    } finally {
+      captured.dispose();
+    }
+  });
+
+  it('实时预览下引用页面内容 / 选中内容走 page.extract 并插入引用块', async () => {
+    localStorage.setItem('openawork:builtin-browser:native-render:v3', '0');
+    localStorage.setItem(
+      KEY,
+      JSON.stringify({
+        version: 1,
+        activeTabId: 'tab-a',
+        tabs: [
+          {
+            id: 'tab-a',
+            url: 'https://example.test/app',
+            title: '示例应用',
+            history: ['https://example.test/app'],
+            historyIndex: 0,
+          },
+        ],
+      }),
+    );
+    liveMocks.getStatus.mockResolvedValue({
+      available: true,
+      engine: 'chromium',
+      screencast: true,
+      reason: 'ready',
+      installable: false,
+      source: 'managed',
+      expectedRevision: '1208',
+      executablePath: '/usr/bin/chromium',
+    } satisfies BrowserLiveStatus);
+    useAuthStore.setState({ accessToken: 'live-token', gatewayUrl: 'http://gateway.test' });
+    const connections = installFakeLiveConnections();
+    const captured = captureComposerInsertTexts();
+
+    try {
+      render(<BuiltInBrowser workspacePath={WS} />);
+
+      await waitFor(() => expect(connections.length).toBe(1));
+      const entry = connections[0];
+      if (!entry) throw new Error('未建立实时连接');
+      act(() => {
+        entry.callbacks.onOpen?.();
+        entry.callbacks.onEnvelope({
+          ch: 'hello',
+          seq: 0,
+          ts: 1,
+          payload: { available: true, engine: 'chromium', screencast: true },
+        });
+      });
+
+      await waitFor(() => expect(screen.getByLabelText('浏览器实时预览')).toBeTruthy());
+      fireEvent.click(screen.getByTitle('引用到对话'));
+      const pageItem = screen.getByRole('menuitem', { name: '引用页面内容到对话' });
+      expect((pageItem as HTMLButtonElement).disabled).toBe(false);
+      fireEvent.click(pageItem);
+      expect(entry.connection.send).toHaveBeenCalledWith({
+        ch: 'control',
+        action: 'page.extract',
+        scope: 'page',
+      });
+      act(() => {
+        entry.callbacks.onEnvelope({
+          ch: 'pageExtract',
+          seq: 1,
+          ts: 2,
+          payload: { scope: 'page', text: '页面正文内容' },
+        });
+      });
+      await waitFor(() => expect(captured.texts).toHaveLength(1));
+      expect(captured.texts[0]).toContain('浏览器引用（示例应用 · 页面内容）');
+      expect(captured.texts[0]).toContain('页面：https://example.test/app');
+      expect(captured.texts[0]).toContain('页面正文内容');
+
+      fireEvent.click(screen.getByTitle('引用到对话'));
+      fireEvent.click(screen.getByRole('menuitem', { name: '引用选中内容到对话' }));
+      expect(entry.connection.send).toHaveBeenLastCalledWith({
+        ch: 'control',
+        action: 'page.extract',
+        scope: 'selection',
+      });
+      act(() => {
+        entry.callbacks.onEnvelope({
+          ch: 'pageExtract',
+          seq: 2,
+          ts: 3,
+          payload: { scope: 'selection', text: '选中的句子' },
+        });
+      });
+      await waitFor(() => expect(captured.texts).toHaveLength(2));
+      expect(captured.texts[1]).toContain('浏览器引用（示例应用 · 选中内容）');
+      expect(captured.texts[1]).toContain('选中的句子');
+    } finally {
+      captured.dispose();
+    }
+  });
+});

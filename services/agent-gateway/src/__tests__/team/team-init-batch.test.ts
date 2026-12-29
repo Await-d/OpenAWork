@@ -6,6 +6,7 @@ import type * as DbModule from '../../infra/db.js';
 import type * as PlannerModule from '../../team/init/team-init-planner.js';
 import type * as StoreModule from '../../team/init/team-init-store.js';
 import type * as RunnerModule from '../../team/init/team-init-runner.js';
+import type * as ToolBindingModule from '../../team/init/team-init-tool-binding.js';
 
 process.env['DATABASE_URL'] = ':memory:';
 process.env['OPENAWORK_APP_VERSION'] = '0.0.0-test';
@@ -33,7 +34,6 @@ let activeLlmCalls = 0;
 let maxConcurrentLlmCalls = 0;
 
 function classifyPrompt(prompt: string): string {
-  if (prompt.includes('团队工具配置专家')) return 'bind';
   if (prompt.includes('keyDirectories')) return 'level1';
   if (prompt.includes('架构师')) return 'architecture';
   if (prompt.includes('记忆要点')) return 'memory';
@@ -51,13 +51,6 @@ const llmCompletion = vi.fn(async ({ prompt }: { prompt: string }) => {
   llmEvents.push({ kind, phase: 'end' });
   activeLlmCalls -= 1;
 
-  if (kind === 'bind') {
-    return JSON.stringify({
-      executor: { skillIds: ['skill-a'], mcpServerIds: [], rationale: 'AI 选择执行层 skill-a' },
-      pm1: { skillIds: [], mcpServerIds: [], rationale: 'AI: 规划层无需工具' },
-      pm2: { skillIds: [], mcpServerIds: [], rationale: 'AI: 管控层无需工具' },
-    });
-  }
   if (kind === 'level1') {
     return JSON.stringify({
       projectType: 'Node.js 工具库',
@@ -77,7 +70,7 @@ vi.mock('../../routes/workflow-llm.js', () => ({
 }));
 
 vi.mock('../../skill/local-skills.js', () => ({
-  discoverLocalSkills: async () => [
+  discoverLocalSkills: async (installedSkillIds: ReadonlySet<string>) => [
     {
       id: 'skill-a',
       name: 'skill-a',
@@ -92,19 +85,20 @@ vi.mock('../../skill/local-skills.js', () => ({
       dirPath: '/tmp/skill-a',
       manifestPath: '/tmp/skill-a/skill.yaml',
       workspaceRelativePath: 'skill-a',
-      installed: false,
+      installed: installedSkillIds.has('skill-a'),
     },
   ],
 }));
 
 vi.mock('../../mcp/mcp-runtime.js', () => ({
-  loadConfiguredMcpServersForUser: () => [],
+  loadConfiguredMcpServersForUser: () => [{ id: 'mcp-a', name: 'MCP A', enabled: true }],
 }));
 
 let dbModule: typeof DbModule;
 let planner: typeof PlannerModule;
 let store: typeof StoreModule;
 let runner: typeof RunnerModule;
+let toolBinding: typeof ToolBindingModule;
 
 const USER_ID = 'u-team-init-batch';
 const TEAM_WORKSPACE_ID = 'tw-team-init-batch';
@@ -136,6 +130,13 @@ async function planAndSeed(sessionId: string, dir: string, initialGoal?: string)
     teamWorkspaceId: TEAM_WORKSPACE_ID,
     workingDirectory: dir,
     teamInit: state,
+    teamDefinition: {
+      memberSlots: [
+        { layer: 'executor', personaKey: 'executor-main' },
+        { layer: 'pm1', personaKey: 'pm1-main' },
+        { layer: 'pm2', personaKey: 'pm2-main' },
+      ],
+    },
   });
 }
 
@@ -165,6 +166,7 @@ beforeAll(async () => {
   planner = await import('../../team/init/team-init-planner.js');
   store = await import('../../team/init/team-init-store.js');
   runner = await import('../../team/init/team-init-runner.js');
+  toolBinding = await import('../../team/init/team-init-tool-binding.js');
 });
 
 beforeEach(() => {
@@ -174,6 +176,12 @@ beforeEach(() => {
   dbModule.sqliteRun('DELETE FROM sessions', []);
   dbModule.sqliteRun('DELETE FROM users', []);
   seedUser();
+  dbModule.sqliteRun(
+    `INSERT OR REPLACE INTO installed_skills
+       (skill_id, user_id, source_id, manifest_json, granted_permissions_json, enabled, installed_at, updated_at)
+     VALUES (?, ?, ?, '{}', '[]', 1, 1, 1)`,
+    ['skill-a', USER_ID, 'local-workspace'],
+  );
   llmCompletion.mockClear();
   llmEvents.length = 0;
   llmCalls.length = 0;
@@ -189,9 +197,12 @@ afterAll(async () => {
 });
 
 describe('runTeamInitSteps（DAG 批量执行）', () => {
-  it('read-project-level1 先行，extract / understand 并发，bind 最后执行并合并状态', async () => {
+  it('read-project-level1 先行，extract / understand 并发，工具绑定不再调用 LLM', async () => {
     const dir = makeExistingProject('batch-dag');
     await planAndSeed('s-batch-dag', dir);
+    const initContext = store.loadTeamInitSessionContext('s-batch-dag', USER_ID);
+    expect(initContext?.teamInit).not.toBeNull();
+    await toolBinding.autoBindToolsPerLayer(initContext!);
 
     const run = await runner.runTeamInitSteps({
       sessionId: 's-batch-dag',
@@ -203,7 +214,6 @@ describe('runTeamInitSteps（DAG 批量执行）', () => {
       'read-project-level1',
       'extract-project-memory',
       'understand-architecture',
-      'bind-tools-per-layer',
     ]);
     expect(run.results.every((r) => r.ok)).toBe(true);
     expect(run.state?.phase).toBe('completed');
@@ -221,19 +231,33 @@ describe('runTeamInitSteps（DAG 批量执行）', () => {
       Math.min(memoryEnd, architectureEnd),
     );
     expect(maxConcurrentLlmCalls).toBeGreaterThanOrEqual(2);
-    // bind 等 extract / understand 完成后才执行。
-    expect(eventIndex('bind', 'start')).toBeGreaterThan(memoryEnd);
-    expect(eventIndex('bind', 'start')).toBeGreaterThan(architectureEnd);
+    expect(llmCalls.some((call) => call.kind === 'bind')).toBe(false);
+    expect(run.state?.steps.find((s) => s.key === 'bind-tools-per-layer')?.status).toBe(
+      'not_applicable',
+    );
 
     // 各步骤结果与 bindings 合并正确。
     const steps = run.state?.steps ?? [];
     expect(steps.find((s) => s.key === 'read-project-level1')?.status).toBe('done');
     expect(steps.find((s) => s.key === 'extract-project-memory')?.status).toBe('done');
     expect(steps.find((s) => s.key === 'understand-architecture')?.status).toBe('done');
-    expect(steps.find((s) => s.key === 'bind-tools-per-layer')?.status).toBe('done');
+    expect(steps.find((s) => s.key === 'bind-tools-per-layer')?.status).toBe('not_applicable');
     expect(run.state?.bindings.architectureSummary).toContain('AI 架构摘要');
     expect(run.state?.bindings.projectMemoryDigest).toContain('AI 提炼');
     expect(run.state?.bindings.perLayer.executor?.skillIds).toEqual(['skill-a']);
+    expect(run.state?.bindings.perLayer.pm1?.skillIds).toEqual(['skill-a']);
+    expect(run.state?.bindings.perLayer.pm2?.skillIds).toEqual(['skill-a']);
+    const savedMetadata = JSON.parse(
+      dbModule.sqliteGet<{ metadata_json: string }>(
+        'SELECT metadata_json FROM sessions WHERE id = ?',
+        ['s-batch-dag'],
+      )!.metadata_json,
+    ) as { teamDefinition: { memberSlots: Array<Record<string, unknown>> } };
+    expect(savedMetadata.teamDefinition.memberSlots).toEqual([
+      expect.objectContaining({ layer: 'executor', personaKey: 'executor-main' }),
+      expect.objectContaining({ layer: 'pm1', personaKey: 'pm1-main' }),
+      expect.objectContaining({ layer: 'pm2', personaKey: 'pm2-main' }),
+    ]);
 
     // understand 复用 level1 证据（prompt 中含 package.json 摘录），不重复全量扫描。
     const architectureCall = llmCalls.find((c) => c.kind === 'architecture');
@@ -242,10 +266,9 @@ describe('runTeamInitSteps（DAG 批量执行）', () => {
     // 并行时 extract 尚未产出 digest，架构摘要仍能拿到 level1 采集的记忆文档摘录。
     expect(architectureCall?.prompt).toContain('项目记忆摘录');
     expect(architectureCall?.prompt).toContain('禁止使用 any');
-    // bind 能看到前序产出的架构摘要与项目记忆要点。
-    const bindCall = llmCalls.find((c) => c.kind === 'bind');
-    expect(bindCall?.prompt).toContain('AI 架构摘要');
-    expect(bindCall?.prompt).toContain('AI 提炼');
+    expect(run.state?.bindings.perLayer.executor?.mcpServerIds).toEqual(['mcp-a']);
+    expect(run.state?.bindings.perLayer.pm1?.mcpServerIds).toEqual(['mcp-a']);
+    expect(run.state?.bindings.perLayer.pm2?.mcpServerIds).toEqual(['mcp-a']);
   });
 
   it('concurrency=1 时同 stage 步骤串行执行', async () => {
@@ -349,11 +372,10 @@ describe('runTeamInitSteps（DAG 批量执行）', () => {
 
     expect(run.results).toEqual([
       { stepKey: 'init-git-repo', ok: true },
-      { stepKey: 'bind-tools-per-layer', ok: true },
       { stepKey: 'scaffold-memory', ok: true },
     ]);
     expect(run.state?.phase).toBe('completed');
-    expect(maxConcurrentLlmCalls).toBeGreaterThanOrEqual(2);
+    expect(maxConcurrentLlmCalls).toBeGreaterThanOrEqual(1);
     const scaffold = run.state?.steps.find((s) => s.key === 'scaffold-memory');
     expect(scaffold?.result?.['mode']).toBe('goal-driven');
     expect(scaffold?.result?.['scaffold']).toContain('AI 占位');
@@ -401,9 +423,15 @@ describe('并发安全（session 锁 + 合并写回）', () => {
     expect(after?.teamInit?.bindings.architectureSummary).toContain('AI 架构摘要');
   });
 
-  it('批量接口与单步执行共享 session 锁，结果都保留', async () => {
+  it('批量接口与单步执行共享 session 锁，结果都保留（工具绑定自动补齐）', async () => {
     const dir = makeExistingProject('concurrent-batch-single');
     await planAndSeed('s-concurrent-batch-single', dir);
+    const sessionContext = store.loadTeamInitSessionContext('s-concurrent-batch-single', USER_ID);
+    expect(sessionContext?.teamInit).not.toBeNull();
+    const autoBoundState = await toolBinding.autoBindToolsPerLayer(sessionContext!);
+    expect(autoBoundState?.steps.find((step) => step.key === 'bind-tools-per-layer')?.status).toBe(
+      'not_applicable',
+    );
 
     const [batch, bind] = await Promise.all([
       runner.runTeamInitSteps({
@@ -414,7 +442,7 @@ describe('并发安全（session 锁 + 合并写回）', () => {
       runner.runTeamInitStep({
         sessionId: 's-concurrent-batch-single',
         userId: USER_ID,
-        stepKey: 'bind-tools-per-layer',
+        stepKey: 'read-project-level1',
       }),
     ]);
 
@@ -425,7 +453,7 @@ describe('并发安全（session 锁 + 合并写回）', () => {
     const steps = after?.teamInit?.steps ?? [];
     expect(steps.find((s) => s.key === 'extract-project-memory')?.status).toBe('done');
     expect(steps.find((s) => s.key === 'understand-architecture')?.status).toBe('done');
-    expect(steps.find((s) => s.key === 'bind-tools-per-layer')?.status).toBe('done');
+    expect(steps.find((s) => s.key === 'bind-tools-per-layer')?.status).toBe('not_applicable');
     expect(after?.teamInit?.bindings.projectMemoryDigest).toContain('AI 提炼');
     expect(after?.teamInit?.bindings.architectureSummary).toContain('AI 架构摘要');
     expect(after?.teamInit?.bindings.perLayer.executor).toBeDefined();
@@ -464,12 +492,7 @@ describe('工作区级复用（同 teamWorkspaceId + workingDirectory）', () =>
       userId: USER_ID,
     });
     expect(first.state?.phase).toBe('completed');
-    expect(llmCalls.map((c) => c.kind).sort()).toEqual([
-      'architecture',
-      'bind',
-      'level1',
-      'memory',
-    ]);
+    expect(llmCalls.map((c) => c.kind).sort()).toEqual(['architecture', 'level1', 'memory']);
 
     llmCalls.length = 0;
     llmEvents.length = 0;
@@ -483,8 +506,8 @@ describe('工作区级复用（同 teamWorkspaceId + workingDirectory）', () =>
 
     expect(second.results.every((r) => r.ok)).toBe(true);
     expect(second.state?.phase).toBe('completed');
-    // 只有工具绑定需要 LLM；level1 / 记忆 / 架构全部复用。
-    expect(llmCalls.map((c) => c.kind)).toEqual(['bind']);
+    // 工具绑定不再调用 LLM；level1 / 记忆 / 架构全部复用。
+    expect(llmCalls).toHaveLength(0);
 
     const targetSteps = second.state?.steps ?? [];
     expect(
@@ -522,12 +545,7 @@ describe('工作区级复用（同 teamWorkspaceId + workingDirectory）', () =>
 
     expect(second.state?.phase).toBe('completed');
     // 指纹不一致 → 不复用，level1 / 记忆 / 架构都重新生成。
-    expect(llmCalls.map((c) => c.kind).sort()).toEqual([
-      'architecture',
-      'bind',
-      'level1',
-      'memory',
-    ]);
+    expect(llmCalls.map((c) => c.kind).sort()).toEqual(['architecture', 'level1', 'memory']);
   });
 
   it('不同 workingDirectory 不互相复用', async () => {
@@ -544,11 +562,6 @@ describe('工作区级复用（同 teamWorkspaceId + workingDirectory）', () =>
     });
 
     expect(runB.state?.phase).toBe('completed');
-    expect(llmCalls.map((c) => c.kind).sort()).toEqual([
-      'architecture',
-      'bind',
-      'level1',
-      'memory',
-    ]);
+    expect(llmCalls.map((c) => c.kind).sort()).toEqual(['architecture', 'level1', 'memory']);
   });
 });

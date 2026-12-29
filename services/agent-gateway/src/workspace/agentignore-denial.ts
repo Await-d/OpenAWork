@@ -12,8 +12,8 @@
 export type AgentIgnoreDenialTarget = 'file' | 'directory';
 
 const AGENTIGNORE_DENIAL_HINT =
-  '该类路径受 agentignore 保护(常见受保护模式:`.env` / `.env.*`、`*.pem` / `*.key` / `id_rsa*`、`.aws/credentials`、`*.sqlite` / `*.db`、`node_modules/**`、`.git/**` 等)。' +
-  '请勿重复尝试读取或写入;如需其中的值,请让用户显式提供,或改读不含敏感值的等价文件(如 `.env.example`)。';
+  '该类路径受 agentignore 写保护或内置敏感模式保护(常见受保护模式:`.env` / `.env.*`、`*.pem` / `*.key` / `id_rsa*`、`.aws/credentials`、`*.sqlite` / `*.db`、`node_modules/**`、`.git/**` 等)。' +
+  '写工具请勿重复尝试写入；内置敏感模式同样拒绝读取。如需其中的值,请让用户显式提供,或改读不含敏感值的等价文件(如 `.env.example`)。';
 
 /**
  * bash 超限输出落盘目录（各 workspace 根下的 `.openAwork/tool-output`）。

@@ -115,7 +115,9 @@ function areMemberPanelPropsEqual(
   const b = next.agent;
   return (
     a.id === b.id &&
+    a.sessionId === b.sessionId &&
     a.name === b.name &&
+    a.baseName === b.baseName &&
     a.role === b.role &&
     a.departmentLabel === b.departmentLabel &&
     a.departmentShort === b.departmentShort &&
@@ -344,11 +346,8 @@ export const StudioMemberConversationPanel = memo(function StudioMemberConversat
       {activeSession ? (
         <div className="ts-member-panel__session-bar">
           <span className="ts-member-panel__layer">{activeSession.layerLabel}</span>
-          <h3
-            className="ts-member-panel__session-title"
-            title={activeSession.title || activeSession.name}
-          >
-            {activeSession.title || activeSession.name}
+          <h3 className="ts-member-panel__session-title" title={activeSession.label}>
+            {activeSession.label}
           </h3>
           {streaming ? <span className="ts-member-panel__streaming">正在实时输出</span> : null}
           <span className={`ts-member-panel__session-state is-${activeSession.state}`}>
@@ -368,11 +367,11 @@ export const StudioMemberConversationPanel = memo(function StudioMemberConversat
                 role="tab"
                 aria-selected={active}
                 className={`ts-member-panel__session-tab${active ? ' is-active' : ''}`}
-                title={session.title || session.name}
+                title={session.label}
                 onClick={() => setSelectedSessionId(session.sessionId)}
               >
                 <span>{session.layerLabel}</span>
-                <strong>{session.title || session.name}</strong>
+                <strong>{session.label}</strong>
               </button>
             );
           })}

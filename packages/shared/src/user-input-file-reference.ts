@@ -113,7 +113,10 @@ export function formatUserInputFileBytes(bytes: number): string {
  * 逐字节确定性：同样的 `UserInputFileMeta` 永远产出同样的字符串（prompt-cache
  * 前缀稳定性的前提，见文件头不变量 2）。
  */
-export function buildUserInputFileIndexText(meta: UserInputFileMeta): string {
+export function buildUserInputFileIndexText(
+  meta: UserInputFileMeta,
+  options?: { readToolAvailable?: boolean },
+): string {
   const lines: string[] = [
     '[用户长输入已自动转为文件索引]',
     `本轮用户输入的正文共 ${formatInteger(meta.chars)} 字符 / ${formatInteger(meta.lines)} 行（${formatUserInputFileBytes(meta.bytes)}），已保存为工作区文件，未内联到消息中，以节省上下文 token。`,
@@ -132,7 +135,9 @@ export function buildUserInputFileIndexText(meta: UserInputFileMeta): string {
   }
 
   lines.push(
-    '请先用 read 工具读取该文件（path 传上面的相对路径；内容较长时用 offset / limit 分段读取；若 read 工具不可用可改用 bash 读取）了解完整内容后再回答；不要凭空猜测未读到的部分。',
+    options?.readToolAvailable === false
+      ? '完整原文保存在上述工作区文件；具备文件读取能力的执行层可按需读取该文件，当前请基于以上索引与节选处理，不要凭空猜测未读到的部分。'
+      : '请先用 read 工具读取该文件（path 传上面的相对路径；内容较长时用 offset / limit 分段读取；若 read 工具不可用可改用 bash 读取）了解完整内容后再回答；不要凭空猜测未读到的部分。',
   );
 
   return lines.join('\n');

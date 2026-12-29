@@ -47,6 +47,8 @@ export interface TeamInstructionStackInput {
   userId: string;
   /** 当前会话的工作区根（用于读 AGENTS.md / architecture.md / project-memory / lessons-learned） */
   workspaceRoot: string | null;
+  /** SSH 远端工作区：跳过本机 fs 读取，避免把远端路径误当网关本机目录。 */
+  workspaceRemote?: boolean;
   /** 当前会话所属的 team_workspaces.id（无团队上下文时传 null） */
   teamWorkspaceId: string | null;
   /** 该 agent 的角色层级；不在 5 层之内时不注入 SOUL */
@@ -169,16 +171,17 @@ export async function buildTeamInstructionStack(
   };
 
   const segments: string[] = [];
+  const fileWorkspaceRoot = input.workspaceRemote ? null : input.workspaceRoot;
 
   // 1. AGENTS.md — 已由 stream.ts::buildWorkspaceContext 注入，避免双重注入
   //    所以此处只做"是否存在"的探测，标记 layers.agentsMd 用于监控/调试。
-  const agentsMdPresent = await readWorkspaceFile(input.workspaceRoot, 'AGENTS.md');
+  const agentsMdPresent = await readWorkspaceFile(fileWorkspaceRoot, 'AGENTS.md');
   if (agentsMdPresent) {
     layers.agentsMd = true;
   }
 
   // 2. architecture.md
-  const architectureMd = await readWorkspaceFile(input.workspaceRoot, 'architecture.md');
+  const architectureMd = await readWorkspaceFile(fileWorkspaceRoot, 'architecture.md');
   if (architectureMd) {
     segments.push(wrapLayer('architecture-md', architectureMd));
     layers.architectureMd = true;
@@ -208,10 +211,7 @@ export async function buildTeamInstructionStack(
   }
 
   // 4. project-memory.md（D55：git 文件）
-  const projectMemory = await readWorkspaceFile(
-    input.workspaceRoot,
-    '.agentdocs/project-memory.md',
-  );
+  const projectMemory = await readWorkspaceFile(fileWorkspaceRoot, '.agentdocs/project-memory.md');
   if (projectMemory) {
     segments.push(wrapLayer('project-memory', projectMemory));
     layers.projectMemory = true;
@@ -219,7 +219,7 @@ export async function buildTeamInstructionStack(
 
   // 5. lessons-learned.md（D55：git 文件）
   const lessonsLearned = await readWorkspaceFile(
-    input.workspaceRoot,
+    fileWorkspaceRoot,
     '.agentdocs/lessons-learned.md',
   );
   if (lessonsLearned) {

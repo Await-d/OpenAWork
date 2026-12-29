@@ -669,6 +669,167 @@ describe('OfficeThreeCanvas · 生产数据接线与回退', () => {
     ).toContain('前端架构师');
   });
 
+  it('同部门同名成员：名册 / 3D 标签 / 选中卡展示带序号的消歧名称', () => {
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(() => null);
+    const roster = [
+      {
+        id: 'executor-a',
+        layer: 'executor',
+        specialty: 'custom',
+        displayName: '全栈工程师',
+        personaKey: 'executor:a',
+      },
+      {
+        id: 'executor-b',
+        layer: 'executor',
+        specialty: 'custom',
+        displayName: '全栈工程师',
+        personaKey: 'executor:b',
+      },
+    ];
+    const { container } = render(
+      <TeamRuntimeReferenceDataProvider
+        value={{
+          ...EMPTY_VIEW_DATA,
+          officeAgents: [],
+          sessions: [
+            {
+              id: 'reception-1',
+              metadataJson: JSON.stringify({ teamDefinition: { memberSlots: roster } }),
+              parentSessionId: null,
+              roleLayer: 'reception',
+              stateStatus: 'running',
+              title: '主会话',
+              updatedAt: '2026-12-25T00:00:00.000Z',
+              workspacePath: null,
+            },
+          ],
+          topSummary: {
+            title: '团队工作空间',
+            memberCount: '2 成员',
+            onlineCount: '0 在线',
+            status: '待命中',
+            description: '',
+          },
+        }}
+      >
+        <OfficeThreeCanvas
+          selectedAgentId=""
+          runtimeStatus="running"
+          selectedSessionTitle={null}
+          onSelectAgent={vi.fn()}
+          receptionSessionId="reception-1"
+        />
+      </TeamRuntimeReferenceDataProvider>,
+    );
+    const rosterEl = screen.getByRole('complementary', { name: '团队名册' });
+    expect(within(rosterEl).getByText('全栈工程师 #1')).toBeTruthy();
+    expect(within(rosterEl).getByText('全栈工程师 #2')).toBeTruthy();
+    expect(
+      container.querySelector('.team-studio__tag[data-agent="executor:a"]')?.textContent,
+    ).toContain('全栈工程师 #1');
+    expect(
+      container.querySelector('.team-studio__tag[data-agent="executor:b"]')?.textContent,
+    ).toContain('全栈工程师 #2');
+
+    fireEvent.click(within(rosterEl).getByRole('button', { name: /全栈工程师 #2/ }));
+    const card = container.querySelector('.ts-sel-card') as HTMLElement;
+    expect(within(card).getByText('全栈工程师 #2')).toBeTruthy();
+  });
+
+  it('同一 personaKey 的多个运行中会话在 3D 视图各自成成员，可分别选中查看对应会话', async () => {
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(() => null);
+    const roster = [
+      {
+        id: 'executor-frontend',
+        layer: 'executor',
+        specialty: 'frontend',
+        displayName: '前端开发者',
+        personaKey: 'executor:frontend',
+      },
+    ];
+    useLayerStore.setState({
+      nodes: new Map([
+        [
+          's-1',
+          {
+            sessionId: 's-1',
+            roleLayer: 'executor' as const,
+            parentSessionId: 'reception-1',
+            state: 'running' as const,
+            personaKey: 'executor:frontend',
+            displayName: '前端开发者',
+            title: '任务一',
+          },
+        ],
+        [
+          's-2',
+          {
+            sessionId: 's-2',
+            roleLayer: 'executor' as const,
+            parentSessionId: 'reception-1',
+            state: 'running' as const,
+            personaKey: 'executor:frontend',
+            displayName: '前端开发者',
+            title: '任务二',
+          },
+        ],
+      ]),
+    });
+    const { container } = render(
+      <TeamRuntimeReferenceDataProvider
+        value={{
+          ...EMPTY_VIEW_DATA,
+          officeAgents: [],
+          sessions: [
+            {
+              id: 'reception-1',
+              metadataJson: JSON.stringify({ teamDefinition: { memberSlots: roster } }),
+              parentSessionId: null,
+              roleLayer: 'reception',
+              stateStatus: 'running',
+              title: '主会话',
+              updatedAt: '2026-12-25T00:00:00.000Z',
+              workspacePath: null,
+            },
+          ],
+          topSummary: {
+            title: '团队工作空间',
+            memberCount: '2 成员',
+            onlineCount: '2 在线',
+            status: '运行中',
+            description: '',
+          },
+        }}
+      >
+        <OfficeThreeCanvas
+          selectedAgentId=""
+          runtimeStatus="running"
+          selectedSessionTitle={null}
+          onSelectAgent={vi.fn()}
+          receptionSessionId="reception-1"
+        />
+      </TeamRuntimeReferenceDataProvider>,
+    );
+    const rosterEl = screen.getByRole('complementary', { name: '团队名册' });
+    expect(within(rosterEl).getByText('前端开发者 #1')).toBeTruthy();
+    expect(within(rosterEl).getByText('前端开发者 #2')).toBeTruthy();
+    expect(container.querySelectorAll('.team-studio__tag')).toHaveLength(2);
+    expect(
+      container.querySelector('.team-studio__tag[data-agent="executor:frontend"]')?.textContent,
+    ).toContain('前端开发者 #1');
+    expect(
+      container.querySelector('.team-studio__tag[data-agent="layer:executor:s-2"]')?.textContent,
+    ).toContain('前端开发者 #2');
+
+    fireEvent.click(within(rosterEl).getByRole('button', { name: /前端开发者 #2/ }));
+    await waitFor(() => {
+      expect(
+        container.querySelector('[data-testid="conversation-mock"][data-session-id="s-2"]'),
+      ).toBeTruthy();
+    });
+  });
+
   it('成员实时动作与最新对话：substate 显示为动作，对话面板上报的最新消息 / 流式状态显示在名册、3D 标签与选中卡', async () => {
     vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(() => null);
     const roster = [

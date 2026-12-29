@@ -168,14 +168,22 @@ export function getRoleLayerIdentity(roleLayer: string | null | undefined): Role
   return IDENTITY_BY_LAYER[roleLayer] ?? FALLBACK_IDENTITY;
 }
 
+/**
+ * 把 agentId（层级名 / 内置 agent / 别名）反解为团队层级 key；
+ * 找不到时返回 null。供「同一层的历史消息与流式占位消息必须同组」等场景归一化身份。
+ */
+export function resolveRoleLayerFromAgentId(agentId: string | null | undefined): string | null {
+  if (!agentId) return null;
+  const normalized = agentId.trim();
+  if (!normalized) return null;
+  return ROLE_LAYER_BY_AGENT_ID[normalized] ?? ROLE_LAYER_BY_BUILTIN_AGENT[normalized] ?? null;
+}
+
 /** 优先按 agentId 反解到团队层级身份；找不到时回退到中性身份。 */
 export function getRoleLayerIdentityFromAgentId(
   agentId: string | null | undefined,
 ): RoleLayerIdentity {
-  if (!agentId) return FALLBACK_IDENTITY;
-  const normalized = agentId.trim();
-  if (!normalized) return FALLBACK_IDENTITY;
-  const layer = ROLE_LAYER_BY_AGENT_ID[normalized] ?? ROLE_LAYER_BY_BUILTIN_AGENT[normalized];
+  const layer = resolveRoleLayerFromAgentId(agentId);
   return layer ? (IDENTITY_BY_LAYER[layer] ?? FALLBACK_IDENTITY) : FALLBACK_IDENTITY;
 }
 

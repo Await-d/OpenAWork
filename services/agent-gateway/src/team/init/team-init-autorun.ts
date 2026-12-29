@@ -29,6 +29,7 @@ import {
   writeTeamInitState,
 } from './team-init-store.js';
 import { runTeamInitSteps } from './team-init-runner.js';
+import { autoBindToolsPerLayer } from './team-init-tool-binding.js';
 import { publishTeamEvent } from '../../handoff/bus/team-events-bus.js';
 import { logGatewayWarn } from '../../infra/gateway-logger.js';
 
@@ -88,19 +89,6 @@ function activateDeferredEmptyProjectInit(input: {
   let changed = false;
   const goalPreview = input.taskGoal.slice(0, 240);
   const nextSteps = input.state.steps.map((step) => {
-    if (step.key === 'bind-tools-per-layer' && step.status === 'not_applicable') {
-      changed = true;
-      return {
-        ...step,
-        title: '按首个目标绑定工具能力',
-        description: '已收到首个项目目标，自动为执行 / 规划等层级推荐并绑定合适的 skill 与 MCP。',
-        status: 'proposed' as const,
-        requiresConfirm: false,
-        usesLlm: true,
-        error: null,
-        result: { activatedBy: 'first-user-goal', taskGoalPreview: goalPreview },
-      };
-    }
     if (step.key === 'scaffold-memory' && step.status === 'not_applicable') {
       changed = true;
       return {
@@ -146,6 +134,15 @@ export async function ensureTeamInitBeforeTask(input: {
   if (!ctx?.teamInit) {
     return { ran: false, executedSteps: [], failedSteps: [], state: null, reason: 'no-plan' };
   }
+  if (ctx.workspaceRemote) {
+    return {
+      ran: false,
+      executedSteps: [],
+      failedSteps: [],
+      state: ctx.teamInit,
+      reason: 'ssh-remote-unsupported',
+    };
+  }
 
   const taskGoal = normalizeTaskGoal(input.taskGoal);
 
@@ -176,16 +173,31 @@ export async function ensureTeamInitBeforeTask(input: {
         skipReason = 'no-plan';
         return;
       }
-      const state = activateDeferredEmptyProjectInit({
+      let state = activateDeferredEmptyProjectInit({
         sessionId: input.sessionId,
         userId: input.userId,
         state: fresh.teamInit,
         taskGoal,
       });
+      // 已跳过 → 不再自动绑定或执行，尊重用户选择。
+      if (state.phase === 'skipped') {
+        latestState = state;
+        skipReason = state.phase;
+        return;
+      }
+      const bindStep = state.steps.find((step) => step.key === 'bind-tools-per-layer');
+      if (bindStep?.status === 'not_applicable' && !state.bindings.perLayer.executor) {
+        const boundState = await autoBindToolsPerLayer({
+          ...fresh,
+          teamInit: state,
+          taskGoal,
+        });
+        if (boundState) state = boundState;
+      }
       latestState = state;
 
-      // 已结束（用户手动跑完 / 显式跳过）→ 不再自动跑，尊重用户选择。
-      if (state.phase === 'completed' || state.phase === 'skipped') {
+      // 已完成 → 不再自动跑，尊重用户选择。
+      if (state.phase === 'completed') {
         skipReason = state.phase;
         return;
       }

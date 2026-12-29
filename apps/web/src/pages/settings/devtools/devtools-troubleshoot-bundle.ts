@@ -217,6 +217,9 @@ const TOOL_GUARD_MESSAGE_PREFIXES: readonly string[] = [
   '❌ changedFiles 超出 ownedPaths',
   // ownedPaths 写前守卫（`session/executor-write-scope-guard.ts`）的拒绝文案。
   '[write_outside_owned_paths]',
+  // 写前冲突守卫（`session/session-file-conflict-guard.ts`）：文件自上次读取后
+  // 被其它会话或外部编辑器修改，模型需重新 read 再重试，不是产品故障。
+  '[file_changed_since_read]',
   // 后台团队会话没有人工审批通道：命令含 `$()` / 反引号时 permission-ladder 直接
   // 拒绝（`tools/sandbox/permission-ladder.ts:892`）。这是既定的安全边界，模型按提示
   // 改写命令即可（2026-12-27 排障包里 15 条）。
@@ -225,6 +228,26 @@ const TOOL_GUARD_MESSAGE_PREFIXES: readonly string[] = [
   'repo_overview path must live under the repos cache',
   // bash 的 PATH / LD_* / DYLD_* 环境变量覆盖守卫（`tools/bash-tools.ts:173`）。
   'Environment variable overrides for PATH/LD_*/DYLD_* are not allowed.',
+  // 团队 handoff 指令（submit_execution_result / submit_review）的入参校验失败：
+  // `builtin-instructions.ts` 抛出 `参数校验失败：…`，tool-sandbox 统一加 `❌ ` 前缀。
+  '❌ 参数校验失败',
+  // `builtin-instructions-impl.ts` 的完成契约校验：status=completed 却带 blocked/fail 项。
+  '❌ status=completed 时 checklist 不得含 fail/blocked',
+];
+
+/**
+ * 无法用固定前缀表达的守卫文案（工具名等动态片段在前缀中间）。
+ *
+ * - sandbox 白名单 / SSH 远程工具的参数校验：`工具 "<name>" 参数校验失败：…`
+ *   （`tools/sandbox/whitelist.ts`、`tools/ssh-remote-execution.ts`）。英文路径
+ *   是 `Validation failed for tool`，中文路径必须同样归入 tool-guard，否则
+ *   desktop_automation 这类模型写错参数会全部落进「需人工判断」。
+ * - agentignore 路径保护拒绝：`Access denied: file "…" is protected by agentignore rules.`
+ *   （`workspace/agentignore-denial.ts`）——模型尝试读取受保护路径，不是产品缺陷。
+ */
+const TOOL_GUARD_MESSAGE_PATTERNS: readonly RegExp[] = [
+  /^工具 "[^"]+" 参数校验失败/,
+  /^Access denied: (?:file|directory) ".*" is protected by agentignore rules\./,
 ];
 
 /**
@@ -495,11 +518,13 @@ function classifyIssue(record: { message: string; output?: unknown }): IssueCate
   const guardTexts = [record.message, readCodeRunFailureMessage(record.output)].filter(
     (text): text is string => text !== null,
   );
-  const isToolGuard = guardTexts.some((text) =>
-    TOOL_GUARD_MESSAGE_PREFIXES.some((prefix) =>
-      stripRunCodeToolErrorEnvelope(text).startsWith(prefix),
-    ),
-  );
+  const isToolGuard = guardTexts.some((text) => {
+    const stripped = stripRunCodeToolErrorEnvelope(text);
+    return (
+      TOOL_GUARD_MESSAGE_PREFIXES.some((prefix) => stripped.startsWith(prefix)) ||
+      TOOL_GUARD_MESSAGE_PATTERNS.some((pattern) => pattern.test(stripped))
+    );
+  });
   if (isToolGuard) {
     return 'tool-guard';
   }

@@ -48,7 +48,6 @@ import {
 import type { InboundMessageRecord } from '../store/inbound-store.js';
 import { assertCanWriteArtifactPhase } from '../capability/layer-capabilities.js';
 import { writeTeamArtifactWorkspaceFile } from './artifact-workspace-files.js';
-import { shouldGrillIntent } from '../capability/grill-intent.js';
 import {
   applyPm1GrillAnswers,
   buildConfirmedPm1GrillSeed,
@@ -92,6 +91,11 @@ export interface ArtifactChainInput {
   handoff: HandoffRecord;
   /** 用户原始意图（从 handoff payload 提取） */
   sourceIntent: string;
+  /**
+   * 注入规划 prompt 的原始意图文本；长输入落盘时为文件索引，缺省回退 `sourceIntent`。
+   * 规则门禁 / 执行型快路径仍用 `sourceIntent`，不能用本字段替代。
+   */
+  promptSourceIntent?: string | null;
   /** 改写后意图 */
   rewrittenIntent: string;
   /** team workspace id（用于读 constitution） */
@@ -486,12 +490,14 @@ async function callLlmWithRetry(
       const ruleHints: Record<string, string> = {
         任务图具备并行度:
           '任务数 ≥ 4 时必须形成可并行批次：4–8 个任务至少 2 个可同时就绪，9–12 个至少 3 个，13 个及以上至少 4 个；禁止把所有任务写成 T001→T002→T003… 的单链（每个任务只依赖上一个）。请只保留真实共享文件/契约前置依赖，把文件清单互不重叠的独立模块或用户故事拆成共同依赖前置基础任务的 [P] 并行任务，并把集成收口/验证任务放到最后统一依赖前面并行任务。',
+        任务粒度合理:
+          '小改动不得过度拆分：本轮仅改动 ≤3 个源文件（文档 / 测试文件不计入）时必须收敛为 1–3 个任务（优先 1–2 个），把实现、测试与文档合并进同一任务或同一任务的验收项；不要按文件 / 测试 / 文档 / QA 单独拆成 4+ 个任务，也不要为凑并行度硬拆小改动。',
         复杂度评估字段完整:
           '“## 复杂度评估”必须同时写出七个维度：atomic_steps（原子步骤数）、parallel_streams（并行流）、persistence_needed（需要持久化计划及原因）、runtime_needed（需要独立运行时及原因）、executor_capabilities（执行器能力）、chosen_mode（路由结论）、routing_rationale（路由依据）；缺一不可，且 parallel_streams 必须与后续并行任务设计一致。',
         任务结构符合派发约定:
           '每个任务必须：编号唯一且只能引用前面已出现的任务作为 [DEPS]（不能自依赖、前向依赖或引用未知 ID）；标题必须是“[文件/模块路径] 动作 - 预期结果”；不要把任务拆成“确认/调研/分析/评估/梳理/整理/规划”等步骤性子任务。',
         共享文件仅由收口任务负责:
-          'package.json / lockfile / tsconfig / 构建配置 / 路由与模块注册表 / index 入口等共享文件只能交给最后的集成收口任务统一修改；[P] 并行任务的文件清单只能包含自己独占的业务文件，禁止在并行任务里写共享文件。',
+          '全局共享文件只能由单一任务负责且不得与其他任务同批执行：tsconfig / 构建配置 / 路由与模块注册表 / 包级 index 入口等交给最后的集成收口任务；package.json / lockfile / Cargo.toml 等依赖清单在无依赖升级时归收口任务，若 plan 要求依赖升级则归显式 Phase 0 任务并让后续任务用 [DEPS] 指向它；[P] 并行任务的文件清单只能包含自己独占的业务文件，禁止在并行任务里写全局共享文件。模块目录内的局部 index.ts / mod.rs 属于该模块自己的文件，可由对应模块任务独占，不要误移交收口任务。',
         任务包含检查点:
           '每个用户故事 / Phase 收尾必须单独写一行 `**检查点**：...`（粗体标签 + 中文冒号）',
         任务包含验收与验证字段:
@@ -897,7 +903,7 @@ export async function runArtifactChain(input: ArtifactChainInput): Promise<Artif
     );
     setC(SUBSTATES_C.SPEC_READY);
   } else {
-    const specUserMessage = `用户意图：${input.rewrittenIntent}\n\n原始表述：${input.sourceIntent}${projectContextBlock}${qualityFeedbackBlock}`;
+    const specUserMessage = `用户意图：${input.rewrittenIntent}\n\n原始表述：${input.promptSourceIntent ?? input.sourceIntent}${projectContextBlock}${qualityFeedbackBlock}`;
     specContent = await callLlmWithRetry(
       input.callLlm,
       SPEC_TEMPLATE_SYSTEM_INSTRUCTION,
@@ -935,14 +941,12 @@ export async function runArtifactChain(input: ArtifactChainInput): Promise<Artif
   }
 
   // ─── Step 2: grill 多轮澄清（frontier 引擎 + 确认门控，260914·T-12） ──────
-  // 触发：spec 标记了 [NEEDS CLARIFICATION]，或**用户原始意图**命中高影响（R3）。
-  // 不再检测 rewrittenIntent：那是 interaction-agent 扩写后的长文本，常包含「架构/迁移/方案」
-  // 等词导致 R3 误判，把「换成 Rust」这类明确需求误送进 grill 并卡住用户。
+  // 触发：spec 标记了 [NEEDS CLARIFICATION]（需要 AI 规划明确提出的澄清项）。
+  // 「高影响意图是否先 grill」由接待层路由 AI 统一判定（decision=GRILL），
+  // PM1 不再用关键词/分级规则对 sourceIntent 做二次判定，避免绕过 AI 误卡用户。
   // 问题来源统一走 agent-core 决策树；网关侧不实现澄清算法（§5.1 SSOT 铁律）。
   const allClarifications = parseClarifications(specContent);
-  const grillIntentText =
-    input.sourceIntent.trim().length > 0 ? input.sourceIntent : input.rewrittenIntent;
-  const grillTriggered = allClarifications.length > 0 || shouldGrillIntent(grillIntentText);
+  const grillTriggered = allClarifications.length > 0;
   // 质量评审退回的重规划沿用既有共识，不重复拷问用户。
   const isQualityRevision =
     typeof input.qualityFeedback === 'string' && input.qualityFeedback.trim().length > 0;
@@ -1388,8 +1392,15 @@ export async function runArtifactChain(input: ArtifactChainInput): Promise<Artif
   try {
     const { parseAllTasks, validateParsedTasks } =
       await import('../capability/dispatch-package.js');
+    const { checkPlanDependencyTaskCoverage } =
+      await import('../capability/planning-validation.js');
     const parsedTasks = parseAllTasks(finalTasksContent);
     const taskIssues = validateParsedTasks(parsedTasks);
+    const dependencyCoverageIssue = checkPlanDependencyTaskCoverage({
+      planContent: finalPlanContent,
+      tasksContent: finalTasksContent,
+    });
+    if (dependencyCoverageIssue) taskIssues.push(dependencyCoverageIssue);
 
     if (taskIssues.length > 0) {
       // tasks 格式不通过——让 LLM 修正
@@ -1402,7 +1413,9 @@ export async function runArtifactChain(input: ArtifactChainInput): Promise<Artif
         '- 每个任务标题必须使用"[文件/模块路径] 动作 - 预期结果"格式',
         '- 动作必须是可执行的动词+宾语（如"新增""修复""编写"），不能只是描述性文字',
         '- 每个任务块必须包含 `**文件**`、`**验收**`、`**依赖**`、`**验证**` 字段；有前置依赖时同时写进任务行 `[DEPS:T001,T002]`，无前置依赖时写 `[DEPS:无]` 并保持 `**依赖**：无` 一致',
-        '- 共享文件（package.json / lockfile / tsconfig / 路由与模块注册表 / index 入口等）只能放进一个显式依赖全部相关并行任务的收口任务；[P] 并行任务的文件清单只写自己独占的业务文件',
+        '- 全局共享文件只能由单一任务负责且不得与其他任务同批执行：tsconfig / 构建配置 / 路由与模块注册表 / 包级 index 入口等交给最后的集成收口任务；[P] 并行任务的文件清单只写自己独占的业务文件；模块局部 index.ts / mod.rs 属于模块自己的文件',
+        '- 如果 plan 要求新增/升级依赖：必须保留独立的 Phase 0 依赖升级任务，在文件清单列出 package.json / apps/web/package.json / pnpm-workspace.yaml / pnpm-lock.yaml / crates/server/Cargo.toml / Cargo.lock，并让后续任务用 [DEPS] 指向它（使其独立成批；不得只在备注里声称并入后续集成任务）',
+        '- SURFACE 按实际领域标注：数据库/持久化/schema/迁移/索引=data；3D 渲染/场景/组件/相机/布局/主题/Canvas 纹理/前端页面=ui',
         '- 示例：[apps/web/src/pages/login.tsx] 新增登录表单组件 - 用户可输入凭据并提交',
         '',
         '原始 tasks.md：',
@@ -1423,7 +1436,11 @@ export async function runArtifactChain(input: ArtifactChainInput): Promise<Artif
       // 再次校验修正后的 tasks
       const reparsedTasks = parseAllTasks(fixedTasks);
       const reIssues = validateParsedTasks(reparsedTasks);
-      if (reIssues.length === 0) {
+      const reCoverageIssue = checkPlanDependencyTaskCoverage({
+        planContent: finalPlanContent,
+        tasksContent: fixedTasks,
+      });
+      if (reIssues.length === 0 && !reCoverageIssue) {
         // 修正成功
         finalTasksContent = fixedTasks;
         persistPm1LlmTurn({
@@ -1453,10 +1470,19 @@ export async function runArtifactChain(input: ArtifactChainInput): Promise<Artif
 
   const finalValidation = validateTasksOutput(finalTasksContent);
   const { validateParsedTasks } = await import('../capability/dispatch-package.js');
+  const { checkPlanDependencyTaskCoverage } = await import('../capability/planning-validation.js');
   const finalIssues = validateParsedTasks(parseAllTasks(finalTasksContent));
-  if (!finalValidation.ok || finalIssues.length > 0) {
+  const finalDependencyCoverageIssue = checkPlanDependencyTaskCoverage({
+    planContent: finalPlanContent,
+    tasksContent: finalTasksContent,
+  });
+  if (!finalValidation.ok || finalIssues.length > 0 || finalDependencyCoverageIssue) {
     throw new PlanningFailure(
-      [...finalValidation.failed, ...finalIssues].join('；'),
+      [
+        ...finalValidation.failed,
+        ...finalIssues,
+        ...(finalDependencyCoverageIssue ? [finalDependencyCoverageIssue] : []),
+      ].join('；'),
       'recoverable',
     );
   }

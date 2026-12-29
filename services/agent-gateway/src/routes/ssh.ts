@@ -48,7 +48,11 @@ const connectionUpdateSchema = z.object({
   autoReconnect: z.boolean().optional(),
 });
 
-const bindSchema = z.object({ sessionId: z.string().min(1) });
+const bindSchema = z.object({
+  sessionId: z.string().min(1),
+  /** 可选：绑定同时指定远端工作目录；显式传 null 表示清空旧目录（回退远端 $HOME）。 */
+  workingDirectory: z.string().nullable().optional(),
+});
 const unbindSchema = z.object({ sessionId: z.string().min(1) });
 
 const fileQuerySchema = z.object({
@@ -383,6 +387,9 @@ export async function sshRoutes(app: FastifyInstance): Promise<void> {
         userId(request),
         parsed.sessionId,
         (request.params as { id: string }).id,
+        parsed.workingDirectory !== undefined
+          ? { workingDirectory: parsed.workingDirectory }
+          : undefined,
       );
       step.succeed(undefined, { sessionId: parsed.sessionId });
       return reply.send({ binding });

@@ -1,6 +1,9 @@
 /**
  * 完成硬契约：submit_execution_result / 升级 submit_review / soft|hard 模式
  */
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type * as DbModule from '../../infra/db.js';
 import type * as Builtin from '../../handoff/capability/builtin-instructions.js';
@@ -184,6 +187,7 @@ describe('submit_execution_result', () => {
 
     expect(result.ok).toBe(false);
     expect(result.errorCode).toBe('execution-evidence-required');
+    expect(String(result.message)).toContain('引用真实terminalId和原命令');
     const row = dbModule.sqliteGet<{ result_json: string }>(
       `SELECT result_json FROM handoff_records WHERE id = ?`,
       ['h-exec-1'],
@@ -192,6 +196,233 @@ describe('submit_execution_result', () => {
     expect(parsed['protocol']).toBe('submit_execution_result');
     expect(parsed['taskId']).toBe('T001');
     expect(Array.isArray(parsed['checklist'])).toBe(true);
+  });
+
+  it('同一 handoff 重复提交执行结果时复用同一 artifact，不产生重复 execution-result 记录', async () => {
+    seedRunningHandoff({
+      id: 'h-exec-dedupe',
+      toSessionId: SESSION_ID,
+      toRoleLayer: 'executor',
+      payload: {
+        goal: '实现登录',
+        taskMarkers: { taskId: 'T008' },
+        ownedPaths: ['src/auth'],
+      },
+    });
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const result = await builtin.invokeInstruction({
+        ctx: { callerLayer: 'executor', sessionId: SESSION_ID, userId: USER_ID },
+        instructionName: 'submit_execution_result',
+        rawArgs: {
+          taskId: 'T008',
+          status: 'completed',
+          changedFiles: ['src/auth/login.ts'],
+          checklist: [{ id: 'AC-001', status: 'pass', evidence: 'login endpoint returns 200' }],
+          summary: '已实现登录',
+          verification: ['curl /api/login'],
+        },
+      });
+      expect(result.ok).toBe(false);
+      expect(result.errorCode).toBe('execution-evidence-required');
+    }
+
+    const rows = dbModule.sqliteAll<{ id: string; version: number }>(
+      `SELECT id, version FROM artifacts WHERE session_id = ? AND title = ?`,
+      [SESSION_ID, 'execution-result:T008'],
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.version).toBe(2);
+    const handoffRow = dbModule.sqliteGet<{ result_json: string }>(
+      `SELECT result_json FROM handoff_records WHERE id = ?`,
+      ['h-exec-dedupe'],
+    );
+    expect(JSON.parse(handoffRow?.result_json ?? '{}').artifactId).toBe(rows[0]?.id);
+  });
+
+  it('docs 任务未核验时引导使用 read 证据而非强制运行测试/命令', async () => {
+    seedRunningHandoff({
+      id: 'h-exec-docs',
+      toSessionId: SESSION_ID,
+      toRoleLayer: 'executor',
+      payload: {
+        goal: '[docs/playtest-log.md] 整理复验记录',
+        taskMarkers: { taskId: 'T002' },
+        ownedPaths: ['docs/playtest-log.md'],
+        taskProfile: { kind: 'docs', surface: 'data' },
+      },
+    });
+
+    const result = await builtin.invokeInstruction({
+      ctx: { callerLayer: 'executor', sessionId: SESSION_ID, userId: USER_ID },
+      instructionName: 'submit_execution_result',
+      rawArgs: {
+        taskId: 'T002',
+        status: 'completed',
+        changedFiles: ['docs/playtest-log.md'],
+        checklist: [{ id: 'AC-001', status: 'pass', evidence: '已核对文档结构' }],
+        summary: '整理文档',
+      },
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.errorCode).toBe('execution-evidence-required');
+    expect(String(result.message)).toContain('文档任务无需运行测试/构建或启动服务');
+    expect(String(result.message)).toContain('{toolCallId, path}');
+    expect(String(result.message)).not.toContain('引用真实terminalId和原命令');
+  });
+
+  it('docs 任务本轮 read 的 {toolCallId, path} 可完成核验（part 挂在 assistant:N 消息上）', async () => {
+    seedRunningHandoff({
+      id: 'h-exec-docs-read',
+      toSessionId: SESSION_ID,
+      toRoleLayer: 'executor',
+      payload: {
+        goal: '[docs/playtest-log.md] 整理复验记录',
+        taskMarkers: { taskId: 'T003' },
+        ownedPaths: ['docs/playtest-log.md'],
+        taskProfile: { kind: 'docs', surface: 'data' },
+      },
+    });
+    const { appendSessionMessageV2 } = await import('../../message/message-v2-adapter.js');
+    dbModule.sqliteRun(`UPDATE sessions SET metadata_json = ? WHERE id = ?`, [
+      JSON.stringify({ workingDirectory: '/repo' }),
+      SESSION_ID,
+    ]);
+    const requestId = 'handoff:h-exec-docs-read';
+    const toolCallId = 'call_read_docs';
+    appendSessionMessageV2({
+      sessionId: SESSION_ID,
+      userId: USER_ID,
+      role: 'assistant',
+      clientRequestId: `${requestId}:assistant:1`,
+      content: [
+        {
+          type: 'tool_call',
+          toolCallId,
+          toolName: 'read',
+          input: { path: 'docs/playtest-log.md' },
+        },
+      ],
+    });
+    appendSessionMessageV2({
+      sessionId: SESSION_ID,
+      userId: USER_ID,
+      role: 'tool',
+      clientRequestId: `${requestId}:tool:${toolCallId}`,
+      replaceExisting: true,
+      content: [
+        {
+          type: 'tool_result',
+          toolCallId,
+          toolName: 'read',
+          output: {
+            path: '/repo/docs/playtest-log.md',
+            content: '# playtest log',
+            truncated: false,
+            byteLimitReached: false,
+          },
+          isError: false,
+        },
+      ],
+    });
+
+    const result = await builtin.invokeInstruction({
+      ctx: { callerLayer: 'executor', sessionId: SESSION_ID, userId: USER_ID },
+      instructionName: 'submit_execution_result',
+      rawArgs: {
+        taskId: 'T003',
+        status: 'completed',
+        changedFiles: ['docs/playtest-log.md'],
+        checklist: [
+          {
+            id: 'AC-001',
+            status: 'pass',
+            evidence: '已核对文档结构',
+            verificationRefs: [{ toolCallId, path: 'docs/playtest-log.md' }],
+          },
+        ],
+        summary: '整理文档',
+      },
+    });
+
+    expect(result.ok).toBe(true);
+  });
+
+  it('docs 任务不接受上一次 handoff 尝试的 read 证据', async () => {
+    seedRunningHandoff({
+      id: 'h-exec-docs-stale',
+      toSessionId: SESSION_ID,
+      toRoleLayer: 'executor',
+      payload: {
+        goal: '[docs/playtest-log.md] 整理复验记录',
+        taskMarkers: { taskId: 'T004' },
+        ownedPaths: ['docs/playtest-log.md'],
+        taskProfile: { kind: 'docs', surface: 'data' },
+      },
+    });
+    dbModule.sqliteRun(`UPDATE handoff_records SET retry_count = 1 WHERE id = ?`, [
+      'h-exec-docs-stale',
+    ]);
+    const { appendSessionMessageV2 } = await import('../../message/message-v2-adapter.js');
+    const toolCallId = 'call_read_stale';
+    appendSessionMessageV2({
+      sessionId: SESSION_ID,
+      userId: USER_ID,
+      role: 'assistant',
+      clientRequestId: 'handoff:h-exec-docs-stale:assistant:1',
+      content: [
+        {
+          type: 'tool_call',
+          toolCallId,
+          toolName: 'read',
+          input: { path: 'docs/playtest-log.md' },
+        },
+      ],
+    });
+    appendSessionMessageV2({
+      sessionId: SESSION_ID,
+      userId: USER_ID,
+      role: 'tool',
+      clientRequestId: `handoff:h-exec-docs-stale:tool:${toolCallId}`,
+      replaceExisting: true,
+      content: [
+        {
+          type: 'tool_result',
+          toolCallId,
+          toolName: 'read',
+          output: {
+            path: 'docs/playtest-log.md',
+            content: '# playtest log',
+            truncated: false,
+            byteLimitReached: false,
+          },
+          isError: false,
+        },
+      ],
+    });
+
+    const result = await builtin.invokeInstruction({
+      ctx: { callerLayer: 'executor', sessionId: SESSION_ID, userId: USER_ID },
+      instructionName: 'submit_execution_result',
+      rawArgs: {
+        taskId: 'T004',
+        status: 'completed',
+        changedFiles: ['docs/playtest-log.md'],
+        checklist: [
+          {
+            id: 'AC-001',
+            status: 'pass',
+            evidence: '已核对文档结构',
+            verificationRefs: [{ toolCallId, path: 'docs/playtest-log.md' }],
+          },
+        ],
+        summary: '整理文档',
+      },
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.errorCode).toBe('execution-evidence-required');
   });
 
   it('ownedPaths 越界时拒绝', async () => {
@@ -498,6 +729,48 @@ describe('submit_review', () => {
       [reviewerSessionId],
     );
     expect(artifactRow?.team_workspace_id).toBe('tw-review');
+  });
+
+  it('并行 reviewer 按 taskId 分别落盘 review-report-<taskId>.md，互不覆盖', async () => {
+    const workspaceRoot = mkdtempSync(join(tmpdir(), 'oaw-review-workspace-'));
+    try {
+      const seedReviewer = (sessionId: string, handoffId: string, taskId: string): void => {
+        dbModule.sqliteRun(
+          `INSERT INTO sessions (id, user_id, title, metadata_json, role_layer)
+           VALUES (?, ?, 'reviewer', ?, 'reviewer')`,
+          [sessionId, USER_ID, JSON.stringify({ workingDirectory: workspaceRoot })],
+        );
+        seedRunningHandoff({
+          id: handoffId,
+          toSessionId: sessionId,
+          toRoleLayer: 'reviewer',
+          payload: { goal: `评审 ${taskId}`, taskMarkers: { taskId } },
+        });
+      };
+      seedReviewer('s-review-t001', 'h-review-t001', 'T001');
+      seedReviewer('s-review-t002', 'h-review-t002', 'T002');
+
+      for (const [sessionId, taskId] of [
+        ['s-review-t001', 'T001'],
+        ['s-review-t002', 'T002'],
+      ] as const) {
+        const result = await builtin.invokeInstruction({
+          ctx: { callerLayer: 'reviewer', sessionId, userId: USER_ID },
+          instructionName: 'submit_review',
+          rawArgs: { taskId, verdict: 'pass', overallReason: `通过 ${taskId}` },
+        });
+        expect(result.ok).toBe(true);
+      }
+
+      expect(
+        readFileSync(join(workspaceRoot, '.agentdocs', 'review-report-T001.md'), 'utf8'),
+      ).toContain('T001');
+      expect(
+        readFileSync(join(workspaceRoot, '.agentdocs', 'review-report-T002.md'), 'utf8'),
+      ).toContain('T002');
+    } finally {
+      rmSync(workspaceRoot, { recursive: true, force: true });
+    }
   });
 
   it('显式 pass 与失败摘要冲突时按失败结果提交', async () => {

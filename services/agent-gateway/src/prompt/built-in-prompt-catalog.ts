@@ -276,7 +276,7 @@ const INTERNAL_SPECIALIST_RECORDS: readonly BuiltInPromptRecord[] = [
     'reception 路由分类器：从用户意图选择 direct/light/orchestrate/clarify/resume。',
     'handoff/runner/reception-router.ts#ROUTER_CLASSIFICATION_SYSTEM_PROMPT',
     ROUTER_CLASSIFICATION_SYSTEM_PROMPT,
-    '1.1.0',
+    '1.2.2',
   ),
   definePrompt(
     'internal.interaction-agent',
@@ -284,7 +284,7 @@ const INTERNAL_SPECIALIST_RECORDS: readonly BuiltInPromptRecord[] = [
     '团队 reception 的结构化意图改写模板；运行时插入用户意图与上下文。',
     'handoff/runner/reception-orchestrator.ts#INTERACTION_AGENT_PROMPT_TEMPLATE',
     INTERACTION_AGENT_PROMPT_TEMPLATE('{{intent}}', '{{context}}'),
-    '1.0.0',
+    '1.1.0',
   ),
   definePrompt(
     'internal.constitution-check',
@@ -316,7 +316,7 @@ const INTERNAL_SPECIALIST_RECORDS: readonly BuiltInPromptRecord[] = [
     'PM1 规划前的只读项目调查协议。',
     'handoff/runner/planning-investigation.ts#PLANNING_INVESTIGATION_SYSTEM_PROMPT',
     PLANNING_INVESTIGATION_SYSTEM_PROMPT,
-    '1.0.0',
+    '1.1.0',
   ),
   definePrompt(
     'internal.session-title',
@@ -356,7 +356,7 @@ const INTERNAL_SPECIALIST_RECORDS: readonly BuiltInPromptRecord[] = [
     'PM1 根据 plan/spec 生成可派发、可追踪的 tasks 清单。',
     'team-phase-c-content/plan-template.ts#PM1_TASKS_ROLE_INSTRUCTION',
     PM1_TASKS_ROLE_INSTRUCTION,
-    '1.4.0',
+    '1.4.2',
   ),
   definePrompt(
     'internal.pm1-executor-protocol',
@@ -388,7 +388,7 @@ const INTERNAL_SPECIALIST_RECORDS: readonly BuiltInPromptRecord[] = [
     'reception 对规则无法判断的请求判定实际编排深度。',
     'handoff/runner/orchestration-depth.ts#ORCHESTRATION_DEPTH_SYSTEM_PROMPT',
     ORCHESTRATION_DEPTH_SYSTEM_PROMPT,
-    '1.0.0',
+    '1.1.0',
   ),
   definePrompt(
     'internal.dispatch-planning',
@@ -602,12 +602,12 @@ export const BUILT_IN_ROLE_PROMPT_BASELINES: Readonly<
     sha256: '7aed8e4d53e967cd95eb3e4a8befb141eb1c4b88419e737b339bbf161e45b7e6',
   },
   'internal.reception-router': {
-    version: '1.1.0',
-    sha256: 'f89526c9e933c303cefa9ae40b2f2406b4155f512ba291ccef364546c219cf66',
+    version: '1.2.2',
+    sha256: '79f62a6d01675f026c2c621f968d632c1875516a3bf312eb4c2992d79c4cbe0e',
   },
   'internal.interaction-agent': {
-    version: '1.0.0',
-    sha256: '8c6b6254574fc4a1218ee85927b1f28b9ce30c2c5b921ee93a6644ba2773fb2d',
+    version: '1.1.0',
+    sha256: '8fa5334ec604598c3f745c98b67399c09edc68e392193c7fd21eee9b470e4c3f',
   },
   'internal.constitution-check': {
     version: '1.0.0',
@@ -622,8 +622,8 @@ export const BUILT_IN_ROLE_PROMPT_BASELINES: Readonly<
     sha256: '81c0caceac61b0dc8ea6c7d6129624c29c47b8089ee074ae93a29e19a8b6eb96',
   },
   'internal.planning-investigation': {
-    version: '1.0.0',
-    sha256: '79a1ee1f141ca36097804a9b5913fc2b0f415f6183ea359a241bc4efb3a70e68',
+    version: '1.1.0',
+    sha256: '1457715ece7c480699519b4188e323f1ccaed82d87ff648cc26fe9a70a325d96',
   },
   'internal.session-title': {
     version: '1.0.0',
@@ -642,8 +642,8 @@ export const BUILT_IN_ROLE_PROMPT_BASELINES: Readonly<
     sha256: '07e9521c7ab9c0120ab56e5f6d0e99a2ec563fff3d139a5d9c3fc7426a7b923f',
   },
   'internal.pm1-tasks': {
-    version: '1.4.0',
-    sha256: 'b13087e44cedc7efafd29f5589b85da11eaa8247cb7bd3ca2e0edf267885a0e8',
+    version: '1.4.2',
+    sha256: 'dfbd99f3f4d5fb981d57c1ab4414605fddd8d235014d416a984e40878a335fa0',
   },
   'internal.pm1-executor-protocol': {
     version: '1.1.0',
@@ -658,8 +658,8 @@ export const BUILT_IN_ROLE_PROMPT_BASELINES: Readonly<
     sha256: '60c1d5ab3399c182aaa92a7ad245984d51105ac4af4373a4c542c5569f32dc97',
   },
   'internal.orchestration-depth': {
-    version: '1.0.0',
-    sha256: '9dbd4a99fc07aedc77518a1a586cfeb5f75c2e62ddee3f6739ecbb0e067b5328',
+    version: '1.1.0',
+    sha256: '594b4aa388f96392afc170165dc116edbe4d2b17ac8a0ca0e8dc626b7f34d5a9',
   },
   'internal.dispatch-planning': {
     version: '1.0.0',

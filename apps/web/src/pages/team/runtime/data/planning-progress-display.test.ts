@@ -36,16 +36,16 @@ describe('planning-progress-display', () => {
     expect(formatPlanningProgressHeartbeat(1_000, 121_000)).toBe('2 分钟前');
   });
 
-  it('调用中摘要包含阶段、尝试次数、阶段耗时与最近心跳', () => {
+  it('调用中摘要包含阶段、模型调用次数、阶段耗时与最近心跳', () => {
     const summary = formatPlanningProgressSummary(makeEntry(), 11_000);
     expect(summary).toContain('正在调用规划模型「生成方案 Plan」');
     expect(summary).toContain('模型请求中');
-    expect(summary).toContain('第 1 次尝试');
+    expect(summary).toContain('第 1 次模型调用');
     expect(summary).toContain('阶段耗时 10 秒');
     expect(summary).toContain('最近心跳 10 秒前');
   });
 
-  it('重试等待摘要包含倒计时、下一次尝试、原因与阶段耗时', () => {
+  it('重试等待摘要包含倒计时、下一次模型调用、原因与阶段耗时', () => {
     const summary = formatPlanningProgressSummary(
       makeEntry({
         status: 'retrying',
@@ -56,7 +56,7 @@ describe('planning-progress-display', () => {
       }),
       11_000,
     );
-    expect(summary).toContain('模型重试等待中（10 秒后开始第 2 次）');
+    expect(summary).toContain('模型重试等待中（10 秒后开始第 2 次模型调用）');
     expect(summary).toContain('「生成方案 Plan」阶段耗时 10 秒');
     expect(summary).toContain('原因：Provider is overloaded');
     expect(summary).toContain('最近心跳 10 秒前');

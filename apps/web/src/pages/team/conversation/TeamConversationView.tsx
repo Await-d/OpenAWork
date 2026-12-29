@@ -67,6 +67,9 @@ import {
 import { TeamInitModal } from './extras/TeamInitModal.js';
 import { TeamChangesPanelModal } from './extras/TeamChangesPanelModal.js';
 import { TeamRunEventsPreview } from './extras/TeamRunEventsPreview.js';
+import { TeamPlanningProgressCard } from './extras/TeamPlanningProgressCard.js';
+import { getTeamMessagePreviewText } from './extras/team-message-content.js';
+import { useTeamPlanningProgress } from '../runtime/hooks/use-team-planning-progress.js';
 import type { LayerMessages } from './extras/team-layer-messages.js';
 import type { MultiLayerViewMode, ViewMode } from './extras/TeamViewModeToggle.js';
 import { TeamConversationLayerSidePanel } from './TeamConversationLayerSidePanel.js';
@@ -762,6 +765,7 @@ export function TeamConversationView({
     // 磁盘型附件按会话取流：把本视图的会话带进渲染层。
     sessionId,
     visibleStreaming: state.visibleStreaming,
+    activeStreamClientRequestId: state.activeStreamClientRequestId ?? null,
     streamBuffer: state.streamBuffer,
     streamingSegments: state.streamingSegments,
     buildEntryActions,
@@ -784,6 +788,18 @@ export function TeamConversationView({
     activeProvider,
   });
   const activeModelTooltip = buildTeamActiveModelTooltip(activeProvider, activeModelOption);
+  const { progress: planningProgress, now: planningProgressNow } = useTeamPlanningProgress({
+    sessionId,
+  });
+  const planningLatestPreview = planningProgress
+    ? (() => {
+        const child = state.childSessions.find((item) => item.id === planningProgress.sessionId);
+        const latestAssistant = child?.messages.findLast(
+          (message) => message.role === 'assistant' && message.content.trim().length > 0,
+        );
+        return latestAssistant ? getTeamMessagePreviewText(latestAssistant, 180) : null;
+      })()
+    : null;
   const fastEnabled = activeProvider?.openaiFastMode === true;
   // Fast 模式复用 chat 的同一份 hook（写设置服务 + 就地更新 providers），
   // 不在 team 侧维护副本。
@@ -875,6 +891,7 @@ export function TeamConversationView({
     streamBuffer: state.streamBuffer,
     streamingSegments: state.streamingSegments,
     visibleStreaming: state.visibleStreaming,
+    activeStreamClientRequestId: state.activeStreamClientRequestId ?? null,
   });
 
   const layerMessagesSignature = buildLayerMessagesSignature(multiLayerMessages);
@@ -1158,6 +1175,18 @@ export function TeamConversationView({
                   实时执行流 / 待澄清面板等需要常驻在输入框上方的控件走
                   fixedAfterMessages（滚动区外、composer 上方）。 */}
                   {afterMessages}
+                  {/* 上游规划（PM1/PM2）是非流式调用：在模型返回前用进度卡展示
+                  当前阶段/尝试次数/心跳/重试原因，避免主对话只有接待层静态消息时
+                  看起来像卡住；返回后该层规划对话会通过子会话消息更新。 */}
+                  {planningProgress && !readOnly && !soloMode ? (
+                    <TeamPlanningProgressCard
+                      progress={planningProgress}
+                      now={planningProgressNow}
+                      modelLabel={activeModelOption?.label ?? null}
+                      latestMessagePreview={planningLatestPreview}
+                      onOpenSession={onOpenSession}
+                    />
+                  ) : null}
                   {/* typing 占位固定压在对话流最末尾：尾随内容一律排在上面，
                   避免「正在思考」提示下面还跟着消息内容。 */}
                   <TeamRoleTypingIndicator

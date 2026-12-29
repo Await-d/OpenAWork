@@ -16,9 +16,10 @@
  *   - docs/team-architecture-l1-3-streaming-handoff-spec.md §1.1.3
  */
 
+import { z } from 'zod';
 import { sqliteGet, sqliteRun as dbSqliteRun, sqliteTransaction } from '../../infra/db.js';
 import { recordInboundOutcome } from '../store/inbound-delivery.js';
-import { isDepthUpgradeIntent, type OrchestrationDepth } from './orchestration-depth.js';
+import type { OrchestrationDepth } from './orchestration-depth.js';
 import { recordTeamRuntimeIncident } from '../../team/team-runtime-diagnostics-store.js';
 import { createHash, randomUUID } from 'node:crypto';
 import type { TeamReasoningEffort } from '@openAwork/shared';
@@ -34,30 +35,24 @@ import {
   getSessionMessageByRequestId,
 } from '../../message/message-v2-adapter.js';
 import { logGatewayWarn } from '../../infra/gateway-logger.js';
-import type { InputImageContent } from '@openAwork/shared';
+import type { InputImageContent, UserInputFileMeta } from '@openAwork/shared';
 import { buildUserInputContent } from '../../message/input-image-content.js';
 import {
-  hasPlanChangeIntent,
-  isDirectExecutionOperationIntent,
-  isIntentRewriteDriftedFromSource,
-  isResumeCommandIntent,
-  isTaskExecutionCommandIntent,
-  routeByRules,
-  routeByLlm,
-  shouldAdoptWorkspaceArtifactsForIntent,
-  shouldUseExecutionFastPath,
-  type RouteResult,
-} from './reception-router.js';
-import { isBareConfirmationIntent } from '../capability/discussion-intent.js';
+  attachUserInputFileMeta,
+  buildBoundedUserInputPromptText,
+  findUserInputFileMeta,
+  maybeOffloadUserInputContent,
+  userInputFileMatchesText,
+} from '../../session/user-input-file-offload.js';
+import { emptyReceptionStrategy, routeByLlm, type RouteResult } from './reception-router.js';
 import { buildReceptionConversationHistory } from './reception-conversation-history.js';
 import { formatWorkspaceTaskSnapshotForPrompt } from '../../team/workspace-task-snapshot.js';
+import { logTeamAudit } from '../../team/team-audit-store.js';
 import {
   advanceReceptionGrill,
   clearReceptionGrill,
-  formatFrontierPrompt,
   persistReceptionGrill,
   readReceptionGrill,
-  startReceptionGrill,
 } from './reception-grill-runner.js';
 import {
   buildGrillConfirmation,
@@ -69,7 +64,9 @@ import {
 } from '../../team/team-auxiliary-instruction-stack.js';
 import {
   FALLBACK_ACK_ALREADY_RUNNING,
+  FALLBACK_ACK_CANCELLED_ACTIVE_HANDOFF,
   FALLBACK_ACK_DEFERRED_ACTIVE_HANDOFF,
+  FALLBACK_ACK_NO_ACTIVE_TEAM_WORK,
   FALLBACK_ACK_NO_LLM,
   FALLBACK_ACK_ORCHESTRATION_IN_FLIGHT,
   buildFastLaneAck,
@@ -84,6 +81,7 @@ import {
   hasActiveTeamWorkForReception,
   supersedeFailedHandoffsForNewRound,
 } from './reception-round-guards.js';
+import { supersedeActiveTeamWork } from './reception-supersede.js';
 import {
   buildRouteLlmContext,
   loadWorkspaceSnapshotForReception,
@@ -116,16 +114,26 @@ export const INTERACTION_AGENT_PROMPT_TEMPLATE = (
 
 用户意图：${intent}${contextBlock}
 
-请按以下格式输出：
-【改写结果】<改写后的结构化意图，含已采用的关键假设>
-【推荐角色】<planner/researcher/executor/reviewer>
-【下一步】<推荐的下一步动作>`;
+请调用工具返回结构化字段：
+- rewrittenIntent：改写后的结构化意图，含已采用的关键假设
+- recommendedRole：planner / researcher / executor / reviewer 之一
+- recommendedNextStep：推荐的下一步动作
+- preservesOriginalGoal：改写结果是否完整保留了用户原始动作与最终目标（未把部署 / 运行等执行目标改写成补文档、补证据、旧任务线等旁支工作）
+- directExecutionOperation：改写后的目标是否是对已有项目/服务的直接执行型操作（部署 / 启动 / 重启 / 运行容器服务等），不是研发改造、提问或文档任务`;
 
-function extractField(text: string, label: string): string | null {
-  const pattern = new RegExp(`【${label}】(.+?)(?:【|$)`, 's');
-  const match = pattern.exec(text);
-  return match?.[1]?.trim() ?? null;
-}
+export const INTERACTION_AGENT_TOOL_NAME = 'submit_intent_rewrite';
+export const INTERACTION_AGENT_TOOL_DESCRIPTION =
+  '提交意图改写结果及是否保持原始目标、是否直接执行操作等结构化字段。必须调用本工具。';
+
+export const interactionAgentRewriteSchema = z.object({
+  rewrittenIntent: z.string().min(1),
+  recommendedRole: z.string().min(1),
+  recommendedNextStep: z.string().min(1),
+  preservesOriginalGoal: z.boolean(),
+  directExecutionOperation: z.boolean(),
+});
+
+export type InteractionAgentRewrite = z.infer<typeof interactionAgentRewriteSchema>;
 
 function normalizeReceptionStreamClientRequestId(raw: string): string {
   if (raw.length <= 128) {
@@ -159,6 +167,13 @@ export interface OrchestrateReceptionInput {
   receptionSessionId: string;
   /** 用户输入的原始 intent */
   userIntent: string;
+  /**
+   * 长输入落盘后的文件索引元数据（由 team inbound 落库时生成）。
+   *
+   * 存在时：模型侧 prompt 改用文件索引文本（避免超长原文在多层辅助 LLM 里反复
+   * 放大），而规则匹配 / 续接 / 取消等确定性判据仍使用原始 `userIntent`。
+   */
+  userInputFile?: UserInputFileMeta;
   inputParts?: InputImageContent[];
   /** 可选上下文摘要 */
   context?: string | null;
@@ -235,10 +250,19 @@ export function persistReceptionUserMessage(input: {
   receptionSessionId: string;
   userIntent: string;
   inputParts?: InputImageContent[];
+  userInputFile?: UserInputFileMeta;
   streamClientRequestId?: string | null;
 }): void {
-  const content = buildUserInputContent(input.userIntent, input.inputParts);
-  if (content.length === 0) return;
+  const baseContent = buildUserInputContent(input.userIntent, input.inputParts);
+  if (baseContent.length === 0) return;
+  const content =
+    input.userInputFile && userInputFileMatchesText(input.userInputFile, input.userIntent)
+      ? attachUserInputFileMeta(baseContent, input.userInputFile)
+      : maybeOffloadUserInputContent({
+          sessionId: input.receptionSessionId,
+          userId: input.userId,
+          content: baseContent,
+        });
   try {
     appendSessionMessageV2({
       sessionId: input.receptionSessionId,
@@ -252,6 +276,32 @@ export function persistReceptionUserMessage(input: {
       `[reception-orchestrator] persistReceptionUserMessage 失败：${err instanceof Error ? err.message : String(err)}`,
     );
   }
+}
+
+/**
+ * 解析本轮用户输入的长输入文件索引；未达阈值 / 写盘失败 / SSH 工作区返回 null。
+ *
+ * 与 inbound 落库路径共用同一套 `maybeOffloadUserInputContent`，保证直接调用
+ * orchestrator（不经过 inbound HTTP）的路径也有一致的文件引用语义。
+ */
+function resolveReceptionUserInputFile(input: {
+  sessionId: string;
+  userId: string;
+  userIntent: string;
+  inputParts?: InputImageContent[];
+  userInputFile?: UserInputFileMeta;
+}): UserInputFileMeta | null {
+  if (input.userInputFile && userInputFileMatchesText(input.userInputFile, input.userIntent)) {
+    return input.userInputFile;
+  }
+  const content = buildUserInputContent(input.userIntent, input.inputParts);
+  if (content.length === 0) return null;
+  const offloaded = maybeOffloadUserInputContent({
+    sessionId: input.sessionId,
+    userId: input.userId,
+    content,
+  });
+  return findUserInputFileMeta(offloaded);
 }
 
 /**
@@ -305,6 +355,26 @@ export async function orchestrateReceptionInput(
   );
   if (existing) return { triggered: true, handoffId: existing.id };
 
+  // 兜底：调用方未带 userInputFile（例如直接调用 orchestrator 的旧路径）时在这里补做
+  // 长输入落盘；短文本不会产生文件 I/O。
+  const resolvedUserInputFile = resolveReceptionUserInputFile({
+    sessionId: input.receptionSessionId,
+    userId: input.userId,
+    userIntent: input.userIntent,
+    inputParts: input.inputParts,
+    ...(input.userInputFile ? { userInputFile: input.userInputFile } : {}),
+  });
+  if (resolvedUserInputFile) {
+    if (input.userInputFile !== resolvedUserInputFile) {
+      input = { ...input, userInputFile: resolvedUserInputFile };
+    }
+  } else if (input.userInputFile) {
+    // 调用方带来的元数据与当前 userIntent 不匹配（例如 grill 确认改写）时丢弃，
+    // 避免把旧文件索引挂到新正文上。
+    const { userInputFile: _mismatched, ...withoutUserInputFile } = input;
+    input = withoutUserInputFile;
+  }
+
   // 1. 立刻把用户输入写入消息流（仅在 persistUser=true 时）
   if (persistUser) {
     persistReceptionUserMessage({
@@ -312,6 +382,7 @@ export async function orchestrateReceptionInput(
       receptionSessionId: input.receptionSessionId,
       userIntent: input.userIntent,
       inputParts: input.inputParts,
+      ...(input.userInputFile ? { userInputFile: input.userInputFile } : {}),
       streamClientRequestId,
     });
   }
@@ -344,6 +415,11 @@ async function runReceptionOrchestrationBody(
   persistAck: boolean,
   streamClientRequestId: string,
 ): Promise<OrchestrateReceptionResult> {
+  // 长输入已落盘时，模型侧 prompt 只带文件索引 + 有界首尾节选（避免超长原文
+  // 在多层辅助 LLM 里反复放大）；payload / 审计仍保留原始 userIntent。
+  const modelUserIntent = input.userInputFile
+    ? buildBoundedUserInputPromptText(input.userInputFile, input.userIntent)
+    : input.userIntent;
   const activeHandoffExists = (): boolean => hasActiveHandoffFor(input.receptionSessionId);
   const activeTeamWorkExists = (): boolean =>
     hasActiveTeamWorkForReception(input.receptionSessionId);
@@ -517,17 +593,26 @@ async function runReceptionOrchestrationBody(
       if (persistAck) {
         writeAck(input.userId, input.receptionSessionId, '共识已确认，开始按此派发任务。');
       }
-      return await runReceptionOrchestrationBody(
-        {
-          ...input,
-          userIntent: confirmedIntent,
-          ...(inputParts.length ? { inputParts } : {}),
-          __skipGrill: true,
-          ...(confirmation ? { grillConfirmation: confirmation } : {}),
-        },
-        persistAck,
-        streamClientRequestId,
-      );
+      const confirmedUserInputFile = resolveReceptionUserInputFile({
+        sessionId: input.receptionSessionId,
+        userId: input.userId,
+        userIntent: confirmedIntent,
+        inputParts,
+        ...(input.userInputFile ? { userInputFile: input.userInputFile } : {}),
+      });
+      const nextInput: OrchestrateReceptionInput = {
+        ...input,
+        userIntent: confirmedIntent,
+        ...(inputParts.length ? { inputParts } : {}),
+        __skipGrill: true,
+        ...(confirmation ? { grillConfirmation: confirmation } : {}),
+      };
+      if (confirmedUserInputFile) {
+        nextInput.userInputFile = confirmedUserInputFile;
+      } else {
+        delete nextInput.userInputFile;
+      }
+      return await runReceptionOrchestrationBody(nextInput, persistAck, streamClientRequestId);
     }
 
     if (advanced.kind === 'cancelled') {
@@ -629,11 +714,10 @@ async function runReceptionOrchestrationBody(
     return auxiliaryContext;
   };
 
-  // ─── L1.2 b.router：意图路由判断 ─────────────────────────────────────────
-  // 规则做确定性预筛（问候/致谢→direct，空/极短→clarify），其余交给 LLM。
-  // LLM 同时看到用户输入和历史任务上下文，判断是 resume / orchestrate / direct / clarify。
-  // grill 确认后跳过重复路由：确认后的 intent 仍可能命中 grill/clarify 等分支，导致
-  // 反复回问或误判，故直接进入 orchestrate。
+  // ─── L1.2 b.router：AI 结构化意图路由 ────────────────────────────────────
+  // 所有自然语言意图与策略（路由路径、是否取消/替换/升级、是否沿用现有任务、
+  // 是否直接执行型操作、编排深度）统一由路由 AI 通过结构化工具调用返回；
+  // 代码侧只保留 approvedPlan / grill 已确认 / 空输入等确定性输入校验。
   const approvedPlan =
     typeof input.approvedPlan === 'string' && input.approvedPlan.trim().length > 0
       ? input.approvedPlan.trim()
@@ -647,27 +731,109 @@ async function runReceptionOrchestrationBody(
       decisionSource: 'rule',
       reason: '团队方案审批已通过，进入实施编排',
       orchestrationDepth: 'L2',
+      strategy: emptyReceptionStrategy({ supersedeActiveWork: true }),
     };
-  } else if (!input.__skipGrill && isResumeCommandIntent(input.userIntent)) {
-    if (activeHandoffExists()) {
-      return acknowledgeAlreadyRunning();
+  } else if (input.__skipGrill) {
+    // grill 确认后跳过重复路由：确认后的 intent 仍可能被再次判成 grill/clarify，
+    // 导致反复回问或误判，故直接进入 orchestrate（深度仍由 AI 判据决定）。
+    routeResult = {
+      decision: 'orchestrate',
+      decisionSource: 'rule',
+      reason: 'grill 已确认，跳过重复路由',
+      strategy: emptyReceptionStrategy(),
+    };
+  } else if (input.userIntent.trim().length === 0 && input.inputParts?.length) {
+    routeResult = {
+      decision: 'light',
+      decisionSource: 'rule',
+      reason: '纯图片输入交给接待模型理解',
+      strategy: emptyReceptionStrategy(),
+    };
+  } else if (input.userIntent.trim().length === 0) {
+    routeResult = {
+      decision: 'clarify',
+      decisionSource: 'rule',
+      reason: '输入为空',
+      clarifyKind: 'empty',
+      strategy: emptyReceptionStrategy(),
+    };
+  } else if (input.userIntent.trim().length <= 1) {
+    routeResult = {
+      decision: 'clarify',
+      decisionSource: 'rule',
+      reason: `输入过短（${input.userIntent.trim().length} 字符），无法判断意图`,
+      clarifyKind: 'too_short',
+      strategy: emptyReceptionStrategy(),
+    };
+  } else {
+    const resolvedAuxiliaryContext = await ensureAuxiliaryContext();
+    if (!resolvedAuxiliaryContext) {
+      if (persistAck) {
+        writeAck(input.userId, input.receptionSessionId, FALLBACK_ACK_NO_LLM);
+      }
+      return { triggered: false, reason: 'no-llm-config' };
     }
-    const resumeResult = await tryResumePreviousWork({
+    const { llmConfig, instructionPrefix } = resolvedAuxiliaryContext;
+    // 构建 LLM 路由上下文：让 LLM 看到上次任务的状态与对话历史，综合判断是否续接/
+    // 替换当前任务/沿用现有任务/直接执行操作。
+    const routeLlmContext = await buildRouteLlmContext({
       userId: input.userId,
       receptionSessionId: input.receptionSessionId,
-      userIntent: input.userIntent,
-      teamWorkspaceId: input.teamWorkspaceId ?? null,
-      persistAck,
       streamClientRequestId,
+      conversationHistory: getTurnConversationHistory(),
     });
-    if (resumeResult.handled && resumeResult.result) {
-      return resumeResult.result;
-    }
+
+    const { requestWorkflowLlmObject } = await import('../../routes/workflow-llm.js');
+    routeResult = await routeByLlm(
+      input.userIntent,
+      async ({ system, prompt, toolName, toolDescription, schema, signal }) => {
+        return requestWorkflowLlmObject({
+          apiBaseUrl: llmConfig.apiBaseUrl,
+          apiKey: llmConfig.apiKey,
+          model: llmConfig.model,
+          ...(llmConfig.providerType ? { providerType: llmConfig.providerType } : {}),
+          ...(llmConfig.upstreamProtocol ? { upstreamProtocol: llmConfig.upstreamProtocol } : {}),
+          ...(llmConfig.openaiFastMode === true ? { openaiFastMode: true } : {}),
+          signal,
+          system,
+          ...(input.inputParts?.length ? { inputParts: input.inputParts } : {}),
+          prompt: prependAuxiliaryTeamInstructionPrefix({
+            instructionPrefix,
+            prompt,
+          }),
+          schema,
+          toolName,
+          toolDescription,
+          temperature: 0.1,
+          usageContext: {
+            userId: input.userId,
+            sessionId: input.receptionSessionId,
+            layer: 'reception',
+            clientRequestId: streamClientRequestId,
+            ...(typeof llmConfig.inputPricePerMillion === 'number'
+              ? { inputPricePerMillion: llmConfig.inputPricePerMillion }
+              : {}),
+            ...(typeof llmConfig.outputPricePerMillion === 'number'
+              ? { outputPricePerMillion: llmConfig.outputPricePerMillion }
+              : {}),
+            ...(typeof llmConfig.cacheReadPricePerMillion === 'number'
+              ? { cacheReadPricePerMillion: llmConfig.cacheReadPricePerMillion }
+              : {}),
+            ...(typeof llmConfig.cacheWritePricePerMillion === 'number'
+              ? { cacheWritePricePerMillion: llmConfig.cacheWritePricePerMillion }
+              : {}),
+          },
+        });
+      },
+      routeLlmContext,
+      modelUserIntent,
+    );
   }
-  // ─── T-17 显式升级：用户要求「升级为完整流程」→ 强制完整链路（L3）───────
+
+  // ─── T-17 显式升级为完整流程：消费 AI 返回的策略字段 ──────────────────────
   // 优先尝试续接既有产物（PM1 读已有 spec/plan/tasks，不重复生成）；没有可复用
-  // 产物时仍按完整流程执行。升级请求不参与路由，避免被当成「太短」而回问。
-  if (!input.__skipGrill && isDepthUpgradeIntent(input.userIntent)) {
+  // 产物时仍按完整流程执行（L3）。
+  if (!approvedPlan && routeResult.strategy.upgradeToFullWorkflow) {
     if (activeHandoffExists()) {
       // 升级请求会创建/推进完整流程，与其它工作意图同口径：立即回执并转 deferred，
       // 等当前 reception 的活跃 handoff 收尾后自动处理。
@@ -680,102 +846,22 @@ async function runReceptionOrchestrationBody(
       teamWorkspaceId: input.teamWorkspaceId ?? null,
       persistAck,
       streamClientRequestId,
+      allowWorkspaceArtifactsReuse:
+        !routeResult.strategy.changeExistingPlan &&
+        (routeResult.strategy.continueExistingTask || routeResult.strategy.upgradeToFullWorkflow),
     });
     if (upgradeResume.handled && upgradeResume.result) {
       return upgradeResume.result;
     }
     routeResult = {
+      ...routeResult,
       decision: 'orchestrate',
-      decisionSource: 'rule',
-      reason: '用户要求升级为完整流程',
+      reason: `${routeResult.reason}（AI 判定升级为完整流程）`,
       orchestrationDepth: 'L3',
     };
-  } else if (input.__skipGrill) {
-    routeResult = {
-      decision: 'orchestrate',
-      decisionSource: 'rule',
-      reason: 'grill 已确认，跳过重复路由',
-    };
-  } else if (isBareConfirmationIntent(input.userIntent)) {
-    // 方案讨论中的裸确认（「对」「可以」）不再直接创建实施 handoff：
-    // 真正的实施入口是 ExitPlanMode 方案审批；这里继续以 clarify 只读对话
-    // 承接，由模型结合上下文决定是继续讨论还是发起方案审批。
-    routeResult = {
-      decision: 'discuss',
-      decisionSource: 'rule',
-      reason: '讨论阶段短确认不直接进入实施，继续 clarify 对话',
-    };
-  } else if (input.userIntent.trim().length === 0 && input.inputParts?.length) {
-    routeResult = {
-      decision: 'light',
-      decisionSource: 'rule',
-      reason: '纯图片输入交给接待模型理解',
-    };
-  } else {
-    const ruled = routeByRules(input.userIntent);
-    if (ruled) {
-      routeResult = ruled;
-    } else {
-      const resolvedAuxiliaryContext = await ensureAuxiliaryContext();
-      if (!resolvedAuxiliaryContext) {
-        if (persistAck) {
-          writeAck(input.userId, input.receptionSessionId, FALLBACK_ACK_NO_LLM);
-        }
-        return { triggered: false, reason: 'no-llm-config' };
-      }
-      const { llmConfig, instructionPrefix } = resolvedAuxiliaryContext;
-      // 构建 LLM 路由上下文：让 LLM 看到上次任务的状态，从而判断是否需要续接
-      const routeLlmContext = await buildRouteLlmContext({
-        userId: input.userId,
-        receptionSessionId: input.receptionSessionId,
-        streamClientRequestId,
-        conversationHistory: getTurnConversationHistory(),
-      });
-
-      const { requestWorkflowLlmCompletion } = await import('../../routes/workflow-llm.js');
-      routeResult = await routeByLlm(
-        input.userIntent,
-        async (prompt, signal) => {
-          return requestWorkflowLlmCompletion({
-            apiBaseUrl: llmConfig.apiBaseUrl,
-            apiKey: llmConfig.apiKey,
-            model: llmConfig.model,
-            ...(llmConfig.providerType ? { providerType: llmConfig.providerType } : {}),
-            ...(llmConfig.upstreamProtocol ? { upstreamProtocol: llmConfig.upstreamProtocol } : {}),
-            ...(llmConfig.openaiFastMode === true ? { openaiFastMode: true } : {}),
-            signal,
-            ...(input.inputParts?.length ? { inputParts: input.inputParts } : {}),
-            prompt: prependAuxiliaryTeamInstructionPrefix({
-              instructionPrefix,
-              prompt,
-            }),
-            temperature: 0.1,
-            usageContext: {
-              userId: input.userId,
-              sessionId: input.receptionSessionId,
-              layer: 'reception',
-              clientRequestId: streamClientRequestId,
-              ...(typeof llmConfig.inputPricePerMillion === 'number'
-                ? { inputPricePerMillion: llmConfig.inputPricePerMillion }
-                : {}),
-              ...(typeof llmConfig.outputPricePerMillion === 'number'
-                ? { outputPricePerMillion: llmConfig.outputPricePerMillion }
-                : {}),
-              ...(typeof llmConfig.cacheReadPricePerMillion === 'number'
-                ? { cacheReadPricePerMillion: llmConfig.cacheReadPricePerMillion }
-                : {}),
-              ...(typeof llmConfig.cacheWritePricePerMillion === 'number'
-                ? { cacheWritePricePerMillion: llmConfig.cacheWritePricePerMillion }
-                : {}),
-            },
-          });
-        },
-        routeLlmContext,
-      );
-    }
   }
 
-  // 规则直接判定为 orchestrate / resume 时也要在进入任何 await（深度判定、自动初始化）
+  // 路由判定为 orchestrate / resume 时也要在进入任何 await（深度判定、自动初始化）
   // 之前固定本轮历史快照，保证改写阶段拿到的是「本轮开始时」的活跃历史。
   if (routeResult.decision === 'orchestrate' || routeResult.decision === 'resume') {
     getTurnConversationHistory();
@@ -787,6 +873,34 @@ async function runReceptionOrchestrationBody(
   // 路由决策过程消息不写入 message_v2——用户不需要看到"路由判断：orchestrate"
   // 这样的内部过程信息。路由失败时静默降级继续，由后续路径（direct/light/orchestrate/
   // clarify/resume）的处理逻辑决定给用户展示什么。
+
+  // ─── 取消当前团队任务（AI 判定为 CANCEL）────────────────────────────────
+  if (routeResult.decision === 'cancel') {
+    const hadActiveWork = activeTeamWorkExists();
+    if (hadActiveWork) {
+      await supersedeActiveTeamWork({
+        userId: input.userId,
+        receptionSessionId: input.receptionSessionId,
+        reason: 'cancelled-by-user',
+        clientRequestId: streamClientRequestId,
+      });
+    }
+    setSubstate({
+      sessionId: input.receptionSessionId,
+      substate: SUBSTATES_RECEPTION.IDLE,
+      userId: input.userId,
+      roleLayer: 'reception',
+    });
+    if (persistAck) {
+      writeAckOnce(
+        input.userId,
+        input.receptionSessionId,
+        hadActiveWork ? FALLBACK_ACK_CANCELLED_ACTIVE_HANDOFF : FALLBACK_ACK_NO_ACTIVE_TEAM_WORK,
+        `${streamClientRequestId}:cancel-active:ack`,
+      );
+    }
+    return { triggered: false, reason: 'cancelled-active-work' };
+  }
 
   // ─── 路径 A：direct/light/discuss → b.companion 直接回答（走 stream） ──────
   // light 只读任务和 direct 前台消息都留在 reception：不自动初始化、不做意图改写、
@@ -882,29 +996,60 @@ async function runReceptionOrchestrationBody(
   // 非直答分支（clarify 除外）会创建/推进后台工作。只要接待层自身或整棵团队子树
   // 仍有活跃 handoff，就不能并行再起第二条 PM1/PM2 链；但主对话仍应即时响应：
   // 新工作意图回执后转 deferred，续接指令仅在没有接待层活跃 handoff 时才允许继续。
+  //
+  // 例外：用户明确要求「换方案 / 改技术栈 / 推翻当前做法」或纯中止时，旧链路必须
+  // 立即中止（而不是等它跑完），否则团队会先按已被推翻的方案把副作用做完，新观点
+  // 才轮到处理。中止只做取消（保留审计/消息），不走向回合回退的硬删语义。
+  let supersededActiveWork = false;
   if (routeResult.decision !== 'clarify') {
+    const depthUpgradeIntent = routeResult.strategy.upgradeToFullWorkflow;
+    const supersedeRequested =
+      !depthUpgradeIntent && (Boolean(approvedPlan) || routeResult.strategy.supersedeActiveWork);
+
     if (routeResult.decision === 'resume') {
-      if (activeHandoffExists()) return acknowledgeAlreadyRunning();
+      if (activeHandoffExists()) {
+        if (supersedeRequested && activeTeamWorkExists()) {
+          supersededActiveWork = true;
+          await supersedeActiveTeamWork({
+            userId: input.userId,
+            receptionSessionId: input.receptionSessionId,
+            reason: 'superseded-by-new-intent',
+            clientRequestId: streamClientRequestId,
+          });
+        } else {
+          return acknowledgeAlreadyRunning();
+        }
+      }
     } else if (activeTeamWorkExists()) {
-      return deferWorkForActiveHandoff();
+      if (supersedeRequested) {
+        supersededActiveWork = true;
+        await supersedeActiveTeamWork({
+          userId: input.userId,
+          receptionSessionId: input.receptionSessionId,
+          reason: 'superseded-by-new-intent',
+          clientRequestId: streamClientRequestId,
+        });
+      } else {
+        return deferWorkForActiveHandoff();
+      }
     }
   }
 
   /**
-   * T-16：路由未给出深度时的兜底判据。模型不可用 / 超时 / 输出非法时
-   * `resolveOrchestrationDepth` 会保守返回 L2（因此不进入快车道），这里额外记录降级原因，
-   * 让「深度没定下来」成为可观测事件而不是静默行为。
+   * 路由 AI 未返回深度时的兜底判据：继续交给 AI 结构化判断，不再用关键词规则表。
+   * 模型不可用 / 超时 / 输出非法时 `resolveOrchestrationDepth` 会保守返回 L2
+   * 并标注 degraded，这里记录可观测事件而不是静默把任务当成小改动。
    */
   const resolveFastLaneDepth = async (): Promise<OrchestrationDepth | undefined> => {
     const { resolveOrchestrationDepth } = await import('./orchestration-depth.js');
-    let callLlm: ((prompt: string, signal: AbortSignal) => Promise<string>) | undefined;
+    let callDecision: Parameters<typeof resolveOrchestrationDepth>[0]['callDecision'] | undefined;
     try {
       const auxiliary = await ensureAuxiliaryContext();
       if (auxiliary) {
-        const { requestWorkflowLlmCompletion } = await import('../../routes/workflow-llm.js');
+        const { requestWorkflowLlmObject } = await import('../../routes/workflow-llm.js');
         const { llmConfig, instructionPrefix } = auxiliary;
-        callLlm = (prompt, signal) =>
-          requestWorkflowLlmCompletion({
+        callDecision = ({ system, prompt, toolName, toolDescription, schema, signal }) =>
+          requestWorkflowLlmObject({
             apiBaseUrl: llmConfig.apiBaseUrl,
             apiKey: llmConfig.apiKey,
             model: llmConfig.model,
@@ -912,7 +1057,11 @@ async function runReceptionOrchestrationBody(
             ...(llmConfig.upstreamProtocol ? { upstreamProtocol: llmConfig.upstreamProtocol } : {}),
             ...(llmConfig.openaiFastMode === true ? { openaiFastMode: true } : {}),
             signal,
+            system,
             prompt: prependAuxiliaryTeamInstructionPrefix({ instructionPrefix, prompt }),
+            schema,
+            toolName,
+            toolDescription,
             temperature: 0.1,
             usageContext: {
               userId: input.userId,
@@ -929,7 +1078,8 @@ async function runReceptionOrchestrationBody(
     }
     const resolved = await resolveOrchestrationDepth({
       intent: input.userIntent,
-      ...(callLlm ? { callLlm } : {}),
+      ...(input.userInputFile ? { promptIntent: modelUserIntent } : {}),
+      ...(callDecision ? { callDecision } : {}),
     });
     if (resolved.source === 'degraded') {
       logGatewayWarn(
@@ -939,7 +1089,7 @@ async function runReceptionOrchestrationBody(
       // 「这次为什么走了完整流程」，也无法统计判据命中率。
       recordTeamRuntimeIncident({
         category: 'depth_degraded',
-        code: 'depth-rule-uncertain',
+        code: 'depth-ai-uncertain',
         context: {
           depth: resolved.depth,
           reason: resolved.reason,
@@ -967,31 +1117,13 @@ async function runReceptionOrchestrationBody(
     return { triggered: false, reason: 'clarify-needed' };
   }
 
-  // ─── 路径 B2：grill → 高影响意图先做多轮澄清拷问（frontier）─────────────
+  // ─── 路径 B2：grill → 高影响意图先澄清，再经方案审批进入实施 ─────────────
+  // 不再用网关内置的固定文本问卷（会绕过 AskUserQuestion 工具、问题与项目现状脱节）。
+  // 这里直接交给接待层 clarify 模式：模型结合项目现状用 AskUserQuestion 工具提问，
+  // 形成方案后通过 ExitPlanMode 审批；批准后由 maybeOrchestrateApprovedTeamPlan
+  // 自动创建 reception→pm1 handoff（approvedPlan 分支）。
   if (routeResult.decision === 'grill' && !input.__skipGrill) {
-    setSubstate({
-      sessionId: input.receptionSessionId,
-      substate: SUBSTATES_RECEPTION.GRILLING,
-      userId: input.userId,
-      roleLayer: 'reception',
-    });
-    const state = startReceptionGrill(input.userIntent);
-    sqliteTransaction(() => {
-      persistReceptionGrill(
-        input.receptionSessionId,
-        state,
-        input.userIntent,
-        input.inputParts?.length ? [streamClientRequestId] : undefined,
-      );
-      recordInboundOutcome(input.receptionSessionId, streamClientRequestId, {
-        triggered: false,
-        reason: 'grill-started',
-      });
-    });
-    if (persistAck) {
-      writeAck(input.userId, input.receptionSessionId, formatFrontierPrompt(state));
-    }
-    return { triggered: false, reason: 'grill-started' };
+    return await runReceptionFastLane('grill-answer', 'clarify');
   }
 
   // ─── 路径 D：resume → 续接上次未完成任务，跳过 LLM 意图改写 ─────────────
@@ -1008,6 +1140,9 @@ async function runReceptionOrchestrationBody(
       teamWorkspaceId: input.teamWorkspaceId ?? null,
       persistAck,
       streamClientRequestId,
+      allowWorkspaceArtifactsReuse:
+        !routeResult.strategy.changeExistingPlan &&
+        (routeResult.strategy.continueExistingTask || routeResult.decision === 'resume'),
     });
 
     if (resumeResult.handled && resumeResult.result) {
@@ -1057,9 +1192,7 @@ async function runReceptionOrchestrationBody(
         preCtx.teamInit.phase !== 'skipped' &&
         input.userIntent.trim().length > 0 &&
         preCtx.teamInit.steps.some(
-          (s) =>
-            (s.key === 'bind-tools-per-layer' || s.key === 'scaffold-memory') &&
-            s.status === 'not_applicable',
+          (s) => s.key === 'scaffold-memory' && s.status === 'not_applicable',
         );
       const autoRunnableInitKeys = preCtx?.teamInit
         ? selectAutoRunnableInitStepKeys(preCtx.teamInit)
@@ -1073,15 +1206,15 @@ async function runReceptionOrchestrationBody(
           input.userId,
           input.receptionSessionId,
           deferredEmptyProjectInit
-            ? '收到。这个工作区目前是空项目，我会先根据你的目标准备项目记忆并绑定合适工具，然后开始处理需求…'
-            : '收到，我先快速了解一下你的项目（读取结构 / 记忆、按需绑定工具），随后立刻开始处理你的需求…',
+            ? '收到。这个工作区目前是空项目，我会先根据你的目标准备项目记忆，然后开始处理需求…'
+            : '收到，我先快速了解一下你的项目（读取结构 / 记忆），随后立刻开始处理你的需求…',
         );
       }
 
       const initResult = await ensureTeamInitBeforeTask({
         sessionId: input.receptionSessionId,
         userId: input.userId,
-        taskGoal: input.userIntent,
+        taskGoal: modelUserIntent,
       });
       if (initResult.ran) {
         const freshContext = buildInitContextFromState(initResult.state);
@@ -1124,24 +1257,30 @@ async function runReceptionOrchestrationBody(
   }
   const { llmConfig, instructionPrefix } = resolvedAuxiliaryContext;
 
-  let rewritten = '';
+  const continueExistingTask =
+    routeResult.strategy.continueExistingTask ||
+    routeResult.decision === 'resume' ||
+    routeResult.strategy.upgradeToFullWorkflow;
+  const workspaceContinuationAllowed =
+    continueExistingTask && !routeResult.strategy.changeExistingPlan;
+
+  let rewriteResult: InteractionAgentRewrite;
   let reuseWorkspaceArtifacts = false;
   try {
-    const { requestWorkflowLlmCompletion } = await import('../../routes/workflow-llm.js');
+    const { requestWorkflowLlmObject } = await import('../../routes/workflow-llm.js');
     const workspaceSnapshot = await loadWorkspaceSnapshotForReception({
       userId: input.userId,
       receptionSessionId: input.receptionSessionId,
     });
     reuseWorkspaceArtifacts =
       !approvedPlan &&
-      shouldAdoptWorkspaceArtifactsForIntent(input.userIntent) &&
+      !supersededActiveWork &&
+      workspaceContinuationAllowed &&
       workspacePlanningArtifactsReady(workspaceSnapshot);
-    // 只有明确要续接/执行现有任务时才把旧任务清单注入改写 prompt；
+    // 只有 AI 判定为继续/执行现有任务时才把旧任务清单注入改写 prompt；
     // 新执行目标（如「部署到本地 Docker」）不能被工作区历史任务线劫持。
-    const isContinuationIntent =
-      isTaskExecutionCommandIntent(input.userIntent) || isResumeCommandIntent(input.userIntent);
     const workspaceTaskContext =
-      workspaceSnapshot && !hasPlanChangeIntent(input.userIntent) && isContinuationIntent
+      workspaceSnapshot && !supersededActiveWork && workspaceContinuationAllowed
         ? formatWorkspaceTaskSnapshotForPrompt(workspaceSnapshot)
         : null;
     const contextParts = [
@@ -1150,7 +1289,7 @@ async function runReceptionOrchestrationBody(
       getTurnConversationHistory() ?? '',
     ].filter((part) => part.length > 0);
     const contextBlock = contextParts.length > 0 ? `\n\n${contextParts.join('\n\n')}` : '';
-    rewritten = await requestWorkflowLlmCompletion({
+    rewriteResult = await requestWorkflowLlmObject({
       apiBaseUrl: llmConfig.apiBaseUrl,
       apiKey: llmConfig.apiKey,
       model: llmConfig.model,
@@ -1159,8 +1298,11 @@ async function runReceptionOrchestrationBody(
       ...(llmConfig.openaiFastMode === true ? { openaiFastMode: true } : {}),
       prompt: prependAuxiliaryTeamInstructionPrefix({
         instructionPrefix,
-        prompt: INTERACTION_AGENT_PROMPT_TEMPLATE(input.userIntent, contextBlock),
+        prompt: INTERACTION_AGENT_PROMPT_TEMPLATE(modelUserIntent, contextBlock),
       }),
+      schema: interactionAgentRewriteSchema,
+      toolName: INTERACTION_AGENT_TOOL_NAME,
+      toolDescription: INTERACTION_AGENT_TOOL_DESCRIPTION,
       ...(input.inputParts?.length ? { inputParts: input.inputParts } : {}),
       temperature: 0.3,
       usageContext: {
@@ -1207,20 +1349,20 @@ async function runReceptionOrchestrationBody(
     return { triggered: false, reason: 'llm-failed' };
   }
 
-  let rewrittenIntent = extractField(rewritten, '改写结果') || rewritten;
-  let recommendedRole = extractField(rewritten, '推荐角色') || 'planner';
+  let rewrittenIntent = rewriteResult.rewrittenIntent.trim();
+  let recommendedRole = rewriteResult.recommendedRole.trim() || 'planner';
   let recommendedNextStep =
-    extractField(rewritten, '下一步') ||
+    rewriteResult.recommendedNextStep.trim() ||
     '可将这条改写结果继续落到 Team 任务、共享运行跟进项或执行角色分工。';
-  // 确定性兜底：模型改写被历史任务线 / 证据归档带偏时，拒绝使用改写结果，
-  // 回退为用户的原始意图（仍会进入后续的轻量直达路径判定）。
-  if (isIntentRewriteDriftedFromSource(input.userIntent, rewrittenIntent)) {
+  const directExecutionOperation =
+    routeResult.strategy.directExecutionOperation || rewriteResult.directExecutionOperation;
+  // AI 自检改写结果是否保持原始目标；若偏离则回退用户原文，仍走后续直达判定。
+  if (!rewriteResult.preservesOriginalGoal) {
     logGatewayWarn(
       `[reception-orchestrator] 意图改写偏离原始目标，回退为原始意图：source=${input.userIntent.slice(0, 120)} rewritten=${rewrittenIntent.slice(0, 160)}`,
     );
     rewrittenIntent = input.userIntent.trim();
-    const directExecution = isDirectExecutionOperationIntent(input.userIntent);
-    if (directExecution) {
+    if (directExecutionOperation) {
       recommendedRole = 'executor';
       recommendedNextStep = '直接交给执行层执行用户请求的操作并验证实际结果。';
     } else {
@@ -1243,8 +1385,7 @@ async function runReceptionOrchestrationBody(
   // 执行型操作（本地 docker 部署 / 启动 / 重启等）走轻量直达路径：
   // PM1 用确定性模板生成最小合规产物并交给 PM2 派发，不再让需求卡在三段
   // LLM 规划与格式校验上。方案审批后的落地仍走完整规划路径。
-  const executionFastPath =
-    !approvedPlan && shouldUseExecutionFastPath(input.userIntent, rewrittenIntent);
+  const executionFastPath = !approvedPlan && directExecutionOperation;
   const handoff = createHandoff({
     userId: input.userId,
     fromSessionId: input.receptionSessionId,
@@ -1254,6 +1395,7 @@ async function runReceptionOrchestrationBody(
     idempotencyKey: `inbound:${input.userId}:${input.receptionSessionId}:${streamClientRequestId}`,
     payload: {
       sourceIntent: input.userIntent,
+      ...(input.userInputFile ? { sourceIntentFile: input.userInputFile } : {}),
       rewrittenIntent,
       ...(input.inputParts?.length ? { inputParts: input.inputParts } : {}),
       recommendedRole,
@@ -1263,6 +1405,7 @@ async function runReceptionOrchestrationBody(
       // spec / plan / tasks 的权威依据（避免改写摘要丢失方案细节）。
       ...(approvedPlan ? { approvedPlan } : {}),
       ...(executionFastPath ? { executionFastPath: true } : {}),
+      ...(directExecutionOperation ? { directExecutionOperation: true } : {}),
       // T-18：本次编排深度随任务落库，任务面板与事后复盘都能看到「为什么走了完整流程」。
       ...(resolvedDepth ? { orchestrationDepth: resolvedDepth } : {}),
       ...(input.grillConfirmation ? { grillConfirmation: input.grillConfirmation } : {}),
@@ -1317,6 +1460,7 @@ async function runReceptionOrchestrationBody(
         handoffId: handoff.id,
         ...(resolvedDepth ? { orchestrationDepth: resolvedDepth } : {}),
         ...(executionFastPath ? { executionFastPath: true } : {}),
+        ...(supersededActiveWork ? { supersededPreviousWork: true } : {}),
       }),
     );
   }
@@ -1334,33 +1478,21 @@ async function runReceptionOrchestrationBody(
 
 function logRouteDecision(userId: string, sessionId: string, route: RouteResult): void {
   try {
-    dbSqliteRun(
-      `INSERT INTO team_audit_logs (
-         id,
-         user_id,
-         action,
-         entity_type,
-         entity_id,
-         session_id,
-         summary,
-         detail,
-         created_at
-       )
-       VALUES (?, ?, 'route_decision', 'session', ?, ?, ?, ?, datetime('now'))`,
-      [
-        randomUUID(),
-        userId,
-        sessionId,
-        sessionId,
-        `b.router: ${route.decision} (${route.decisionSource})`,
-        JSON.stringify({
-          decision: route.decision,
-          decisionSource: route.decisionSource,
-          reason: route.reason,
-          ...(route.llmRawOutput ? { llmRawOutput: route.llmRawOutput.slice(0, 500) } : {}),
-        }),
-      ],
-    );
+    logTeamAudit({
+      action: 'route_decision',
+      entityType: 'session',
+      entityId: sessionId,
+      sessionId,
+      userId,
+      summary: `b.router: ${route.decision} (${route.decisionSource})`,
+      detail: JSON.stringify({
+        decision: route.decision,
+        decisionSource: route.decisionSource,
+        reason: route.reason,
+        strategy: route.strategy,
+        ...(route.llmRawOutput ? { llmRawOutput: route.llmRawOutput.slice(0, 500) } : {}),
+      }),
+    });
   } catch {
     // audit log 写入失败不阻塞主流程
   }

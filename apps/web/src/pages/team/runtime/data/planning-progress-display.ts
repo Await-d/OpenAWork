@@ -46,7 +46,7 @@ export function formatPlanningProgressSummary(
     const reasonPreview = rawReason.length > 60 ? `${rawReason.slice(0, 59)}…` : rawReason;
     const reason = reasonPreview ? ` · 原因：${reasonPreview}` : '';
     return [
-      `模型重试等待中（${countdown}开始第 ${progress.attempt + 1} 次）`,
+      `模型重试等待中（${countdown}开始第 ${progress.attempt + 1} 次模型调用）`,
       `「${progress.stageLabel}」阶段耗时 ${stageElapsed}${reason}`,
       `最近心跳 ${heartbeat}`,
     ].join(' · ');
@@ -54,7 +54,7 @@ export function formatPlanningProgressSummary(
   return [
     `正在调用规划模型「${progress.stageLabel}」`,
     '模型请求中',
-    `第 ${progress.attempt} 次尝试`,
+    `第 ${progress.attempt} 次模型调用`,
     `阶段耗时 ${stageElapsed}`,
     `最近心跳 ${heartbeat}`,
   ].join(' · ');

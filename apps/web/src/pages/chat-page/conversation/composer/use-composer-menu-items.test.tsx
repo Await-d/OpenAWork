@@ -281,6 +281,34 @@ describe('useComposerMenuItems @ 提及候选', () => {
     expect(result.current.mentionItems.map((item) => item.id)).toEqual(['ssh:conn-2']);
   });
 
+  it('SSH 连接候选挂上 onSelectSshConnection 回调', async () => {
+    mockGatewayFetch({ connections: [makeSshConnection()] });
+    const onSelectSshConnection = vi.fn();
+    useAuthStore.setState({
+      accessToken: 'token-1',
+      gatewayUrl: 'http://gateway.test',
+    });
+
+    const { result } = renderHook(() =>
+      useComposerMenuItems({
+        composerMenu: { ...MENTION_MENU, query: 'ssh:' },
+        composerCommandDescriptors: [],
+        composerWorkspaceCatalog: EMPTY_CATALOG,
+        mentionSearch: null,
+        onSelectSshConnection,
+      }),
+    );
+
+    await waitFor(() => {
+      expect(result.current.mentionItems.some((item) => item.id === 'ssh:conn-1')).toBe(true);
+    });
+    const sshItem = result.current.mentionItems.find((item) => item.id === 'ssh:conn-1');
+    await sshItem?.onSelect?.();
+
+    expect(onSelectSshConnection).toHaveBeenCalledTimes(1);
+    expect(onSelectSshConnection.mock.calls[0]?.[0]).toMatchObject({ id: 'conn-1' });
+  });
+
   it('SSH 连接列表在缓存有效期内复用，重新打开菜单不重复请求', async () => {
     const requests = mockGatewayFetch({ connections: [makeSshConnection()] });
     useAuthStore.setState({

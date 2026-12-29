@@ -5,7 +5,14 @@
  * 从 `BuiltInBrowser.tsx` 抽出，纯 props 驱动——状态与副作用仍由宿主组件持有。
  */
 
-import { useState, type CSSProperties, type KeyboardEvent, type ReactNode } from 'react';
+import {
+  useEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type KeyboardEvent,
+  type ReactNode,
+} from 'react';
 import { BrowserBookmarksDropdown, BrowserTabBar, NavButton } from './browser-chrome.js';
 import { BrowserShortcutHints } from './browser-shortcut-hints.js';
 import { TAB_LIMIT, type Bookmark, type BrowserTab } from './browser-storage.js';
@@ -21,6 +28,7 @@ import {
   type BrowserPreviewShortcutDescriptor,
 } from './hooks/use-browser-preview-shortcuts.js';
 import { BROWSER_QUALITY_PRESETS, resolveQualityPreset } from './quality-presets.js';
+import './BrowserTabContextMenu.css';
 
 interface BrowserToolbarProps {
   tabs: BrowserTab[];
@@ -60,7 +68,17 @@ interface BrowserToolbarProps {
 
   onCopyUrl: () => void;
   onOpenExternal: () => void;
+  /** 引用当前标签页链接到对话（保持原有「发送到对话」行为）。 */
   onSendToChat: () => void;
+  /** 引用当前页面可见正文到对话（实时引擎 / 同源 iframe）。 */
+  onReferencePageContent: () => void;
+  /** 引用当前页面选中文本到对话（实时画面选区 / 同源 iframe）。 */
+  onReferenceSelection: () => void;
+  canSendToChat?: boolean;
+  canReferencePageContent?: boolean;
+  canReferenceSelection?: boolean;
+  referencePageDisabledTitle?: string;
+  referenceSelectionDisabledTitle?: string;
   onNavigate: () => void;
 
   consoleOpen: boolean;
@@ -138,6 +156,13 @@ export function BrowserToolbar({
   onCopyUrl,
   onOpenExternal,
   onSendToChat,
+  onReferencePageContent,
+  onReferenceSelection,
+  canSendToChat = true,
+  canReferencePageContent = false,
+  canReferenceSelection = false,
+  referencePageDisabledTitle = '当前页面无法读取内容：需要实时预览或同源页面',
+  referenceSelectionDisabledTitle = '当前页面无法读取选中内容：需要实时预览或同源页面',
   onNavigate,
   consoleOpen,
   onToggleConsole,
@@ -159,6 +184,38 @@ export function BrowserToolbar({
 }: BrowserToolbarProps) {
   const [pickHovered, setPickHovered] = useState(false);
   const [pickFocused, setPickFocused] = useState(false);
+  const [referenceMenuOpen, setReferenceMenuOpen] = useState(false);
+  const referenceMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!referenceMenuOpen) return;
+    const handleMouseDown = (event: MouseEvent) => {
+      if (
+        event.target instanceof Node &&
+        referenceMenuRef.current?.contains(event.target) === true
+      ) {
+        return;
+      }
+      setReferenceMenuOpen(false);
+    };
+    const handleKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      setReferenceMenuOpen(false);
+      const trigger = referenceMenuRef.current?.querySelector<HTMLButtonElement>('button');
+      trigger?.focus({ preventScroll: true });
+    };
+    document.addEventListener('mousedown', handleMouseDown, true);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleMouseDown, true);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [referenceMenuOpen]);
+
+  const runReferenceAction = (action: () => void): void => {
+    setReferenceMenuOpen(false);
+    action();
+  };
 
   return (
     <>
@@ -336,16 +393,126 @@ export function BrowserToolbar({
             </>
           }
         />
-        <NavButton
-          title="发送到对话"
-          onClick={onSendToChat}
-          icon={
-            <>
-              <line x1="22" y1="2" x2="11" y2="13" />
-              <polygon points="22 2 15 22 11 13 2 9 22 2" />
-            </>
-          }
-        />
+        <div ref={referenceMenuRef} style={{ position: 'relative', flexShrink: 0 }}>
+          <NavButton
+            title="引用到对话"
+            onClick={() => setReferenceMenuOpen((open) => !open)}
+            active={referenceMenuOpen}
+            ariaHasPopup="menu"
+            ariaExpanded={referenceMenuOpen}
+            icon={
+              <>
+                <line x1="22" y1="2" x2="11" y2="13" />
+                <polygon points="22 2 15 22 11 13 2 9 22 2" />
+              </>
+            }
+          />
+          {referenceMenuOpen ? (
+            <div
+              role="menu"
+              aria-label="引用到对话"
+              style={{
+                position: 'absolute',
+                top: 'calc(100% + 4px)',
+                right: 0,
+                zIndex: 30,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 1,
+                minWidth: 196,
+                padding: 4,
+                border: '1px solid var(--border-default)',
+                borderRadius: 8,
+                background: 'var(--bg-overlay)',
+                boxShadow: 'var(--shadow-lg)',
+                color: 'var(--fg-default)',
+              }}
+            >
+              <button
+                type="button"
+                role="menuitem"
+                className="browser-tab-menu__item"
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  width: '100%',
+                  minHeight: 26,
+                  padding: '5px 10px',
+                  border: '1px solid transparent',
+                  borderRadius: 5,
+                  background: 'transparent',
+                  color: 'inherit',
+                  fontSize: 12,
+                  fontWeight: 500,
+                  textAlign: 'left',
+                }}
+                disabled={!canSendToChat}
+                title={
+                  canSendToChat ? '把当前页面标题与链接插入对话输入框' : '新标签页没有可引用的页面'
+                }
+                onClick={() => runReferenceAction(onSendToChat)}
+              >
+                引用页面链接到对话
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="browser-tab-menu__item"
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  width: '100%',
+                  minHeight: 26,
+                  padding: '5px 10px',
+                  border: '1px solid transparent',
+                  borderRadius: 5,
+                  background: 'transparent',
+                  color: 'inherit',
+                  fontSize: 12,
+                  fontWeight: 500,
+                  textAlign: 'left',
+                }}
+                disabled={!canReferencePageContent}
+                title={
+                  canReferencePageContent
+                    ? '把当前页面可见正文作为上下文插入对话输入框'
+                    : referencePageDisabledTitle
+                }
+                onClick={() => runReferenceAction(onReferencePageContent)}
+              >
+                引用页面内容到对话
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="browser-tab-menu__item"
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  width: '100%',
+                  minHeight: 26,
+                  padding: '5px 10px',
+                  border: '1px solid transparent',
+                  borderRadius: 5,
+                  background: 'transparent',
+                  color: 'inherit',
+                  fontSize: 12,
+                  fontWeight: 500,
+                  textAlign: 'left',
+                }}
+                disabled={!canReferenceSelection}
+                title={
+                  canReferenceSelection
+                    ? '把当前页面中选中的文本插入对话输入框'
+                    : referenceSelectionDisabledTitle
+                }
+                onClick={() => runReferenceAction(onReferenceSelection)}
+              >
+                引用选中内容到对话
+              </button>
+            </div>
+          ) : null}
+        </div>
         <button
           type="button"
           onClick={onNavigate}

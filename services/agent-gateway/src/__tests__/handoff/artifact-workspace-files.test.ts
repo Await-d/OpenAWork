@@ -190,6 +190,60 @@ describe('artifact-workspace-files', () => {
     }
   });
 
+  it('reviewer 按任务落盘 review-report-<taskId>.md，并行任务互不覆盖', () => {
+    const first = mod.writeTeamArtifactWorkspaceFile({
+      sessionId: CHILD_SESSION_ID,
+      phase: 'review_report',
+      taskId: 'T001',
+      content: 'review T001',
+    });
+    const second = mod.writeTeamArtifactWorkspaceFile({
+      sessionId: CHILD_SESSION_ID,
+      phase: 'review_report',
+      taskId: 'T002',
+      content: 'review T002',
+    });
+
+    expect(first).toBe(join(workspaceRoot, '.agentdocs', 'review-report-T001.md'));
+    expect(second).toBe(join(workspaceRoot, '.agentdocs', 'review-report-T002.md'));
+    expect(readFileSync(first as string, 'utf8')).toBe('review T001\n');
+    expect(readFileSync(second as string, 'utf8')).toBe('review T002\n');
+  });
+
+  it('review_report 的 taskId 会清洗路径字符；缺省 taskId 保持聚合文件名', () => {
+    expect(mod.resolveTeamArtifactFileName('review_report')).toBe('review-report.md');
+    expect(mod.resolveTeamArtifactFileName('review_report', { taskId: '../../T001/x' })).toBe(
+      'review-report-T001-x.md',
+    );
+    expect(mod.resolveTeamArtifactFileName('review_report', { taskId: '  ' })).toBe(
+      'review-report.md',
+    );
+  });
+
+  it('backfill 对 reviewer 报告按标题里的 taskId 补写分任务文件', () => {
+    db.sqliteRun(
+      `INSERT INTO artifacts (id, session_id, user_id, type, title, content, version, phase)
+       VALUES ('a-review-t009', ?, ?, 'markdown', 'review-report:T009', 'review T009', 1, 'review_report')`,
+      [CHILD_SESSION_ID, USER_ID],
+    );
+    db.sqliteRun(
+      `INSERT INTO artifacts (id, session_id, user_id, type, title, content, version, phase)
+       VALUES ('a-review-t010', ?, ?, 'markdown', 'review-report:T010', 'review T010', 1, 'review_report')`,
+      [CHILD_SESSION_ID, USER_ID],
+    );
+
+    const summary = mod.backfillTeamArtifactWorkspaceFiles();
+
+    expect(summary).toMatchObject({ scanned: 2, written: 2 });
+    expect(readFileSync(join(workspaceRoot, '.agentdocs', 'review-report-T009.md'), 'utf8')).toBe(
+      'review T009\n',
+    );
+    expect(readFileSync(join(workspaceRoot, '.agentdocs', 'review-report-T010.md'), 'utf8')).toBe(
+      'review T010\n',
+    );
+    expect(existsSync(join(workspaceRoot, '.agentdocs', 'review-report.md'))).toBe(false);
+  });
+
   it('工作区根目录不存在时直接返回 null 且不重建目录', () => {
     rmSync(workspaceRoot, { recursive: true, force: true });
 

@@ -728,6 +728,15 @@ function analyzeGitCommand(args: WordToken[], state: AnalysisState): void {
   }
   const subcommand = args[index]?.value.toLowerCase() ?? '';
   if (!FEATURE_BRANCH_GIT_SUBCOMMANDS.has(subcommand)) return;
+  // `git stash list` / `git stash show` 只读，不改写工作树；只有 stash 的
+  // push/save/pop/apply/drop/clear/branch 等子动作才需要拦截。
+  if (subcommand === 'stash') {
+    const action = args
+      .slice(index + 1)
+      .find((arg) => !arg.value.startsWith('-'))
+      ?.value.toLowerCase();
+    if (action === 'list' || action === 'show') return;
+  }
   pushHardBlock(state, `git ${subcommand}（会改写工作区文件）`);
 }
 

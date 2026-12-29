@@ -11,6 +11,7 @@ import {
   getWorkspaceFileIndex,
   getWorkspaceFileIndexVersion,
   invalidateWorkspaceFileIndex,
+  revalidateWorkspaceFileIndex,
   warmWorkspaceFileIndex,
   WORKSPACE_FILE_INDEX_AUX_STATE_MAX_ENTRIES,
   WORKSPACE_FILE_INDEX_CACHE_MAX_ENTRIES,
@@ -90,7 +91,7 @@ describe('collectWorkspaceFileIndex', () => {
     expect(result.files).toContain('ignored-dir/inner.txt');
   });
 
-  it('.agentignore 与内置敏感模式仍然剪枝（访问控制不受影响）', async () => {
+  it('内置敏感模式仍然剪枝，.agentignore 不再把文件排除出 @ 列表', async () => {
     const root = createFixtureRoot('agentignore-rules');
     writeFixtureFile(root, 'kept.ts');
     writeFixtureFile(root, join('secret-dir', 'token.txt'));
@@ -102,7 +103,8 @@ describe('collectWorkspaceFileIndex', () => {
 
     expect(relativePaths(index)).toContain('kept.ts');
     expect(relativePaths(index)).not.toContain('.env');
-    expect(relativePaths(index).some((file) => file.startsWith('secret-dir'))).toBe(false);
+    // `.agentignore` 只约束写入；读取 / 展示 / 检索可见性不再因它剪枝。
+    expect(relativePaths(index)).toContain('secret-dir/token.txt');
   });
   testOnNonWindows('跳过符号链接，文件链接与目录链接都不返回', async () => {
     const root = createFixtureRoot('symlinks');
@@ -446,13 +448,14 @@ describe('getWorkspaceFileIndex 缓存', () => {
     expect(relativePaths(rebuilt)).toEqual(['first.txt', 'second.txt']);
   });
 
-  it('多根目录交替服务时安全策略互不污染（跨根隔离回归）', async () => {
+  it('多根目录交替服务时 .agentignore 不再影响索引可见性（内置敏感模式仍生效）', async () => {
     const rootA = createFixtureRoot('cross-root-a');
     const rootB = createFixtureRoot('cross-root-b');
     for (const root of [rootA, rootB]) {
       writeFixtureFile(root, 'kept.txt');
       writeFixtureFile(root, 'anchored-only-in-a.txt');
       writeFixtureFile(root, join('secret-dir-a', 'inner.txt'));
+      writeFixtureFile(root, '.env');
     }
     writeFixtureFile(rootA, '.agentignore', '/anchored-only-in-a.txt\nsecret-dir-a/\n');
     writeFixtureFile(rootB, '.agentignore', 'nothing-at-all\n');
@@ -460,29 +463,21 @@ describe('getWorkspaceFileIndex 缓存', () => {
     await defaultIgnoreManager.loadRules(rootA);
     const firstA = await getWorkspaceFileIndex({ rootPath: rootA, now: 1_000 });
     expect(relativePaths(firstA)).toContain('kept.txt');
-    expect(relativePaths(firstA)).not.toContain('anchored-only-in-a.txt');
-    expect(relativePaths(firstA).some((path) => path.startsWith('secret-dir-a'))).toBe(false);
+    expect(relativePaths(firstA)).toContain('anchored-only-in-a.txt');
+    expect(relativePaths(firstA)).toContain('secret-dir-a/inner.txt');
+    expect(relativePaths(firstA)).not.toContain('.env');
 
     await defaultIgnoreManager.loadRules(rootB);
     const indexB = await getWorkspaceFileIndex({ rootPath: rootB, now: 1_000 });
     expect(relativePaths(indexB)).toContain('anchored-only-in-a.txt');
     expect(relativePaths(indexB)).toContain('secret-dir-a/inner.txt');
+    expect(relativePaths(indexB)).not.toContain('.env');
 
     invalidateWorkspaceFileIndex(rootA);
     const rebuiltA = await getWorkspaceFileIndex({ rootPath: rootA, now: 2_000 });
     expect(relativePaths(rebuiltA)).toContain('kept.txt');
-    expect(relativePaths(rebuiltA)).not.toContain('anchored-only-in-a.txt');
-    expect(relativePaths(rebuiltA).some((path) => path.startsWith('secret-dir-a'))).toBe(false);
-
-    invalidateWorkspaceFileIndex(rootB);
-    const rebuiltB = await getWorkspaceFileIndex({ rootPath: rootB, now: 2_000 });
-    expect(relativePaths(rebuiltB)).toContain('anchored-only-in-a.txt');
-    expect(relativePaths(rebuiltB)).toContain('secret-dir-a/inner.txt');
-
-    invalidateWorkspaceFileIndex(rootA);
-    const rebuiltA2 = await getWorkspaceFileIndex({ rootPath: rootA, now: 3_000 });
-    expect(relativePaths(rebuiltA2)).not.toContain('anchored-only-in-a.txt');
-    expect(relativePaths(rebuiltA2).some((path) => path.startsWith('secret-dir-a'))).toBe(false);
+    expect(relativePaths(rebuiltA)).toContain('anchored-only-in-a.txt');
+    expect(relativePaths(rebuiltA)).toContain('secret-dir-a/inner.txt');
   });
 });
 
@@ -521,6 +516,41 @@ describe('getWorkspaceFileIndexVersion', () => {
       expect(seen[index]!).toBeGreaterThanOrEqual(seen[index - 1]!);
     }
     expect(seen[seen.length - 1]!).toBeGreaterThan(seen[0]!);
+  });
+
+  it('revalidate 只在文件清单真的变化时推进版本：只读命令不触发预览刷新', async () => {
+    const root = createFixtureRoot('version-revalidate');
+    writeFixtureFile(root, 'a.txt');
+    await getWorkspaceFileIndex({ rootPath: root, now: 1_000 });
+    const before = getWorkspaceFileIndexVersion(root);
+
+    // 只读命令场景：文件清单未变（只有内容 / 无变化）。
+    writeFixtureFile(root, 'a.txt', 'changed content\n');
+    revalidateWorkspaceFileIndex(root);
+    expect(getWorkspaceFileIndexVersion(root)).toBe(before);
+    await __flushWorkspaceFileIndexBackgroundBuildsForTest();
+    expect(getWorkspaceFileIndexVersion(root)).toBe(before);
+
+    // shell 真创建了新文件 → 后台重建发现清单变化后才推进版本。
+    writeFixtureFile(root, 'b.txt');
+    revalidateWorkspaceFileIndex(root);
+    expect(getWorkspaceFileIndexVersion(root)).toBe(before);
+    await __flushWorkspaceFileIndexBackgroundBuildsForTest();
+    expect(getWorkspaceFileIndexVersion(root)).toBeGreaterThan(before);
+  });
+
+  it('revalidate 不清空缓存条目（保留重建基线，供 hasSameFileList 对比）', async () => {
+    const root = createFixtureRoot('version-revalidate-keeps-cache');
+    writeFixtureFile(root, 'a.txt');
+    await getWorkspaceFileIndex({ rootPath: root, now: 1_000 });
+    const before = getWorkspaceFileIndexVersion(root);
+
+    revalidateWorkspaceFileIndex(root);
+    // 缓存条目仍在（只是标过期），读取会返回旧索引并排后台重建。
+    const cached = await getWorkspaceFileIndex({ rootPath: root, now: 1_001 });
+    expect(relativePaths(cached)).toEqual(['a.txt']);
+    await __flushWorkspaceFileIndexBackgroundBuildsForTest();
+    expect(getWorkspaceFileIndexVersion(root)).toBe(before);
   });
 
   it('前缀分支失效推进被命中的根目录版本', async () => {

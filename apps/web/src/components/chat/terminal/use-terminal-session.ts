@@ -46,6 +46,12 @@ import { evaluatePasteGuard, type PasteGuardSummary } from './terminal-paste-gua
 import { createTerminalStreamReplay } from './terminal-stream-replay.js';
 import { readTerminalPreference, writeTerminalPreference } from './terminal-preferences.js';
 import type { TerminalContextMenuItem } from './TerminalContextMenu.js';
+import { dispatchComposerReference } from '../../../utils/chat/composer-reference-events.js';
+import {
+  extractTerminalOutputReference,
+  extractTerminalSelectionReference,
+  formatTerminalReference,
+} from './terminal-reference.js';
 
 export interface UseTerminalSessionParams {
   gatewayUrl: string;
@@ -1027,6 +1033,63 @@ export function useTerminalSession({
       });
     },
   };
+  const hasOutputReference = terminal.outputBytesTotal > 0 || terminal.outputTail.trim().length > 0;
+  const hasSelectionReference = selection.trim().length > 0;
+  // 引用项与 copy / select-all 一样读取 termRef；保持对象字面量 + 展开拼接，
+  // 不要改成 .map / for-of（编译器会把「读 ref 的闭包」判成渲染期访问 ref）。
+  const referenceItems: TerminalContextMenuItem[] = [
+    {
+      id: 'quote-selection',
+      label: '引用选中内容到对话',
+      title: hasSelectionReference
+        ? '把选中的终端文本插入当前会话输入框'
+        : '先在终端中选中要引用的文本',
+      disabled: !hasSelectionReference,
+      onSelect: () => {
+        const content = extractTerminalSelectionReference(
+          termRef.current?.getSelection() ?? selection,
+        );
+        if (!content) {
+          setNotice('没有可引用的选中内容');
+          return;
+        }
+        dispatchComposerReference(
+          formatTerminalReference({
+            terminal,
+            content: content.text,
+            scope: 'selection',
+            truncated: content.truncated,
+          }),
+        );
+      },
+    },
+    {
+      id: 'quote-output',
+      label: '引用终端输出到对话',
+      title: hasOutputReference
+        ? '把终端最近输出作为上下文插入当前会话输入框'
+        : '终端暂无输出可引用',
+      disabled: !hasOutputReference,
+      onSelect: () => {
+        const content = extractTerminalOutputReference(
+          termRef.current?.buffer.active,
+          terminal.outputTail,
+        );
+        if (!content) {
+          setNotice('终端暂无输出可引用');
+          return;
+        }
+        dispatchComposerReference(
+          formatTerminalReference({
+            terminal,
+            content: content.text,
+            scope: 'output',
+            truncated: content.truncated,
+          }),
+        );
+      },
+    },
+  ];
   const clipboardTailItems: TerminalContextMenuItem[] = [
     {
       id: 'paste',
@@ -1071,6 +1134,7 @@ export function useTerminalSession({
     ? [
         ...(menuItems ?? []),
         ...(hasCommandItems ? [{ ...copyItem, separatorBefore: true }] : [copyItem]),
+        ...referenceItems,
         ...clipboardTailItems,
       ]
     : [];

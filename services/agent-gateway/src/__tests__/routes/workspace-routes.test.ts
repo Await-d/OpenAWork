@@ -45,7 +45,6 @@ let createSshConnection: typeof SshStoreModule.createSshConnection;
 let migrateSshTables: typeof SshStoreModule.migrateSshTables;
 let resetSshWorkspaceFileIndexCacheForTest: typeof SshWorkspaceFileIndexModule.resetSshWorkspaceFileIndexCacheForTest;
 let resolveUnboundSessionWorkspaceFallback: typeof WorkspaceSafetyModule.resolveUnboundSessionWorkspaceFallback;
-let resetWorkspaceIgnoreRulesCacheForTest: typeof WorkspaceSafetyModule.__resetWorkspaceIgnoreRulesCacheForTest;
 let __clearWorkspaceFilesEventsBusForTesting: typeof WorkspaceFilesEventsBusModule.__clearWorkspaceFilesEventsBusForTesting;
 let subscribeToWorkspaceFilesEvents: typeof WorkspaceFilesEventsBusModule.subscribeToWorkspaceFilesEvents;
 
@@ -217,8 +216,6 @@ beforeAll(async () => {
   ).resetSshWorkspaceFileIndexCacheForTest;
   resolveUnboundSessionWorkspaceFallback = (await import('../../workspace/workspace-safety.js'))
     .resolveUnboundSessionWorkspaceFallback;
-  resetWorkspaceIgnoreRulesCacheForTest = (await import('../../workspace/workspace-safety.js'))
-    .__resetWorkspaceIgnoreRulesCacheForTest;
   // 必须动态导入：该模块的导入链会加载 db.ts，若静态导入会在测试文件顶部的
   // 环境变量赋值之前求值，导致 WORKSPACE_ROOT / WORKSPACE_ACCESS_MODE 失效。
   const workspaceFilesEventsBusModule =
@@ -238,7 +235,6 @@ beforeEach(() => {
   dbModule.sqliteRun('DELETE FROM sessions', []);
   dbModule.sqliteRun('DELETE FROM users', []);
   resetUserWorkspaceAllowlistCache();
-  resetWorkspaceIgnoreRulesCacheForTest();
   resetWorkspaceFileIndexCache();
   resetSshWorkspaceFileIndexCacheForTest();
   resetSshServiceForTests(null);
@@ -465,7 +461,7 @@ describe('workspace routes', () => {
     }
   });
 
-  it('只读预览放行 .agentignore 命中的文件，但内置敏感文件仍拒绝', async () => {
+  it('只读预览不受 .agentignore 与内置敏感模式限制', async () => {
     writeFileSync(join(workspaceRoot, '.agentignore'), '.agentdocs/workflow/old-plan.md\n', 'utf8');
     const docDir = join(projectRoot, '.agentdocs', 'workflow');
     mkdirSync(docDir, { recursive: true });
@@ -476,45 +472,40 @@ describe('workspace routes', () => {
 
     const app = await buildApp();
     try {
-      const query = `path=${encodeURIComponent(docPath)}&workspaceRoot=${encodeURIComponent(projectRoot)}`;
-      const preview = await app.inject({
-        method: 'GET',
-        url: `/workspace/file?${query}`,
-        headers: { authorization: bearer(app) },
-      });
-      expect(preview.statusCode).toBe(200);
-      expect(preview.json()).toMatchObject({ path: docPath, content: '# old plan\n' });
+      for (const [filePath, expectedContent] of [
+        [docPath, '# old plan\n'],
+        [envPath, 'TOKEN=1'],
+      ] as const) {
+        const query = `path=${encodeURIComponent(filePath)}&workspaceRoot=${encodeURIComponent(projectRoot)}`;
+        const preview = await app.inject({
+          method: 'GET',
+          url: `/workspace/file?${query}`,
+          headers: { authorization: bearer(app) },
+        });
+        expect(preview.statusCode).toBe(200);
+        expect(preview.json()).toMatchObject({ path: filePath, content: expectedContent });
 
-      const stat = await app.inject({
-        method: 'GET',
-        url: `/workspace/file/stat?${query}`,
-        headers: { authorization: bearer(app) },
-      });
-      expect(stat.statusCode).toBe(200);
+        const stat = await app.inject({
+          method: 'GET',
+          url: `/workspace/file/stat?${query}`,
+          headers: { authorization: bearer(app) },
+        });
+        expect(stat.statusCode).toBe(200);
 
-      const binary = await app.inject({
-        method: 'GET',
-        url: `/workspace/file/binary?${query}`,
-        headers: { authorization: bearer(app) },
-      });
-      expect(binary.statusCode).toBe(200);
-
-      const envDenied = await app.inject({
-        method: 'GET',
-        url: `/workspace/file?path=${encodeURIComponent(envPath)}&workspaceRoot=${encodeURIComponent(projectRoot)}`,
-        headers: { authorization: bearer(app) },
-      });
-      expect(envDenied.statusCode).toBe(403);
-      expect(envDenied.json()).toMatchObject({
-        error: '目标路径已被工作区忽略规则拦截。',
-      });
+        const binary = await app.inject({
+          method: 'GET',
+          url: `/workspace/file/binary?${query}`,
+          headers: { authorization: bearer(app) },
+        });
+        expect(binary.statusCode).toBe(200);
+      }
     } finally {
       await app.close();
       rmSync(join(workspaceRoot, '.agentignore'), { force: true });
     }
   });
 
-  it('allowOutsideWorkspace=1 不绕过用户 allowlist 与忽略规则保护', async () => {
+  it('allowOutsideWorkspace=1 不绕过用户 allowlist，但只读预览不受忽略规则限制', async () => {
     const nestedRoot = join(projectRoot, 'nested');
     mkdirSync(nestedRoot, { recursive: true });
     const otherProject = join(workspaceRoot, 'other-project');
@@ -538,17 +529,15 @@ describe('workspace routes', () => {
         error: '当前账号无权访问该工作区路径。',
       });
 
-      const ignoreDenied = await app.inject({
+      const previewAllowed = await app.inject({
         method: 'GET',
         url:
           `/workspace/file?path=${encodeURIComponent(envFile)}` +
           `&workspaceRoot=${encodeURIComponent(nestedRoot)}&allowOutsideWorkspace=1`,
         headers: { authorization: bearer(app) },
       });
-      expect(ignoreDenied.statusCode).toBe(403);
-      expect(ignoreDenied.json()).toMatchObject({
-        error: '目标路径已被工作区忽略规则拦截。',
-      });
+      expect(previewAllowed.statusCode).toBe(200);
+      expect(previewAllowed.json()).toMatchObject({ path: envFile, content: 'TOKEN=1' });
     } finally {
       await app.close();
     }

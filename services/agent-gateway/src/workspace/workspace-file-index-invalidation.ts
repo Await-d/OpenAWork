@@ -7,11 +7,20 @@
  * 才按会话解析出的工作区根失效一次；只读工具不失效，避免长任务中每次只读
  * 调用都让下一次 `@` 查询强制全量重扫。
  *
+ * 其中 shell 类工具（bash / interactive_bash / run_bash_in_background）无法
+ * 静态区分只读查询与真实写盘，走 `revalidateWorkspaceFileIndex`（保留基线、
+ * 后台重建校验，仅文件清单真的变化才推进版本），避免每条只读命令都把浏览器
+ * 预览的 index-version 推高一格、触发整页 reload 闪烁。
+ *
  * 只对能解析出工作区根的会话生效；解析不到（无绑定 / 未落库）直接跳过。
  */
 
 import { getSessionWorkspaceRoot } from './workspace-safety.js';
-import { invalidateWorkspaceFileIndex, warmWorkspaceFileIndex } from './workspace-file-index.js';
+import {
+  invalidateWorkspaceFileIndex,
+  revalidateWorkspaceFileIndex,
+  warmWorkspaceFileIndex,
+} from './workspace-file-index.js';
 import { invalidateSshWorkspaceFileIndexForSession } from './ssh-workspace-file-index.js';
 import { logGatewayWarn } from '../infra/gateway-logger.js';
 
@@ -42,6 +51,20 @@ export const WORKSPACE_FILE_INDEX_WRITE_TOOLS: ReadonlySet<string> = new Set([
 ]);
 
 /**
+ * 可能写盘也可能只是只读查询的 shell 工具。
+ *
+ * 这些工具无法静态判断是否真的改了工作区：Agent 在普通会话里大量运行
+ * `grep` / `sed -n` / `python -c` 只读命令。若按写工具立即推进索引版本，
+ * 前端浏览器预览就会被每条只读命令触发的版本变化反复整页 reload（闪烁）。
+ * 这里改为「保留缓存基线 + 后台重建校验」，只有文件清单真的变化才推进版本。
+ */
+export const WORKSPACE_FILE_INDEX_REVALIDATE_ONLY_TOOLS: ReadonlySet<string> = new Set([
+  'bash',
+  'interactive_bash',
+  'run_bash_in_background',
+]);
+
+/**
  * 若 `toolName` 可写工作区，则失效 `sessionId` 对应工作区根的文件索引。
  * 无法解析工作区根时静默跳过；SSH 绑定会话额外失效其远端索引。
  */
@@ -53,7 +76,11 @@ export function invalidateWorkspaceFileIndexForToolCall(sessionId: string, toolN
   try {
     const workspaceRoot = getSessionWorkspaceRoot(sessionId);
     if (workspaceRoot) {
-      invalidateWorkspaceFileIndex(workspaceRoot);
+      if (WORKSPACE_FILE_INDEX_REVALIDATE_ONLY_TOOLS.has(toolName)) {
+        revalidateWorkspaceFileIndex(workspaceRoot);
+      } else {
+        invalidateWorkspaceFileIndex(workspaceRoot);
+      }
     }
   } catch (error) {
     logGatewayWarn('[workspace-file-index] 解析会话工作区根失败，跳过索引失效：', String(error));

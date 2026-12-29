@@ -761,6 +761,25 @@ describe('summarizeIssues 性质拆分', () => {
     expect(summary.breakdown.other).toBe(1);
   });
 
+  it('写冲突守卫 file_changed_since_read 归入工具守卫', () => {
+    const summary = summarizeIssues({
+      diagnostics: [
+        {
+          filePath: 'multi_edit',
+          message:
+            '[file_changed_since_read] 文件 "/repo/src/a.ts" 自本会话上次读取后已被修改（内容哈希不一致）。请先重新读取该文件再重试。',
+          severity: 'error',
+          requestId: 'call_file_changed',
+        },
+      ],
+      errorLogs: [],
+      workers: [],
+    });
+
+    expect(summary.breakdown.toolGuard).toBe(1);
+    expect(summary.breakdown.other).toBe(0);
+  });
+
   it('多行命令拒绝归入工具守卫拒绝（与 sudo 同口径）', () => {
     const summary = summarizeIssues({
       diagnostics: [
@@ -833,6 +852,50 @@ describe('summarizeIssues 性质拆分', () => {
 
     expect(summary.breakdown.toolGuard).toBe(6);
     expect(summary.breakdown.other).toBe(0);
+  });
+
+  it('中文参数校验 / 完成契约 / agentignore 拒绝归入工具守卫，且不误收其它工具文案', () => {
+    const summary = summarizeIssues({
+      diagnostics: [
+        {
+          filePath: 'desktop_automation',
+          message: '工具 "desktop_automation" 参数校验失败：op: Required',
+          severity: 'error',
+          requestId: 'call-desktop-validation',
+        },
+        {
+          filePath: 'submit_execution_result',
+          message:
+            '❌ 参数校验失败：checklist.1.verificationRefs.0.command: String must contain at most 8000 character(s)',
+          severity: 'error',
+          requestId: 'call-submit-validation',
+        },
+        {
+          filePath: 'submit_execution_result',
+          message: '❌ status=completed 时 checklist 不得含 fail/blocked：AC5',
+          severity: 'error',
+          requestId: 'call-submit-checklist',
+        },
+        {
+          filePath: 'read',
+          message:
+            'Access denied: file "/repo/.agentdocs/workflow/verification.md" is protected by agentignore rules. 该类路径受 agentignore 保护',
+          severity: 'error',
+          requestId: 'call-agentignore',
+        },
+        {
+          filePath: 'ssh',
+          message: '工具 "write" 暂不支持在 SSH 远程会话中执行。',
+          severity: 'error',
+          requestId: 'call-ssh-unsupported',
+        },
+      ],
+      errorLogs: [],
+      workers: [],
+    });
+
+    expect(summary.breakdown.toolGuard).toBe(4);
+    expect(summary.breakdown.other).toBe(1);
   });
 
   it('run_code 转述的工具守卫拒绝归入工具守卫，不得顶高「需人工判断」', () => {

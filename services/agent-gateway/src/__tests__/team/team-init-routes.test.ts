@@ -279,22 +279,21 @@ describe('team init routes', () => {
         { stepKey: 'read-project-level1', ok: true },
         { stepKey: 'extract-project-memory', ok: true },
         { stepKey: 'understand-architecture', ok: true },
-        { stepKey: 'bind-tools-per-layer', ok: true },
       ]);
       const steps = body.teamInit.steps;
       expect(steps.find((s) => s.key === 'read-project-level1')?.status).toBe('done');
       expect(steps.find((s) => s.key === 'extract-project-memory')?.status).toBe('done');
       expect(steps.find((s) => s.key === 'understand-architecture')?.status).toBe('done');
-      expect(steps.find((s) => s.key === 'bind-tools-per-layer')?.status).toBe('done');
+      expect(steps.find((s) => s.key === 'bind-tools-per-layer')?.status).toBe('not_applicable');
       expect(steps.find((s) => s.key === 'scaffold-memory')?.status).toBe('not_applicable');
 
       const initEvents = events.filter(
         (e) => e.type === 'session.init.changed' && e.sessionId === SESSION_ID,
       );
       // 每步一次 + 完成汇总一次。
-      expect(initEvents.length).toBeGreaterThanOrEqual(5);
+      expect(initEvents.length).toBeGreaterThanOrEqual(4);
       expect(initEvents.some((e) => e.payload['stepKey'] === 'read-project-level1')).toBe(true);
-      expect(initEvents.some((e) => e.payload['stepKey'] === 'bind-tools-per-layer')).toBe(true);
+      expect(initEvents.some((e) => e.payload['stepKey'] === 'bind-tools-per-layer')).toBe(false);
       const finalEvent = initEvents.find((e) => e.payload['completed'] === true);
       expect(finalEvent?.payload['source']).toBe('batch');
       expect(Array.isArray(finalEvent?.payload['results'])).toBe(true);
@@ -327,7 +326,7 @@ describe('team init routes', () => {
       const steps = body.teamInit.steps;
       expect(steps.find((s) => s.key === 'read-project-level1')?.status).toBe('done');
       expect(steps.find((s) => s.key === 'understand-architecture')?.status).toBe('proposed');
-      expect(steps.find((s) => s.key === 'bind-tools-per-layer')?.status).toBe('proposed');
+      expect(steps.find((s) => s.key === 'bind-tools-per-layer')?.status).toBe('not_applicable');
     } finally {
       await app.close();
     }

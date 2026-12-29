@@ -30,6 +30,8 @@ export interface SessionFileDiffEntry extends Omit<FileDiffContent, 'before' | '
   after?: string;
   reviewStatus?: SessionFileReviewDecision;
   revertRequestId?: string | null;
+  /** 团队合并文件变更时，该条记录实际所属的后代会话（单会话响应不带）。 */
+  sessionId?: string;
 }
 
 export interface SessionFileReviewInput {
@@ -37,6 +39,8 @@ export interface SessionFileReviewInput {
   filePath: string;
   decision: SessionFileReviewDecision;
   forceConflicts?: boolean;
+  /** 团队合并文件变更：实际产生该变更的后代会话 id（缺省即当前会话）。 */
+  sourceSessionId?: string;
 }
 
 export interface SessionFileReviewResult {
@@ -62,6 +66,8 @@ export interface SessionFileContentRevertInput {
   nextContent: string;
   /** 该文件当前最新一条 diff 记录的请求 id，用于定位 workspace root 与归属。 */
   requestId: string;
+  /** 团队合并文件变更：实际产生该变更的后代会话 id（缺省即当前会话）。 */
+  sourceSessionId?: string;
 }
 
 export interface SessionFileContentRevertResult {
@@ -97,6 +103,7 @@ export interface SessionSnapshot {
   createdAt: string;
   files?: SessionFileDiffEntry[];
   scopeKind: SessionSnapshotScopeKind;
+  sessionId?: string;
   snapshotRef: string;
   summary: SessionSnapshotSummary;
 }
@@ -206,6 +213,8 @@ export interface SessionRestoreApplyResult {
 }
 
 export interface SessionFileChangesQueryOptions {
+  /** 是否把当前会话的后代会话变更一并合并返回（团队「变更」tab 使用）。 */
+  includeDescendants?: boolean;
   includeText?: boolean;
   signal?: AbortSignal;
 }
@@ -1922,6 +1931,7 @@ export function createSessionsClient(gatewayUrl: string): SessionsClient {
 
     async getFileChanges(token, sessionId, options) {
       const params = new URLSearchParams();
+      appendBooleanQuery(params, 'includeDescendants', options?.includeDescendants);
       appendBooleanQuery(params, 'includeText', options?.includeText);
       const query = params.size > 0 ? `?${params.toString()}` : '';
       const data = await performSessionRequest<{ fileChanges: SessionFileChangesProjection }>({
@@ -1937,6 +1947,7 @@ export function createSessionsClient(gatewayUrl: string): SessionsClient {
 
     async getSharedFileChanges(token, sessionId, options) {
       const params = new URLSearchParams();
+      appendBooleanQuery(params, 'includeDescendants', options?.includeDescendants);
       appendBooleanQuery(params, 'includeText', options?.includeText);
       const query = params.size > 0 ? `?${params.toString()}` : '';
       const data = await performSessionRequest<{ fileChanges: SessionFileChangesProjection }>({

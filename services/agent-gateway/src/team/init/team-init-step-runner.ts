@@ -61,7 +61,7 @@ export interface RunTeamInitStepResult {
  * call that arrives while the first is still `running` (these steps await up to
  * a 60s LLM call) would pass the check, flip the step to `running` again, and
  * RE-EXECUTE — duplicate LLM spend (`understand-architecture`) and duplicate
- * side-effecting writes (`bind-tools-per-layer` / `scaffold-memory`). A status
+ * side-effecting writes (`bind-tools-per-layer` for legacy sessions / `scaffold-memory`). A status
  * read can't close this window because the two reads interleave before either
  * write. An in-process in-flight Set keyed by (userId, sessionId, stepKey) makes
  * the second caller a no-op deterministically (mirrors the gateway's
@@ -287,11 +287,18 @@ export async function runTeamInitStep(input: {
   if (!preCtx?.teamInit) {
     return { ok: false, reason: 'team-init-not-found' };
   }
+  if (preCtx.workspaceRemote) {
+    return {
+      ok: false,
+      reason: 'ssh-remote-unsupported',
+      state: preCtx.teamInit,
+    };
+  }
   const preStep = preCtx.teamInit.steps.find((s) => s.key === input.stepKey);
   if (!preStep) {
     return { ok: false, reason: 'step-not-found' };
   }
-  if (preStep.status === 'not_applicable') {
+  if (preStep.status === 'not_applicable' && input.stepKey !== 'bind-tools-per-layer') {
     return { ok: false, reason: 'step-not-applicable' };
   }
   if (preStep.status === 'done') {
@@ -319,7 +326,7 @@ export async function runTeamInitStep(input: {
       if (!step) {
         return { ok: false, reason: 'step-not-found' };
       }
-      if (step.status === 'not_applicable') {
+      if (step.status === 'not_applicable' && input.stepKey !== 'bind-tools-per-layer') {
         return { ok: false, reason: 'step-not-applicable' };
       }
       if (step.status === 'done') {

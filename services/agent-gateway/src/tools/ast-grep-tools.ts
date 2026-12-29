@@ -284,22 +284,31 @@ function normalizeAstGrepPaths(paths: string[], workspaceRoot?: string): string[
 /**
  * ast-grep 的写盘路径必须过两道闸：
  *
- * 1. `shouldProtect`（内置敏感模式 + `.agentignore`）—— 本工具此前**完全缺失**这一步，
- *    导致 `ast_grep_replace` 能改写 `.env` / `*.pem` / `*.db` 等受保护文件，与
- *    `edit` / `write` / `patch` 的口径不一致。
+ * 1. `shouldProtect`（内置敏感模式 + `.agentignore` 写保护；dryRun 只读预览改用
+ *    `shouldProtectForRead`，不应用 `.agentignore` 排除）—— 本工具此前**完全缺失**
+ *    这一步，导致 `ast_grep_replace` 能改写 `.env` / `*.pem` / `*.db` 等受保护文件，
+ *    与 `edit` / `write` / `patch` 的口径不一致。
  * 2. `assertNotPolicyFilePath` —— 策略文件自身（`.agentignore` /
  *    `.openawork.permissions.json`），否则一次批量重写就能自我提权。
  *
- * `shouldProtect` 需要绝对路径（内部要算相对根的 rel），因此只在 `workspaceRoot` 存在时
- * 判定；`assertNotPolicyFilePath` 只看 basename，相对路径同样有效。
+ * `shouldProtect` / `shouldProtectForRead` 需要绝对路径（内部要算相对根的 rel），
+ * 因此只在 `workspaceRoot` 存在时判定；`assertNotPolicyFilePath` 只看 basename，
+ * 相对路径同样有效。
  *
  * **已知边界**：`paths` 可以是目录，ast-grep 会遍历并改写目录内的匹配文件；本函数只能
  * 检查显式传入的那一级。目录内的策略文件仍可能被 pattern 命中，该盲区由加载期指纹（L2）
  * 兜底（见 `docs/security/policy-file-write-protection.md`）。
  */
-function assertAstGrepPathsAllowed(paths: string[], hasWorkspaceRoot: boolean): void {
+function assertAstGrepPathsAllowed(
+  paths: string[],
+  hasWorkspaceRoot: boolean,
+  readOnly = false,
+): void {
   for (const entry of paths) {
-    if (hasWorkspaceRoot && defaultIgnoreManager.shouldProtect(entry)) {
+    const protectedPath = readOnly
+      ? defaultIgnoreManager.shouldProtectForRead(entry)
+      : defaultIgnoreManager.shouldProtect(entry);
+    if (hasWorkspaceRoot && protectedPath) {
       throw new Error(formatAgentIgnoreDenial('file', entry));
     }
     assertNotPolicyFilePath('file', entry);
@@ -312,7 +321,8 @@ export async function executeAstGrepReplace(
   sessionId?: string,
 ): Promise<string> {
   const normalizedPaths = normalizeAstGrepPaths(input.paths, workspaceRoot);
-  assertAstGrepPathsAllowed(normalizedPaths, workspaceRoot !== undefined);
+  // dryRun 是只读预览：`.agentignore` 等排除策略不阻止展示，内置敏感模式仍硬拒绝。
+  assertAstGrepPathsAllowed(normalizedPaths, workspaceRoot !== undefined, input.dryRun);
   const args = buildCommonArgs(input.pattern, input.lang, normalizedPaths, input.globs);
   args.push('--rewrite', input.rewrite);
   if (input.dryRun) {

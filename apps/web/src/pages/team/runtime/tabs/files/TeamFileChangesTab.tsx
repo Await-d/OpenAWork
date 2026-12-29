@@ -2,8 +2,10 @@
  * 团队页「文件变更」tab。
  *
  * 复用共享层 `components/session-review/review` 的审查面板：
- *   - owner 会话走默认的会话 file-changes 端点与团队 owner 能力集；
- *   - 共享会话走共享只读端点（`getSharedFileChanges`），能力由共享权限推导；
+ *   - owner / 共享会话都读取整棵会话树的文件变更（`includeDescendants`），实际改动通常
+ *     发生在 handoff 子会话里；
+ *   - owner 使用团队 owner 能力集；共享会话走共享只读端点（`getSharedFileChanges`），
+ *     能力由共享权限推导；
  *   - 共享 `operate` 额外注入写实现（`reviewSharedFileChange` / `revertSharedFileContent`），
  *     数据仍按会话 owner 落库。
  *
@@ -93,16 +95,26 @@ function TeamFileChangesTabContent({
   const [diffViewMode, setDiffViewMode] = useState<DiffViewMode>('unified');
   const [localTick, setLocalTick] = useState(0);
 
-  const loadFileChanges = useMemo<LoadFileChanges | undefined>(() => {
-    if (scope.access.kind !== 'shared') {
-      return undefined;
+  const sessionsClient = useMemo(() => createSessionsClient(gatewayUrl), [gatewayUrl]);
+  const loadFileChanges = useMemo<LoadFileChanges>(() => {
+    // 团队会话的实际文件改动发生在 handoff 子会话（pm1/pm2/executor/reviewer）里，
+    // 根会话自身通常没有 diff。团队「变更」tab 必须合并整棵会话树的变更，否则会一直
+    // 显示为空；每条记录会带 sessionId，审查 / 回滚仍路由回真正产生它的会话。
+    if (scope.access.kind === 'shared') {
+      return (loadToken, sessionId, options) =>
+        sessionsClient.getSharedFileChanges(loadToken, sessionId, {
+          ...options,
+          includeDescendants: true,
+        });
     }
-    const sessionsClient = createSessionsClient(gatewayUrl);
     return (loadToken, sessionId, options) =>
-      sessionsClient.getSharedFileChanges(loadToken, sessionId, options);
+      sessionsClient.getFileChanges(loadToken, sessionId, {
+        ...options,
+        includeDescendants: true,
+      });
     // 只依赖 kind：`scope.access` 是对象，每次 teamChangeScope 重算（如 20s 轮询刷新
     // data.sessions）都会换身份 → 会让 useReviewPanelFileChanges 的 effect 多跑一次。
-  }, [gatewayUrl, scope.access.kind]);
+  }, [sessionsClient, scope.access.kind]);
 
   const effectiveRevision = revision + localTick;
   const sharedPermission = scope.access.kind === 'shared' ? scope.access.permission : null;

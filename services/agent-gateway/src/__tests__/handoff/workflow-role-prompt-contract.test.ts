@@ -42,6 +42,8 @@ describe('five-layer workflow role prompt contract', () => {
       '工具权限以运行时 capability/permission policy 为准',
     );
     expect(WORKFLOW_ROLE_PROMPTS.executor).toContain('网关权限阶梯与用户审批');
+    expect(WORKFLOW_ROLE_PROMPTS.executor).toContain('纯文档任务');
+    expect(WORKFLOW_ROLE_PROMPTS.executor).toContain('不要运行测试');
     expect(WORKFLOW_ROLE_PROMPTS.reviewer).toContain('不得仅凭执行者摘要、自述或测试名称认定通过');
   });
 });

@@ -7,6 +7,7 @@ import {
   formatRoleLayerTag,
   getRoleLayerIdentity,
   getRoleLayerIdentityFromAgentId,
+  resolveRoleLayerFromAgentId,
 } from './role-layer-identity.js';
 
 describe('getRoleLayerIdentity', () => {
@@ -57,6 +58,16 @@ describe('getRoleLayerIdentity', () => {
     expect(getRoleLayerIdentityFromAgentId('atlas').short).toBe('评审');
     expect(getRoleLayerIdentityFromAgentId('librarian').short).toBe('接待');
     expect(getRoleLayerIdentityFromAgentId('metis').short).toBe('接待');
+  });
+
+  it('resolveRoleLayerFromAgentId 把具体 agentId 归一到层级 key', () => {
+    expect(resolveRoleLayerFromAgentId('hephaestus')).toBe('executor');
+    expect(resolveRoleLayerFromAgentId('atlas')).toBe('reviewer');
+    expect(resolveRoleLayerFromAgentId('interaction-agent')).toBe('reception');
+    expect(resolveRoleLayerFromAgentId('executor')).toBe('executor');
+    expect(resolveRoleLayerFromAgentId('  ')).toBeNull();
+    expect(resolveRoleLayerFromAgentId('mystery')).toBeNull();
+    expect(resolveRoleLayerFromAgentId(undefined)).toBeNull();
   });
 
   it('null / undefined / 未知值回退到中性「团队」身份', () => {

@@ -275,10 +275,11 @@ function assertAccessibleWorkspacePath(
     throw new Error(`Forbidden workspace path: ${path}`);
   }
 
-  // 精确访问（read / write）用 `shouldProtect`：`.gitignore` 只表达「不进版本库」，
-  // 不构成读写禁止（`temp/` / `dist/` 这类目录必须可写可读，否则官方推荐的
-  // 「写脚本再单行执行」补救路径无落点）。内置敏感模式仍硬拒绝。
-  if (defaultIgnoreManager.shouldProtect(safePath)) {
+  // `read` 是显式读取，用 `shouldProtectForRead`：`.gitignore` 只表达「不进版本库」，
+  // `.agentignore` 等排除策略只约束写入，两者都不应阻止按已知路径读取文件（例如
+  // 被 `.agentignore` 排除出上下文的 `.agentdocs/workflow/` 归档）。
+  // 内置敏感模式仍硬拒绝。写工具不得复用本函数（走 `assertWritableWorkspacePath`）。
+  if (defaultIgnoreManager.shouldProtectForRead(safePath)) {
     throw new Error(formatAgentIgnoreDenial(target, safePath));
   }
 
@@ -449,8 +450,9 @@ async function assertExistingParentDirectory(parentPath: string): Promise<void> 
 /**
  * 「显式指定目录」的 Git 排除豁免范围。
  *
- * 返回非 `undefined` 时，该目录**整棵子树**跳过 `.gitignore`（内置敏感模式与
- * `.agentignore` 仍然生效）；返回 `undefined` 时保持既有过滤。
+ * 返回非 `undefined` 时，该目录**整棵子树**跳过 `.gitignore`（内置敏感模式仍生效，
+ * `.agentignore` 等排除策略本就不参与读取 / 检索可见性）；返回 `undefined` 时保持
+ * 既有过滤。
  *
  * 判据必须是「这个目录**本身**被 Git 排除」，不能是「调用方传了 path」：
  * `list` 的 path 是必填项，按后者口径会让 `list <工作区根>` 把 `dist/` / `temp/`
@@ -458,7 +460,7 @@ async function assertExistingParentDirectory(parentPath: string): Promise<void> 
  * 用户真正需要的是「我点名了一个被藏起来的目录，就让我看见它」。
  */
 function resolveExplicitGitIgnoreScopeRoot(directoryPath: string): string | undefined {
-  return defaultIgnoreManager.shouldIgnore(directoryPath) ? directoryPath : undefined;
+  return defaultIgnoreManager.shouldIgnoreForRead(directoryPath) ? directoryPath : undefined;
 }
 
 async function readDirectoryListing(path: string, explicitScopeRoot?: string): Promise<string> {
@@ -467,10 +469,10 @@ async function readDirectoryListing(path: string, explicitScopeRoot?: string): P
     .filter((entry) => !IGNORED_NAMES.has(entry.name))
     .filter((entry) => {
       const fullPath = join(path, entry.name);
-      if (defaultIgnoreManager.shouldProtect(fullPath)) return false;
+      if (defaultIgnoreManager.shouldProtectForRead(fullPath)) return false;
       const explicitScope =
         explicitScopeRoot !== undefined && fullPath.startsWith(`${explicitScopeRoot}/`);
-      return !defaultIgnoreManager.shouldIgnore(
+      return !defaultIgnoreManager.shouldIgnoreForRead(
         fullPath,
         explicitScope ? { scope: 'explicit-directory' } : undefined,
       );
@@ -517,7 +519,7 @@ async function readTree(
     const explicitGitIgnoreScope =
       explicitScopeRoot !== undefined && fullPath.startsWith(`${explicitScopeRoot}/`);
     if (
-      defaultIgnoreManager.shouldIgnore(
+      defaultIgnoreManager.shouldIgnoreForRead(
         fullPath,
         explicitGitIgnoreScope ? { scope: 'explicit-directory' } : undefined,
       )
@@ -686,7 +688,7 @@ async function runGlobTool(input: z.infer<typeof globToolInputSchema>) {
     allowSkillResourceRead: true,
   });
   await ensureIgnoreRulesLoadedForPath(safePath);
-  if (defaultIgnoreManager.shouldProtect(safePath)) {
+  if (defaultIgnoreManager.shouldProtectForRead(safePath)) {
     throw new Error(formatAgentIgnoreDenial('directory', safePath));
   }
   await assertDirectory(safePath, 'glob');
@@ -729,7 +731,7 @@ async function runGlobTool(input: z.infer<typeof globToolInputSchema>) {
         fullPath.startsWith(`${explicitGitIgnoreScopeRoot}/`);
       if (
         !isPathWithinRoot(fullPath, safePath) ||
-        defaultIgnoreManager.shouldIgnore(
+        defaultIgnoreManager.shouldIgnoreForRead(
           fullPath,
           explicitGitIgnoreScope ? { scope: 'explicit-directory' } : undefined,
         )
@@ -836,7 +838,7 @@ async function runCanonicalGrep(input: z.infer<typeof grepInputSchema>) {
     allowSkillResourceRead: true,
   });
   await ensureIgnoreRulesLoadedForPath(safePath);
-  if (defaultIgnoreManager.shouldProtect(safePath)) {
+  if (defaultIgnoreManager.shouldProtectForRead(safePath)) {
     throw new Error(formatAgentIgnoreDenial('directory', safePath));
   }
   // 目标不存在时必须给出同目录的实际条目：裸 `ENOENT: ... stat '<path>'` 让模型
@@ -940,7 +942,7 @@ async function runCanonicalGrep(input: z.infer<typeof grepInputSchema>) {
         explicitGitIgnoreScopeRoot !== undefined &&
         fullPath.startsWith(`${explicitGitIgnoreScopeRoot}/`);
       if (
-        defaultIgnoreManager.shouldIgnore(
+        defaultIgnoreManager.shouldIgnoreForRead(
           fullPath,
           explicitGitIgnoreScope ? { scope: 'explicit-directory' } : undefined,
         )
@@ -1011,7 +1013,9 @@ function resolveSearchRoot(path: string | undefined, sessionId?: string): string
 }
 
 function sanitizeReviewChanges(changes: WorkspaceReviewChange[]) {
-  return changes.filter((change) => !defaultIgnoreManager.shouldIgnore(join('/', change.path)));
+  return changes.filter(
+    (change) => !defaultIgnoreManager.shouldIgnoreForRead(join('/', change.path)),
+  );
 }
 
 export const listTool: ToolDefinition<
@@ -1392,10 +1396,9 @@ export async function executeWorkspaceReviewDiff(
   await assertDirectory(safePath, 'review');
   const relativeFilePath = resolveWorkspaceReviewFilePath(safePath, input.filePath);
   const absoluteFilePath = join(safePath, relativeFilePath);
-  // 精确访问单文件用 `shouldProtect`：`.gitignore` 只表达「不进版本库」，
-  // 不构成读写禁止（`temp/` / `dist/` 下的文件必须可读可写，否则官方推荐的
-  // 「写脚本到 temp/ 再单行执行」补救路径没有落点）。内置敏感模式仍硬拒绝。
-  if (defaultIgnoreManager.shouldProtect(absoluteFilePath)) {
+  // 只读展示用 `shouldProtectForRead`：`.gitignore` / `.agentignore` 不阻止读取
+  // diff，内置敏感模式仍硬拒绝。
+  if (defaultIgnoreManager.shouldProtectForRead(absoluteFilePath)) {
     throw new Error(formatAgentIgnoreDenial('file', absoluteFilePath));
   }
 
@@ -1620,7 +1623,8 @@ export async function executeWorkspaceReviewRevert(
   await assertDirectory(safePath, 'review');
   const relativeFilePath = resolveWorkspaceReviewFilePath(safePath, input.filePath);
   const absoluteFilePath = join(safePath, relativeFilePath);
-  // 与 review diff 同口径：精确访问单文件用 shouldProtect（跳过 .gitignore）。
+  // 写语义：精确访问单文件用 shouldProtect（跳过 .gitignore，但应用 `.agentignore`
+  // 等排除策略的写保护）。
   if (defaultIgnoreManager.shouldProtect(absoluteFilePath)) {
     throw new Error(formatAgentIgnoreDenial('file', absoluteFilePath));
   }

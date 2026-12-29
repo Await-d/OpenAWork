@@ -48,7 +48,7 @@ import {
 } from '../capability/dispatch-package.js';
 import { setSubstate, SUBSTATES_D } from '../store/substate-store.js';
 import { PlanningFailure } from '../capability/planning-failure.js';
-import { resolveSessionWorkspacePath } from '../../session/session-workspace-resolution.js';
+import { resolveSessionWorkspaceResolution } from '../../session/session-workspace-resolution.js';
 import { assertCanWriteArtifactPhase } from '../capability/layer-capabilities.js';
 import { writeTeamArtifactWorkspaceFile } from './artifact-workspace-files.js';
 import { syncWorkspacePlanningArtifacts } from './workspace-artifact-adoption.js';
@@ -485,13 +485,18 @@ export function createPm2Runner(): HandoffTaskRunner {
         `SELECT metadata_json FROM sessions WHERE id = ? AND user_id = ? LIMIT 1`,
         [input.toSessionId, input.handoff.userId],
       );
-      const pm2WorkspaceRoot = pm2SessionRow?.metadata_json
-        ? resolveSessionWorkspacePath({
+      const pm2WorkspaceResolution = pm2SessionRow?.metadata_json
+        ? resolveSessionWorkspaceResolution({
             metadataJson: pm2SessionRow.metadata_json,
             sessionId: input.toSessionId,
             userId: input.handoff.userId,
           })
         : null;
+      // SSH 远端工作区不做本地 fs 同步，避免把远端路径当成本机目录读写。
+      const pm2WorkspaceRoot =
+        pm2WorkspaceResolution && !pm2WorkspaceResolution.remote
+          ? pm2WorkspaceResolution.path
+          : null;
       if (pm2WorkspaceRoot) {
         const synced = await syncWorkspacePlanningArtifacts({
           tasksArtifactId: effectiveTasksArtifactId,
@@ -853,13 +858,16 @@ export function createPm2Runner(): HandoffTaskRunner {
               `SELECT metadata_json FROM sessions WHERE id = ? AND user_id = ? LIMIT 1`,
               [input.toSessionId, input.handoff.userId],
             );
-            const workspaceRoot = sessionRow
-              ? resolveSessionWorkspacePath({
+            const workspaceResolution = sessionRow
+              ? resolveSessionWorkspaceResolution({
                   metadataJson: sessionRow.metadata_json,
                   sessionId: input.toSessionId,
                   userId: input.handoff.userId,
                 })
               : null;
+            // SSH 远端工作区不读取本机同名 architecture.md。
+            const workspaceRoot =
+              workspaceResolution && !workspaceResolution.remote ? workspaceResolution.path : null;
             if (workspaceRoot) {
               const archPath = resolve(join(workspaceRoot, 'architecture.md'));
               architectureContent = readFileSync(archPath, 'utf-8');

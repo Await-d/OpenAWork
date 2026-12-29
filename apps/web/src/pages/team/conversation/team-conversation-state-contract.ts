@@ -76,6 +76,12 @@ export interface TeamConversationState {
   dispatchAnchors: ChatRenderDispatchGroup[];
   setMessages: React.Dispatch<React.SetStateAction<ChatMessage[]>>;
   streaming: boolean;
+  /**
+   * 当前正在流式的请求 id（`clientRequestId`）。用于按「回合」判定历史消息的
+   * `turnActive`：流式期间只展开当前请求所属回合的过程段，不能把全部历史回合
+   * 一起展开（否则发送瞬间会把旧工具卡/方案/历史输出整屏铺出来，刷新后又折回去）。
+   */
+  activeStreamClientRequestId?: string | null;
   stoppingStream: boolean;
   streamBuffer: string;
   streamThinkingBuffer: string;

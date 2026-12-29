@@ -14,10 +14,14 @@ export {
 
 export {
   runUpstreamGenerate,
+  runUpstreamGenerateObject,
   UpstreamGenerateAbortError,
+  UpstreamGenerateOutputError,
   UpstreamGenerateTimeoutError,
   type RunUpstreamGenerateError,
   type RunUpstreamGenerateInput,
+  type RunUpstreamGenerateObjectInput,
+  type RunUpstreamGenerateObjectResult,
   type RunUpstreamGenerateResult,
 } from './run-upstream-generate.js';
 

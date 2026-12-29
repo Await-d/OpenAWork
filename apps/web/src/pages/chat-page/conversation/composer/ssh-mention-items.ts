@@ -61,9 +61,15 @@ export function buildSshCategoryMentionItem(
  *   配置引用，端点随文本一并带上，模型无需额外工具即可知道目标主机。
  * - 这里只做文本引用，不自动切换会话绑定的 SSH Host（后者仍走工作区 / Host 选择器）。
  */
+export interface BuildSshMentionItemsOptions {
+  /** 选中连接后的附加动作（由输入框宿主提供：绑定当前会话 / 记录草稿选择）。 */
+  onSelectConnection?: (connection: SSHConnectionEntry) => void | Promise<void>;
+}
+
 export function buildSshMentionItems(
   connections: readonly SSHConnectionEntry[],
   query: string,
+  options?: BuildSshMentionItemsOptions,
 ): MentionItem[] {
   const normalizedQuery = query.trim().toLowerCase();
   if (normalizedQuery.length === 0) return [];
@@ -91,6 +97,9 @@ export function buildSshMentionItems(
         label: getSshConnectionMentionLabel(connection),
         description: `SSH · ${endpoint}`,
         insertText: `@${token} (${endpoint}) `,
+        ...(options?.onSelectConnection
+          ? { onSelect: () => options.onSelectConnection!(connection) }
+          : {}),
       };
     });
 }

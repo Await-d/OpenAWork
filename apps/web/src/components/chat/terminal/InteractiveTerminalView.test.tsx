@@ -18,6 +18,10 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import type { SessionTerminalView } from '../../conversation-runtime/terminals/terminals-api.js';
 import type { TerminalContextMenuItem } from './TerminalContextMenu.js';
 import { buildTerminalCommandItems } from './terminal-pane-menu.js';
+import {
+  COMPOSER_REFERENCE_EVENT_NAME,
+  type ComposerReferenceEventDetail,
+} from '../../../utils/chat/composer-reference-events.js';
 
 interface FakeTerminalState {
   written: string[];
@@ -699,6 +703,8 @@ describe('InteractiveTerminalView', () => {
         'terminal-context-menu-terminal-close-others',
         'terminal-context-menu-terminal-close-all',
         'terminal-context-menu-copy',
+        'terminal-context-menu-quote-selection',
+        'terminal-context-menu-quote-output',
         'terminal-context-menu-paste',
         'terminal-context-menu-select-all',
         'terminal-context-menu-clear',
@@ -735,6 +741,101 @@ describe('InteractiveTerminalView', () => {
 
       expect(commands.onRequestSplit).not.toHaveBeenCalled();
       expect(commands.onRequestCloseAll).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('终端引用到对话', () => {
+    function openMenu(): void {
+      fireEvent.contextMenu(screen.getByTestId('terminal-surface'), { clientX: 40, clientY: 60 });
+    }
+
+    function captureReferenceEvents(): { texts: string[]; dispose: () => void } {
+      const texts: string[] = [];
+      const handler = (event: Event): void => {
+        const detail = (event as CustomEvent<ComposerReferenceEventDetail>).detail;
+        if (typeof detail?.text === 'string') texts.push(detail.text);
+      };
+      window.addEventListener(COMPOSER_REFERENCE_EVENT_NAME, handler);
+      return {
+        texts,
+        dispose: () => window.removeEventListener(COMPOSER_REFERENCE_EVENT_NAME, handler),
+      };
+    }
+
+    it('无选区时「引用选中内容」禁用，点「引用终端输出」派发带终端上下文的事件', () => {
+      const captured = captureReferenceEvents();
+      try {
+        renderView(
+          makeTerminalView({
+            name: '构建终端',
+            cwd: '/repo/app',
+            outputTail: 'npm test\nFAIL',
+            outputBytesTotal: 13,
+          }),
+        );
+        openMenu();
+
+        const quoteSelection = screen.getByTestId('terminal-context-menu-quote-selection');
+        const quoteOutput = screen.getByTestId('terminal-context-menu-quote-output');
+        expect(quoteSelection.hasAttribute('disabled')).toBe(true);
+        expect(quoteOutput.hasAttribute('disabled')).toBe(false);
+
+        fireEvent.click(quoteOutput);
+
+        expect(captured.texts).toHaveLength(1);
+        const text = captured.texts[0] ?? '';
+        expect(text).toContain('terminal_id: term_1');
+        expect(text).toContain('构建终端');
+        expect(text).toContain('工作目录：/repo/app');
+        expect(text).toContain('```text\nnpm test\nFAIL\n```');
+        expect(text).toContain('bash_output（terminal_id: term_1）');
+      } finally {
+        captured.dispose();
+        cleanup();
+      }
+    });
+
+    it('有选区时引用选中内容，只带选中的文本', () => {
+      const captured = captureReferenceEvents();
+      try {
+        renderView(makeTerminalView({ outputTail: 'server output', outputBytesTotal: 13 }));
+        const state = lastTerminal();
+        act(() => {
+          state.selection = 'const answer = 42;';
+          for (const handler of state.selectionHandlers) handler();
+        });
+        openMenu();
+
+        const quoteSelection = screen.getByTestId('terminal-context-menu-quote-selection');
+        expect(quoteSelection.hasAttribute('disabled')).toBe(false);
+        fireEvent.click(quoteSelection);
+
+        expect(captured.texts).toHaveLength(1);
+        const text = captured.texts[0] ?? '';
+        expect(text).toContain('选中内容');
+        expect(text).toContain('const answer = 42;');
+        expect(text).not.toContain('server output');
+        expect(text).not.toContain('bash_output');
+      } finally {
+        captured.dispose();
+        cleanup();
+      }
+    });
+
+    it('终端没有任何输出时「引用终端输出」禁用；选区只有空白时引用选区禁用', () => {
+      renderView(makeTerminalView({ outputTail: '', outputBytesTotal: 0 }));
+      const state = lastTerminal();
+      act(() => {
+        state.selection = '   \n';
+        for (const handler of state.selectionHandlers) handler();
+      });
+      openMenu();
+      const quoteOutput = screen.getByTestId('terminal-context-menu-quote-output');
+      expect(quoteOutput.hasAttribute('disabled')).toBe(true);
+      expect(quoteOutput.getAttribute('title')).toContain('暂无输出');
+      expect(
+        screen.getByTestId('terminal-context-menu-quote-selection').hasAttribute('disabled'),
+      ).toBe(true);
     });
   });
 

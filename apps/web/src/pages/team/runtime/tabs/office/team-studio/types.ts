@@ -130,6 +130,8 @@ export interface StudioCapabilities {
 export interface StudioAgent {
   /** 成员 id：角色绑定成员为真实 agent id；层级节点成员为 personaKey 或 `layer:<layer>:<sessionId>`。 */
   id: string;
+  /** 该成员对应的运行时角色会话 id（同一 personaKey 的并行会话各自独立成成员）。 */
+  sessionId?: string;
   /** 所属层级部门。 */
   department: StudioDepartmentId;
   departmentLabel: string;
@@ -140,7 +142,10 @@ export interface StudioAgent {
   departmentAccentHex: string;
   /** 当前座位 key：部门圆桌 `${department}:${slot}`（讨论区）或功能区 `work:${slot}` / `rest:${slot}`。 */
   seat: StudioSeatId;
+  /** 展示名：同部门出现多个同名成员时追加 ` #N` 序号以便区分。 */
   name: string;
+  /** 未追加同名序号的原始显示名，用于按显示名兜底匹配会话 / 消息。 */
+  baseName?: string;
   role: string;
   task: string;
   note: string;

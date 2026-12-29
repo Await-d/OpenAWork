@@ -474,6 +474,71 @@ describe('shouldProtect：精确读写边界不受 .gitignore 影响', () => {
   });
 });
 
+describe('shouldProtectForRead：显式读取不受 .agentignore 排除策略拦截', () => {
+  it('.agentignore / 全局 / runtime 排除的文档仍可显式读取，但写入与搜索仍拒绝', async () => {
+    const manager = await createManager({
+      gitignore: ['temp/'],
+      agentignore: ['.agentdocs/workflow/old-plan.md', 'secret-dir/'],
+      userGlobal: ['global-secret.md'],
+    });
+    manager.addRuntimeRule('runtime-secret.md');
+
+    const doc = join(root, '.agentdocs', 'workflow', 'old-plan.md');
+    expect(manager.shouldProtectForRead(doc)).toBe(false);
+    expect(manager.shouldProtect(doc)).toBe(true);
+    expect(manager.shouldIgnore(doc)).toBe(true);
+
+    expect(manager.shouldProtectForRead(join(root, 'secret-dir', 'note.md'))).toBe(false);
+    expect(manager.shouldProtectForRead(join(root, 'global-secret.md'))).toBe(false);
+    expect(manager.shouldProtectForRead(join(root, 'runtime-secret.md'))).toBe(false);
+  });
+
+  it('内置敏感模式仍硬拒绝读取（.env / 私钥 / 数据库 / .git / node_modules）', async () => {
+    const manager = await createManager({ agentignore: ['!.env.local'] });
+    for (const segments of [
+      ['.env'],
+      ['.env.local'],
+      ['certs', 'server.pem'],
+      ['data', 'app.sqlite'],
+      ['.git', 'config'],
+      ['node_modules', 'pkg', 'index.js'],
+    ]) {
+      const target = join(root, ...segments);
+      expect(manager.shouldProtectForRead(target), segments.join('/')).toBe(true);
+    }
+  });
+
+  it('safe env 模板仍可读取，相近文件名仍被拒绝', async () => {
+    const manager = await createManager();
+    expect(manager.shouldProtectForRead(join(root, '.env.example'))).toBe(false);
+    expect(manager.shouldProtectForRead(join(root, '.env.sample'))).toBe(false);
+    expect(manager.shouldProtectForRead(join(root, '.env.example.bak'))).toBe(true);
+  });
+});
+
+describe('shouldIgnoreForRead：检索 / 展示不应用 .agentignore 排除策略', () => {
+  it('.agentignore / 全局 / runtime 排除不隐藏文件，.gitignore 与内置敏感模式仍生效', async () => {
+    const manager = await createManager({
+      gitignore: ['dist/'],
+      agentignore: ['.agentdocs/workflow/old-plan.md', 'secret-dir/'],
+      userGlobal: ['global-secret.md'],
+    });
+    manager.addRuntimeRule('runtime-secret.md');
+
+    const doc = join(root, '.agentdocs', 'workflow', 'old-plan.md');
+    expect(manager.shouldIgnore(doc)).toBe(true);
+    expect(manager.shouldIgnoreForRead(doc)).toBe(false);
+    expect(manager.shouldIgnoreForRead(doc, { scope: 'explicit-directory' })).toBe(false);
+    expect(manager.shouldIgnoreForRead(join(root, 'secret-dir', 'note.md'))).toBe(false);
+    expect(manager.shouldIgnoreForRead(join(root, 'global-secret.md'))).toBe(false);
+    expect(manager.shouldIgnoreForRead(join(root, 'runtime-secret.md'))).toBe(false);
+
+    expect(manager.shouldIgnoreForRead(join(root, 'dist', 'x.js'))).toBe(true);
+    expect(manager.shouldIgnoreForRead(join(root, '.env'))).toBe(true);
+    expect(manager.shouldIgnoreForRead(join(root, '.env.example'))).toBe(false);
+  });
+});
+
 describe('shouldProtectForPreview：用户只读预览不受 agent 策略拦截', () => {
   it('.agentignore 命中的文档仍可预览，但 agent 读写仍被 shouldProtect 拒绝', async () => {
     const manager = await createManager({

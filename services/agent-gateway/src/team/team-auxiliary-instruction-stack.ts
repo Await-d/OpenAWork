@@ -1,5 +1,6 @@
 import { sqliteGet } from '../infra/db.js';
 import { parseSessionMetadataJson } from '../session/session-workspace-metadata.js';
+import { resolveSessionWorkspaceResolution } from '../session/session-workspace-resolution.js';
 import { buildTeamInstructionStack } from './team-instruction-stack.js';
 import type { SoulRoleLayer } from '../team-phase-a-content/index.js';
 
@@ -37,6 +38,7 @@ export async function buildAuxiliaryTeamInstructionPrefix(
   const stack = await buildTeamInstructionStack({
     userId: input.userId,
     workspaceRoot,
+    workspaceRemote: sessionContext.workspaceRemote,
     teamWorkspaceId,
     roleLayer: input.roleLayer,
   });
@@ -57,6 +59,7 @@ export function prependAuxiliaryTeamInstructionPrefix(input: {
 function resolveAuxiliarySessionContext(input: AuxiliaryTeamInstructionInput): {
   teamWorkspaceId: string | null;
   workspaceRoot: string | null;
+  workspaceRemote: boolean;
 } {
   const explicitTeamWorkspaceId = normalizeOptionalString(input.teamWorkspaceId);
   const current = loadSessionInstructionContext({
@@ -74,10 +77,18 @@ function resolveAuxiliarySessionContext(input: AuxiliaryTeamInstructionInput): {
     !explicitTeamWorkspaceId ||
     !resolvedFromSession.teamWorkspaceId ||
     resolvedFromSession.teamWorkspaceId === explicitTeamWorkspaceId;
+  const workspaceResolution = current
+    ? resolveSessionWorkspaceResolution({
+        metadataJson: current.metadata_json,
+        sessionId: input.sessionId,
+        userId: input.userId,
+      })
+    : null;
 
   return {
     teamWorkspaceId: explicitTeamWorkspaceId ?? resolvedFromSession.teamWorkspaceId,
     workspaceRoot: sessionWorkspaceRootAllowed ? resolvedFromSession.workspaceRoot : null,
+    workspaceRemote: sessionWorkspaceRootAllowed && workspaceResolution?.remote === true,
   };
 }
 

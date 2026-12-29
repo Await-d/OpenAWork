@@ -353,6 +353,58 @@ describe('GET /team/runtime', () => {
     }
   });
 
+  it('失败重试遗留的无 handoff 失败角色会话不进入 runtime 层级', async () => {
+    const store = await import('../../handoff/store/handoff-store.js');
+    const oldFailedPm1 = 's-old-failed-pm1';
+    const currentPm1 = 's-current-pm1';
+    dbModule.sqliteRun(`UPDATE sessions SET role_layer = 'reception' WHERE id = ?`, [
+      SESSION_ACTIVE_ID,
+    ]);
+    for (const [id, substate] of [
+      [oldFailedPm1, 'failed'],
+      [currentPm1, 'completed'],
+    ] as const) {
+      dbModule.sqliteRun(
+        `INSERT INTO sessions (id, user_id, title, metadata_json, role_layer, team_parent_session_id, state_status, substate)
+         VALUES (?, ?, NULL, ?, 'pm1', ?, 'idle', ?)`,
+        [
+          id,
+          USER_ID,
+          JSON.stringify({ teamWorkspaceId: TEAM_WORKSPACE_ID }),
+          SESSION_ACTIVE_ID,
+          substate,
+        ],
+      );
+    }
+    const current = store.createHandoff({
+      userId: USER_ID,
+      fromSessionId: SESSION_ACTIVE_ID,
+      fromRoleLayer: 'reception',
+      toRoleLayer: 'pm1',
+    });
+    store.claimHandoff({ handoffId: current.id, claimToken: 'tok-current-pm1' });
+    store.startHandoff({
+      handoffId: current.id,
+      claimToken: 'tok-current-pm1',
+      toSessionId: currentPm1,
+    });
+
+    const app = await buildApp();
+    try {
+      const res = await app.inject({
+        method: 'GET',
+        url: '/team/runtime',
+        headers: { authorization: bearer(app) },
+      });
+      expect(res.statusCode).toBe(200);
+      const data = res.json() as { sessions?: Array<{ id: string }> };
+      expect(data.sessions?.some((row) => row.id === currentPm1)).toBe(true);
+      expect(data.sessions?.some((row) => row.id === oldFailedPm1)).toBe(false);
+    } finally {
+      await app.close();
+    }
+  });
+
   it('已停止但持久化为 running 的会话会在 runtime 响应里对账回 idle', async () => {
     dbModule.sqliteRun(
       `INSERT OR IGNORE INTO team_workspaces (id, user_id, name) VALUES (?, ?, 'runtime-ws')`,

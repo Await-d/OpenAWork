@@ -117,7 +117,12 @@ export interface SSHClient {
   ): Promise<void>;
   disconnect(token: string, connectionId: string): Promise<SSHConnectionEntry | void>;
   /** 绑定当前用户的真实会话；旧两参数调用需先创建会话并传入其 ID。 */
-  bind(token: string, connectionId: string, sessionId: string): Promise<void>;
+  bind(
+    token: string,
+    connectionId: string,
+    sessionId: string,
+    options?: { workingDirectory?: string | null },
+  ): Promise<void>;
   unbindSession(token: string, sessionId: string): Promise<void>;
   listBindings(token: string, options?: { signal?: AbortSignal }): Promise<SSHBindingEntry[]>;
   listFiles(token: string, connectionId: string, path: string): Promise<SSHFileEntry[]>;
@@ -297,7 +302,7 @@ export function createSshClient(baseUrl: string): SSHClient {
       return data?.connection;
     },
 
-    async bind(token, connectionId, sessionId) {
+    async bind(token, connectionId, sessionId, options) {
       if (!sessionId?.trim()) {
         throw new HttpError('绑定 SSH 连接需要真实的 sessionId，请先创建或选择会话。', 400);
       }
@@ -308,7 +313,12 @@ export function createSshClient(baseUrl: string): SSHClient {
           fetchWithTimeout(`${connectionEndpoint(connectionId)}/bind`, {
             method: 'POST',
             headers: jsonAuthHeaders(token),
-            body: JSON.stringify({ sessionId }),
+            body: JSON.stringify({
+              sessionId,
+              ...(options && Object.hasOwn(options, 'workingDirectory')
+                ? { workingDirectory: options.workingDirectory }
+                : {}),
+            }),
           }),
       });
     },

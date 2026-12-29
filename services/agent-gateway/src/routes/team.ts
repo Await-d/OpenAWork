@@ -606,7 +606,27 @@ export async function teamRoutes(app: FastifyInstance): Promise<void> {
 
     const params = hasTeamWorkspaceFilter ? [input.userId, input.teamWorkspaceId] : [input.userId];
 
-    const rows = sqliteAll<SessionRow>(query, params);
+    const rawRows = sqliteAll<SessionRow>(query, params);
+    // 失败重试留下的旧角色子会话：handoff 的 to_session_id 已改指新会话，旧失败会话
+    // 仍挂在原父会话下但已无任何 handoff 引用。保留数据库行便于审计，但不进入
+    // runtime/层级树，避免同一层级出现重复节点（例如两个 PM1）。
+    const orphanFailedRoleIds = new Set(
+      sqliteAll<{ id: string }>(
+        `SELECT s.id
+           FROM sessions s
+          WHERE s.user_id = ?
+            AND s.role_layer IS NOT NULL
+            AND s.team_parent_session_id IS NOT NULL
+            AND COALESCE(s.state_status, '') = 'idle'
+            AND COALESCE(s.substate, '') = 'failed'
+            AND NOT EXISTS (
+              SELECT 1 FROM handoff_records h
+               WHERE h.user_id = s.user_id AND h.to_session_id = s.id
+            )`,
+        [input.userId],
+      ).map((row) => row.id),
+    );
+    const rows = rawRows.filter((row) => !orphanFailedRoleIds.has(row.id));
 
     // 如果指定了 teamWorkspaceId，需要进一步过滤：
     // - metadata 中有匹配的 teamWorkspaceId 的 session 直接保留
@@ -2760,6 +2780,24 @@ export async function teamRoutes(app: FastifyInstance): Promise<void> {
         metadataJson: JSON.stringify(normalizedMetadata.metadata),
         title: sessionTitle,
       });
+
+      // 工具绑定不是用户确认项：会话落库后立即确定性注入所有已启用 Skill / MCP。
+      // 失败仅记录并保留会话，后续 autorun 可对旧会话或异常情况兜底重试。
+      try {
+        const [{ loadTeamInitSessionContext }, { autoBindToolsPerLayer }] = await Promise.all([
+          import('../team/init/team-init-store.js'),
+          import('../team/init/team-init-tool-binding.js'),
+        ]);
+        const initContext = loadTeamInitSessionContext(sessionId, user.sub);
+        if (initContext?.teamInit) {
+          await autoBindToolsPerLayer(initContext);
+        }
+      } catch (err) {
+        request.log.warn(
+          { err, sessionId },
+          '[team.session.create] automatic tool binding failed; autorun may retry',
+        );
+      }
       step.succeed(undefined, { sessionId, teamWorkspaceId });
 
       const insertedSession = sqliteGet<{ metadata_json: string }>(
@@ -2884,6 +2922,21 @@ export async function teamRoutes(app: FastifyInstance): Promise<void> {
         metadataJson: JSON.stringify(normalizedMetadata.metadata),
         title: sessionTitle,
       });
+      try {
+        const [{ loadTeamInitSessionContext }, { autoBindToolsPerLayer }] = await Promise.all([
+          import('../team/init/team-init-store.js'),
+          import('../team/init/team-init-tool-binding.js'),
+        ]);
+        const initContext = loadTeamInitSessionContext(sessionId, user.sub);
+        if (initContext?.teamInit) {
+          await autoBindToolsPerLayer(initContext);
+        }
+      } catch (err) {
+        request.log.warn(
+          { err, sessionId },
+          '[team.thread.create] automatic tool binding failed; autorun may retry',
+        );
+      }
       step.succeed(undefined, { sessionId, teamWorkspaceId });
 
       // Deprecation 提示：让客户端日志能看到这条警告

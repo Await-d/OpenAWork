@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildTeamSessionRoute,
+  isTeamSessionOwnedByWorkspace,
+  isTeamSessionWorkspacePathInWorkspace,
+  readTeamSessionMetadataWorkspaceId,
   resolveTeamSessionFromRoute,
   resolveTeamSessionWorkspacePath,
   resolveTeamWorkspaceIdForWorkspacePath,
@@ -137,5 +140,120 @@ describe('team session route', () => {
         ],
       }),
     ).toBe('workspace-beta');
+  });
+
+  it('嵌套工作区根目录按最长匹配根归属', () => {
+    const workspaces = [
+      { id: 'workspace-parent', defaultWorkingRoot: '/workspace' },
+      { id: 'workspace-child', defaultWorkingRoot: '/workspace/app' },
+    ];
+    expect(
+      resolveTeamWorkspaceIdForWorkspacePath({
+        workspacePath: '/workspace/app/src',
+        workspaces,
+      }),
+    ).toBe('workspace-child');
+    expect(
+      resolveTeamWorkspaceIdForWorkspacePath({
+        workspacePath: '/workspace/app',
+        workspaces: [...workspaces].reverse(),
+      }),
+    ).toBe('workspace-child');
+    expect(
+      resolveTeamWorkspaceIdForWorkspacePath({
+        workspacePath: '/workspace/other',
+        workspaces: [...workspaces].reverse(),
+      }),
+    ).toBe('workspace-parent');
+  });
+
+  it('isTeamSessionWorkspacePathInWorkspace 正确识别当前工作区归属', () => {
+    const workspaces = [
+      { id: 'workspace-parent', defaultWorkingRoot: '/workspace' },
+      { id: 'workspace-child', defaultWorkingRoot: '/workspace/app' },
+    ];
+    expect(
+      isTeamSessionWorkspacePathInWorkspace({
+        workspacePath: '/workspace/app/src',
+        teamWorkspaceId: 'workspace-child',
+        workspaces,
+      }),
+    ).toBe(true);
+    expect(
+      isTeamSessionWorkspacePathInWorkspace({
+        workspacePath: '/workspace/app/src',
+        teamWorkspaceId: 'workspace-parent',
+        workspaces,
+      }),
+    ).toBe(false);
+    expect(
+      isTeamSessionWorkspacePathInWorkspace({
+        workspacePath: '/workspace/other',
+        teamWorkspaceId: 'workspace-parent',
+        workspaces,
+      }),
+    ).toBe(true);
+    expect(
+      isTeamSessionWorkspacePathInWorkspace({
+        workspacePath: '/workspace/app',
+        teamWorkspaceId: 'workspace-unknown',
+        workspaces,
+      }),
+    ).toBe(true);
+  });
+
+  it('多个工作区配置同一个根目录时都接受该路径', () => {
+    const workspaces = [
+      { id: 'workspace-a', defaultWorkingRoot: '/workspace/demo' },
+      { id: 'workspace-b', defaultWorkingRoot: '/workspace/demo' },
+    ];
+    expect(
+      isTeamSessionWorkspacePathInWorkspace({
+        workspacePath: '/workspace/demo/sub',
+        teamWorkspaceId: 'workspace-b',
+        workspaces,
+      }),
+    ).toBe(true);
+  });
+
+  it('readTeamSessionMetadataWorkspaceId 解析 teamWorkspaceId 并容忍脏 metadata', () => {
+    expect(
+      readTeamSessionMetadataWorkspaceId(JSON.stringify({ teamWorkspaceId: ' workspace-a ' })),
+    ).toBe('workspace-a');
+    expect(readTeamSessionMetadataWorkspaceId('{bad json')).toBeNull();
+    expect(readTeamSessionMetadataWorkspaceId('{}')).toBeNull();
+    expect(readTeamSessionMetadataWorkspaceId(null)).toBeNull();
+  });
+
+  it('isTeamSessionOwnedByWorkspace 区分共用同一根目录的工作区', () => {
+    const workspaces = [
+      { id: 'workspace-gm', defaultWorkingRoot: '/workspace/game' },
+      { id: 'workspace-game', defaultWorkingRoot: '/workspace/game' },
+    ];
+    expect(
+      isTeamSessionOwnedByWorkspace({
+        metadataJson: JSON.stringify({ teamWorkspaceId: 'workspace-game' }),
+        workspacePath: '/workspace/game',
+        teamWorkspaceId: 'workspace-game',
+        workspaces,
+      }),
+    ).toBe(true);
+    expect(
+      isTeamSessionOwnedByWorkspace({
+        metadataJson: JSON.stringify({ teamWorkspaceId: 'workspace-game' }),
+        workspacePath: '/workspace/game',
+        teamWorkspaceId: 'workspace-gm',
+        workspaces,
+      }),
+    ).toBe(false);
+    // 没有 metadata 归属时，路径落在并列根目录下对两个工作区都算归属。
+    expect(
+      isTeamSessionOwnedByWorkspace({
+        metadataJson: '{}',
+        workspacePath: '/workspace/game',
+        teamWorkspaceId: 'workspace-gm',
+        workspaces,
+      }),
+    ).toBe(true);
   });
 });

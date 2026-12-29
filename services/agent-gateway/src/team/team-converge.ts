@@ -11,8 +11,11 @@
 
 import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
-import { sqliteGet, sqliteRun, sqliteRunWithChanges } from '../infra/db.js';
+import { sqliteAll, sqliteGet, sqliteRun, sqliteRunWithChanges } from '../infra/db.js';
 import { buildSqlitePlaceholders } from '../infra/sqlite-batch.js';
+import { parseAllTasks } from '../handoff/capability/dispatch-package.js';
+import { writeTeamArtifactWorkspaceFile } from '../handoff/runner/artifact-workspace-files.js';
+import { resolveTeamRootSessionId } from './team-resume-context.js';
 
 export interface ConvergeInput {
   userId: string;
@@ -20,6 +23,8 @@ export interface ConvergeInput {
   sessionId: string;
   /** 工作区根目录（用于读 .agentdocs/spec.md / plan.md / tasks.md + git diff） */
   workspaceRoot: string;
+  /** 是否把偏差作为新任务追加到 `.agentdocs/tasks.md`（默认 true；SSH 远端工作区传 false）。 */
+  appendTasks?: boolean;
 }
 
 export type ConvergeDeviationSeverity = 'critical' | 'warning' | 'info';
@@ -56,6 +61,8 @@ export interface ConvergeResult {
   hasCriticalDeviations: boolean;
   /** 生成的偏差报告文本 */
   report: string;
+  /** 本次 converge 追加到 `.agentdocs/tasks.md` 的新任务（同标题已存在时不重复追加）。 */
+  appendedTasks?: Array<{ taskId: string; title: string }>;
 }
 
 interface ArtifactRow {
@@ -161,9 +168,20 @@ export async function executeConverge(input: ConvergeInput): Promise<ConvergeRes
     });
   }
 
-  // 4. 生成报告
+  // 4. 将可行动偏差作为新任务追加到 .agentdocs/tasks.md（可关闭；远端工作区由路由关闭）
+  const appendedTasks =
+    input.appendTasks === false
+      ? []
+      : appendConvergeTasksToWorkspace({
+          input,
+          deviations,
+          tasksContent,
+          evaluatedArtifacts,
+        });
+
+  // 5. 生成报告
   const hasCriticalDeviations = deviations.some((d) => d.severity === 'critical');
-  const report = generateConvergeReport(deviations, evaluatedArtifacts);
+  const report = generateConvergeReport(deviations, evaluatedArtifacts, appendedTasks);
 
   return {
     deviations,
@@ -172,6 +190,7 @@ export async function executeConverge(input: ConvergeInput): Promise<ConvergeRes
     durationMs: Date.now() - startAt,
     hasCriticalDeviations,
     report,
+    ...(appendedTasks.length > 0 ? { appendedTasks } : {}),
   };
 }
 
@@ -194,14 +213,21 @@ interface SpecFeature {
 }
 
 function extractFeaturesFromSpec(specContent: string): SpecFeature[] {
-  const features: SpecFeature[] = [];
+  const names = new Set<string>();
   // 匹配 ## Feature: xxx 或 ## 功能：xxx 标题
   const featureRegex = /^##\s+(?:Feature|功能)[:：]\s*(.+)$/gim;
   let match: RegExpExecArray | null;
   while ((match = featureRegex.exec(specContent)) !== null) {
-    features.push({ name: match[1]!.trim() });
+    const name = match[1]!.trim();
+    if (name) names.add(name);
   }
-  return features;
+  // 团队 spec 模板使用 `### 用户故事 N — <标题>（优先级：P1）`，不能只认旧标题。
+  const storyRegex = /^###\s*用户故事\s*\d+\s*[—–-]\s*(.+)$/gim;
+  while ((match = storyRegex.exec(specContent)) !== null) {
+    const name = match[1]!.replace(/\s*[（(][^）)]*[）)]\s*$/, '').trim();
+    if (name) names.add(name);
+  }
+  return Array.from(names).map((name) => ({ name }));
 }
 
 async function checkFeatureExists(workspaceRoot: string, feature: SpecFeature): Promise<boolean> {
@@ -223,15 +249,68 @@ async function checkFeatureExists(workspaceRoot: string, feature: SpecFeature): 
   return false;
 }
 
+const PLAN_FILE_EXTENSIONS = new Set([
+  'ts',
+  'tsx',
+  'js',
+  'jsx',
+  'mjs',
+  'cjs',
+  'json',
+  'md',
+  'css',
+  'scss',
+  'html',
+  'rs',
+  'toml',
+  'yaml',
+  'yml',
+  'sql',
+  'sh',
+  'py',
+  'go',
+  'java',
+  'kt',
+  'swift',
+  'vue',
+  'svelte',
+]);
+
+function isLikelyPlanFilePath(candidate: string): boolean {
+  const normalized = candidate.trim().replace(/\\/g, '/');
+  if (!normalized || normalized.length > 300) return false;
+  if (/[\s`"'<>[\]{}*?|]/.test(normalized)) return false;
+  if (normalized.includes('...') || /(^|\/)\.+($|\/)/.test(normalized)) return false;
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(normalized)) return false;
+  const match = /(?:^|\/)[A-Za-z0-9._-]+\.([A-Za-z0-9]+)$/.exec(normalized);
+  if (!match) return false;
+  const extension = match[1]!.toLowerCase();
+  if (!normalized.includes('/') && !PLAN_FILE_EXTENSIONS.has(extension)) return false;
+  return true;
+}
+
 function extractFilesFromPlan(planContent: string): string[] {
-  const files: string[] = [];
-  // 匹配 `path/to/file.ext` 或 `src/file.ts` 等模式
-  const fileRegex = /`((?:src|lib|app|packages|services|apps)\/[^\s`]+)`/g;
-  let match: RegExpExecArray | null;
-  while ((match = fileRegex.exec(planContent)) !== null) {
-    files.push(match[1]!);
+  const files = new Set<string>();
+  // 1) 反引号里的路径（任意相对路径，不再只认固定顶层目录）
+  for (const match of planContent.matchAll(/`([^`\n]+)`/g)) {
+    const candidate = match[1]!.trim();
+    if (isLikelyPlanFilePath(candidate)) files.add(candidate.replace(/\\/g, '/'));
   }
-  return [...new Set(files)];
+  // 2) 团队 plan 模板的「## 项目结构」是 ```text 目录树（无反引号），需要按树形行解析。
+  for (const block of planContent.matchAll(/```[^\n]*\n([\s\S]*?)```/g)) {
+    let currentDir = '';
+    for (const rawLine of block[1]!.split('\n')) {
+      const line = rawLine.replace(/^[\s│├└─|]+/u, '').trim();
+      if (!line) continue;
+      if (line.endsWith('/') && isLikelyPlanFilePath(`${line}placeholder.ts`)) {
+        currentDir = line;
+        continue;
+      }
+      const candidate = line.includes('/') || !currentDir ? line : `${currentDir}${line}`;
+      if (isLikelyPlanFilePath(candidate)) files.add(candidate.replace(/\\/g, '/'));
+    }
+  }
+  return [...files];
 }
 
 interface TaskItem {
@@ -250,9 +329,186 @@ function extractUncheckedTasks(tasksContent: string): TaskItem[] {
   return tasks;
 }
 
+const MAX_CONVERGE_APPENDED_TASKS = 8;
+
+function sanitizeTaskPathSegment(value: string): string {
+  const ascii = value
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 32);
+  let hash = 2166136261;
+  for (let index = 0; index < value.length; index += 1) {
+    hash ^= value.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `${ascii || 'feature'}-${(hash >>> 0).toString(36).slice(0, 6)}`;
+}
+
+function isSafeRelativeTaskPath(filePath: string): boolean {
+  const normalized = filePath.trim().replace(/\\/g, '/');
+  if (!normalized || normalized.startsWith('/') || /^[A-Za-z]:\//.test(normalized)) return false;
+  return !normalized.split('/').some((segment) => segment === '..' || segment === '');
+}
+
+interface ConvergeTaskDraft {
+  title: string;
+  filePath: string;
+  kind: 'build' | 'verify';
+  acceptance: string;
+  verification: string;
+}
+
+function buildConvergeTaskDrafts(deviations: readonly ConvergeDeviation[]): ConvergeTaskDraft[] {
+  const drafts: ConvergeTaskDraft[] = [];
+  for (const deviation of deviations) {
+    if (deviation.type === 'plan_not_executed') {
+      const filePath = (deviation.reference ?? '').split('→').slice(1).join('→').trim();
+      if (!isSafeRelativeTaskPath(filePath)) continue;
+      drafts.push({
+        title: `[${filePath}] 补齐 plan 中声明的 ${filePath} - 文件存在且满足 plan 描述`,
+        filePath,
+        kind: 'build',
+        acceptance: `${filePath} 存在并满足 plan 中声明的职责`,
+        verification: `检查 ${filePath} 内容并运行相关测试 / 构建。`,
+      });
+      continue;
+    }
+    if (deviation.type === 'spec_not_implemented') {
+      const featureName =
+        (deviation.reference ?? '').replace(/^spec\.md#/, '').trim() ||
+        deviation.description.replace(/^Spec 中声明的功能尚未实现:\s*/, '').trim();
+      if (!featureName) continue;
+      const filePath = `docs/verification/converge-${sanitizeTaskPathSegment(featureName)}.md`;
+      drafts.push({
+        title: `[${filePath}] 核对并补齐功能「${featureName}」的实现 - 代码库满足 spec 中声明的该功能`,
+        filePath,
+        kind: 'verify',
+        acceptance: `功能「${featureName}」在代码库中可验证地实现，或记录明确的未实现原因`,
+        verification: '检查相关实现与测试，并记录通过判定与证据。',
+      });
+    }
+  }
+  return drafts;
+}
+
+function buildConvergeTaskBlock(draft: ConvergeTaskDraft, taskId: string): string {
+  return [
+    `- [ ] ${taskId} [KIND:${draft.kind}] [SURFACE:cross-cutting] [${draft.filePath}] ${draft.title.slice(draft.title.indexOf(']') + 1).trim()}`,
+    '  **文件**：',
+    `  - Create: \`${draft.filePath}\``,
+    `  **验收**：${draft.acceptance}`,
+    '  **依赖**：无',
+    `  **验证**：${draft.verification}`,
+  ].join('\n');
+}
+
+function appendConvergeTasksToWorkspace(input: {
+  input: ConvergeInput;
+  deviations: readonly ConvergeDeviation[];
+  tasksContent: string | null;
+  evaluatedArtifacts: string[];
+}): Array<{ taskId: string; title: string }> {
+  const drafts = buildConvergeTaskDrafts(input.deviations).slice(0, MAX_CONVERGE_APPENDED_TASKS);
+  if (drafts.length === 0) return [];
+
+  const existingContent = input.tasksContent ?? '';
+  const existingTasks = parseAllTasks(existingContent);
+  const existingTitles = new Set(existingTasks.map((task) => task.title.trim()));
+  let maxTaskNumber = 0;
+  for (const task of existingTasks) {
+    const match = /^T(\d+)$/i.exec(task.taskId);
+    if (match) maxTaskNumber = Math.max(maxTaskNumber, Number.parseInt(match[1]!, 10));
+  }
+
+  const appended: Array<{ taskId: string; title: string }> = [];
+  const blocks: string[] = [];
+  for (const draft of drafts) {
+    const title = draft.title;
+    if (existingTitles.has(title)) continue;
+    existingTitles.add(title);
+    maxTaskNumber += 1;
+    const taskId = `T${String(maxTaskNumber).padStart(3, '0')}`;
+    blocks.push(buildConvergeTaskBlock(draft, taskId));
+    appended.push({ taskId, title });
+  }
+  if (appended.length === 0) return [];
+
+  const header = existingContent.trim().length > 0 ? '' : '# 任务清单（converge 追加）\n\n';
+  const checkpoint = /检查点/.test(existingContent)
+    ? ''
+    : '\n\n**检查点**：converge 追加任务可独立验证。';
+  const nextContent = `${existingContent.trimEnd()}${existingContent.trim().length > 0 ? '\n\n' : ''}${header}${blocks.join('\n\n')}${checkpoint}\n`;
+  const written = writeTeamArtifactWorkspaceFile({
+    sessionId: input.input.sessionId,
+    phase: 'tasks',
+    content: nextContent,
+  });
+  if (!written) return [];
+  syncLatestTasksArtifactContent({
+    userId: input.input.userId,
+    sessionId: input.input.sessionId,
+    previousContent: existingContent,
+    nextContent,
+  });
+  if (!input.evaluatedArtifacts.includes('.agentdocs/tasks.md')) {
+    input.evaluatedArtifacts.push('.agentdocs/tasks.md');
+  }
+  return appended;
+}
+
+/**
+ * 把 converge 追加后的 tasks.md 同步回会话树里最新的 tasks artifact。
+ * 只有 DB artifact 与本次读取的工作区内容一致时才更新，避免覆盖并发修改。
+ */
+function syncLatestTasksArtifactContent(input: {
+  userId: string;
+  sessionId: string;
+  previousContent: string;
+  nextContent: string;
+}): void {
+  try {
+    const rootSessionId =
+      resolveTeamRootSessionId({
+        sessionId: input.sessionId,
+        userId: input.userId,
+      }) ?? input.sessionId;
+    const row = sqliteAll<{ id: string; content: string }>(
+      `WITH RECURSIVE tree(id) AS (
+         SELECT ?
+         UNION
+         SELECT s.id
+           FROM sessions s
+           JOIN tree t ON s.team_parent_session_id = t.id
+          WHERE s.user_id = ?
+       )
+       SELECT a.id, a.content
+         FROM artifacts a
+        WHERE a.user_id = ?
+          AND a.phase = 'tasks'
+          AND a.session_id IN (SELECT id FROM tree)
+        ORDER BY datetime(a.updated_at) DESC, a.id DESC
+        LIMIT 1`,
+      [rootSessionId, input.userId, input.userId],
+    )[0];
+    if (!row) return;
+    if (row.content.trim() !== input.previousContent.trim()) return;
+    sqliteRun(
+      `UPDATE artifacts
+          SET content = ?, updated_at = datetime('now')
+        WHERE id = ? AND user_id = ?`,
+      [input.nextContent, row.id, input.userId],
+    );
+  } catch {
+    // 同步 DB artifact 是增强能力；失败不影响工作区落盘与 converge 报告。
+  }
+}
+
 function generateConvergeReport(
   deviations: ConvergeDeviation[],
   evaluatedArtifacts: string[],
+  appendedTasks: ReadonlyArray<{ taskId: string; title: string }> = [],
 ): string {
   const lines: string[] = [
     '# Converge 一致性评估报告',
@@ -295,6 +551,14 @@ function generateConvergeReport(
     for (const d of infos) {
       lines.push(`- **${d.type}**: ${d.description}`);
       lines.push(`  - 建议: ${d.suggestedAction}`);
+    }
+    lines.push('');
+  }
+
+  if (appendedTasks.length > 0) {
+    lines.push(`## 自动追加任务（${appendedTasks.length}）`);
+    for (const task of appendedTasks) {
+      lines.push(`- ${task.taskId}: ${task.title}`);
     }
     lines.push('');
   }

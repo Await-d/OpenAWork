@@ -79,6 +79,13 @@ export type {
   ComposerSlashTokenDeletion,
   ComposerSlashTokenEntry,
 } from './composer-slash-tokens.js';
+export { collectComposerMentionHighlightRanges } from './composer-mention-highlights.js';
+export type { ComposerMentionHighlightRange } from './composer-mention-highlights.js';
+export { splitComposerHighlightSegments } from './composer-highlight-segments.js';
+export type {
+  ComposerHighlightKind,
+  ComposerHighlightSegment,
+} from './composer-highlight-segments.js';
 export { parseCopiedToolCardContent, parseToolCallInputText } from './copied-tool-card.js';
 export {
   deduplicateCompactionMessages,

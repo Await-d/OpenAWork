@@ -3,12 +3,18 @@
  *
  * 网关侧的文件索引版本是进程内单调计数器——Agent 写盘、用户保存文件、目录增删
  * 都会让它前进。这里在预览可见时轻量轮询该版本（O(1)，不触发索引构建），一旦
- * 版本与上次读到的不同（网关重启导致版本变小也算变化），就调用 `onChange`，
- * 由宿主（内置浏览器）走既有的刷新机制重载预览。
+ * 版本与上次读到的不同（网关重启导致版本变小也算变化），等版本安静下来之后
+ * 调用 `onChange`，由宿主（内置浏览器）走既有的刷新机制重载预览。
+ *
+ * **必须等版本静默（settle）再刷新**：Agent 运行期间几乎每轮工具调用（含只读
+ * `bash` / `edit` / `run_code` 的子调用）都会推进版本，若「一变就刷 + 固定间隔」
+ * 就等于每 8s 整页 reload 一次——预览画面一闪一闪反复重新加载。改用静默期：
+ * 每次观测到变化都重新计时，连续写盘期间不触发，版本不再变化后才合并成
+ * 一次尾随刷新；`minIntervalMs` 继续作为两次刷新之间的硬下限。
  *
  * 全程 best-effort：任何读取失败都只记录日志、绝不抛出，更不会产生 unhandled
  * rejection；禁停用、无 workspace 作用域、无 token 时完全不轮询，并在卸载 / 依赖
- * 变化时清理定时器。作用域不是绝对路径时（无工作目录的会话）交给网关回退到未绑定
+ * 变化时清理轮询。作用域不是绝对路径时（无工作目录的会话）交给网关回退到未绑定
  * 会话默认工作区。
  */
 
@@ -25,11 +31,20 @@ import { WORKSPACE_INDEX_CHANGED_EVENT } from '../../../../../utils/file/file-pr
 export const WORKSPACE_INDEX_REFRESH_DEFAULT_INTERVAL_MS = 2500;
 
 /**
- * 自动刷新之间的最小间隔（毫秒）。
+ * 观测到版本变化后的静默期（毫秒）。
  *
- * Agent 连续写盘时索引版本几乎每轮都在变，不加间隔就等于每 2.5s 把预览整页 reload
- * 一次（实时引擎还要重新产帧）。冷却期内的变化合并成一次**尾随**刷新，保证最后一次
- * 写盘不会被吞掉。
+ * 版本必须连续这么久不再变化才打一次刷新：Agent 连续写盘时版本几乎每轮都在变，
+ * 每观测到一次变化就重新起算静默期，整个活跃期不刷新，停下来后才合并成一次
+ * **尾随**刷新。取 2 个轮询周期（5s）：一个变化之后至少要再经过两拍轮询都读到
+ * 同一版本才认为写盘风暴已经结束，避免收尾瞬间的漏拍造成额外一次重载。
+ */
+export const WORKSPACE_INDEX_REFRESH_SETTLE_MS = 5_000;
+
+/**
+ * 两次自动刷新之间的最小间隔（毫秒）。
+ *
+ * 即使版本已经静默、但距离上一次刷新还不足这个间隔，也会把刷新推迟到冷却期结束，
+ * 作为防止「刷完立刻又变、刷完立刻又变」的硬下限（静默期本身已经覆盖了连续写盘）。
  */
 export const WORKSPACE_INDEX_REFRESH_MIN_INTERVAL_MS = 8_000;
 
@@ -74,6 +89,12 @@ export interface UseWorkspaceIndexRefreshOptions {
    */
   minIntervalMs?: number;
   /**
+   * 版本变化后的静默期（毫秒）：每次成功轮询都会判定，只有连续读到同一版本
+   * 且距最近一次变化已满这个时长才触发刷新。缺省
+   * {@link WORKSPACE_INDEX_REFRESH_SETTLE_MS}。
+   */
+  settleMs?: number;
+  /**
    * SSH 读取身份。
    *
    * 缺失时网关按本机路径查索引版本，远端 POSIX 路径会得到 400；而本hook 对
@@ -84,11 +105,12 @@ export interface UseWorkspaceIndexRefreshOptions {
 }
 
 /**
- * 轮询工作区索引版本，变化时触发 `onChange`。
+ * 轮询工作区索引版本，版本静默后触发 `onChange`。
  *
- * 首次成功读取只用于建立基线，不视为变化（避免挂载即刷新）；之后每次读取若版本
- * 不同则回调一次，但两次回调之间至少隔 `minIntervalMs`（冷却期内的变化合并成一次
- * 尾随回调）。请求进行中会跳过本轮，避免重叠请求堆积。
+ * 首次成功读取只用于建立基线，不视为变化（避免挂载即刷新）；之后读到版本变化只
+ * 重新起算静默期（`settleMs`），版本连续安静下来才回调一次，同时两次回调之间至少隔
+ * `minIntervalMs`。连续写盘期间的变化合并成一次尾随回调、不会逐轮刷新。请求进行中
+ * 会跳过本轮，避免重叠请求堆积。
  */
 /**
  * 工作区索引版本轮询的统一包装：try → catch 交给 `onError` → finally 收尾（复位 inFlight）。
@@ -116,6 +138,7 @@ export function useWorkspaceIndexRefresh({
   onChange,
   intervalMs = WORKSPACE_INDEX_REFRESH_DEFAULT_INTERVAL_MS,
   minIntervalMs = WORKSPACE_INDEX_REFRESH_MIN_INTERVAL_MS,
+  settleMs = WORKSPACE_INDEX_REFRESH_SETTLE_MS,
   readIdentity,
 }: UseWorkspaceIndexRefreshOptions): void {
   const accessToken = useAuthStore((state) => state.accessToken);
@@ -155,9 +178,12 @@ export function useWorkspaceIndexRefresh({
     let inFlight = false;
     let lastVersion: number | null = null;
     let timer: number | null = null;
-    /** 上次真正触发刷新的时刻；冷却期内的变化合并成一次尾随刷新。 */
+    /** 上次真正触发刷新的时刻；两次刷新之间的硬下限。 */
     let lastNotifiedAt: number | null = null;
-    let pendingNotify: number | null = null;
+    /** 最近一次观测到版本变化的时刻；静默期从这里起算。 */
+    let lastChangeObservedAt: number | null = null;
+    /** 已观测到、等待静默期结束后的最新版本。 */
+    let pendingVersion: number | null = null;
 
     const stop = (): void => {
       disposed = true;
@@ -165,10 +191,7 @@ export function useWorkspaceIndexRefresh({
         window.clearInterval(timer);
         timer = null;
       }
-      if (pendingNotify !== null) {
-        window.clearTimeout(pendingNotify);
-        pendingNotify = null;
-      }
+      pendingVersion = null;
     };
 
     const notify = (version: number): void => {
@@ -184,21 +207,21 @@ export function useWorkspaceIndexRefresh({
     };
 
     /**
-     * 冷却期（Agent 连续写盘）内不立刻刷新，但必须排一次尾随刷新——否则最后一次
-     * 写盘会被吞掉，预览永远停在旧内容上。
+     * 静默期判定放在每轮成功轮询之后（而不是另挂一个 `setTimeout`）。
+     *
+     * 另挂定时器会与下一拍轮询赛跑：定时器到点时这一拍的请求结果可能还没回来，
+     * 于是会在「又变了」尚未被观测到之前先刷新一次，随后轮询发现新版本再排一次
+     * ——收尾时多闪一下。逐轮判定没有这个问题：只有版本不变、距最近一次变化
+     * ≥ `settleMs`、且距上次刷新 ≥ `minIntervalMs` 才消费 `pendingVersion`。
      */
-    const scheduleNotify = (version: number): void => {
-      const elapsed =
-        lastNotifiedAt === null ? Number.POSITIVE_INFINITY : Date.now() - lastNotifiedAt;
-      if (elapsed >= minIntervalMs) {
-        notify(version);
-        return;
-      }
-      if (pendingNotify !== null) return;
-      pendingNotify = window.setTimeout(() => {
-        pendingNotify = null;
-        notify(version);
-      }, minIntervalMs - elapsed);
+    const maybeNotifyAfterPoll = (now: number): void => {
+      if (pendingVersion === null || lastChangeObservedAt === null) return;
+      if (now - lastChangeObservedAt < settleMs) return;
+      if (lastNotifiedAt !== null && now - lastNotifiedAt < minIntervalMs) return;
+      const version = pendingVersion;
+      pendingVersion = null;
+      lastChangeObservedAt = null;
+      notify(version);
     };
 
     const poll = async (): Promise<void> => {
@@ -229,6 +252,7 @@ export function useWorkspaceIndexRefresh({
             ...(readIdentityRef.current ?? {}),
           });
           if (disposed) return;
+          const now = Date.now();
           if (lastVersion === null) {
             // 首次成功读取只建立基线，不触发刷新。
             lastVersion = version;
@@ -237,8 +261,11 @@ export function useWorkspaceIndexRefresh({
           if (version !== lastVersion) {
             // 网关版本是进程内计数器，重启后会归零；「变小」同样视为变化。
             lastVersion = version;
-            scheduleNotify(version);
+            pendingVersion = version;
+            lastChangeObservedAt = now;
+            return;
           }
+          maybeNotifyAfterPoll(now);
         },
       });
     };
@@ -246,5 +273,5 @@ export function useWorkspaceIndexRefresh({
     void poll();
     timer = window.setInterval(() => void poll(), intervalMs);
     return stop;
-  }, [enabled, workspacePath, accessToken, gatewayUrl, intervalMs, minIntervalMs]);
+  }, [enabled, workspacePath, accessToken, gatewayUrl, intervalMs, minIntervalMs, settleMs]);
 }

@@ -329,6 +329,46 @@ describe('HandoffWatcher.tickOnce', () => {
     expect(final?.state).toBe('completed');
   });
 
+  it('PM1 规划完成后向 reception 主会话写进度消息', async () => {
+    const { listSessionMessagesV2 } = await import('../../message/message-v2-adapter.js');
+    const watcher = new watcherModule.HandoffWatcher({
+      scheduler: new InProcessScheduler(),
+      taskRunner: async () => {},
+    });
+    const created = store.createHandoff({
+      userId: USER_ID,
+      fromSessionId: FROM_SESSION_ID,
+      fromRoleLayer: 'reception',
+      toRoleLayer: 'pm1',
+      payload: {
+        sourceIntent: '补齐 OPEN-02',
+        rewrittenIntent: '接线 localStorage',
+        teamWorkspaceId: 'team-ws-1',
+      },
+    });
+
+    await watcher.tickOnce();
+    await vi.waitFor(() => {
+      expect(store.getHandoff({ userId: USER_ID, handoffId: created.id })?.state).toBe('completed');
+      const ack = listSessionMessagesV2({ sessionId: FROM_SESSION_ID, userId: USER_ID }).find(
+        (message) => message.clientRequestId === `handoff:${created.id}:auto-chain-pm2-reception`,
+      );
+      expect(ack).toBeTruthy();
+      const text = (ack?.content ?? [])
+        .flatMap((part) => (part.type === 'text' ? [part.text] : []))
+        .join('\n');
+      expect(text).toContain('已转交 PM2');
+    });
+
+    const next = dbModule.sqliteGet<{ payload_json: string }>(
+      `SELECT payload_json FROM handoff_records WHERE idempotency_key = ? LIMIT 1`,
+      [`auto-chain:pm1-pm2:${created.id}`],
+    );
+    expect(
+      (JSON.parse(next?.payload_json ?? '{}') as { teamWorkspaceId?: unknown }).teamWorkspaceId,
+    ).toBe('team-ws-1');
+  });
+
   it('多个 pending 同 tick 内全部处理', async () => {
     const watcher = new watcherModule.HandoffWatcher({
       scheduler: new InProcessScheduler(),
@@ -1066,6 +1106,23 @@ describe('HandoffWatcher.tickOnce', () => {
     });
     await watcher.tickOnce();
     expect(readChildMetadata(ptcOff.id)['runCodeDisabled']).toBe(true);
+
+    // ⑤ SSH 绑定随 workingDirectory 一起继承，避免子会话把远端路径误判成本机工作区
+    seedParentWithMetadata('s-watcher-inherit-ssh', {
+      workingDirectory: '/remote/app',
+      sshConnectionId: 'ssh-conn-inherit',
+    });
+    const sshChild = store.createHandoff({
+      userId: USER_ID,
+      fromSessionId: 's-watcher-inherit-ssh',
+      fromRoleLayer: 'reception',
+      toRoleLayer: 'pm1',
+      payload: { intent: '继承 SSH 绑定回归' },
+    });
+    await watcher.tickOnce();
+    const sshChildMetadata = readChildMetadata(sshChild.id);
+    expect(sshChildMetadata['workingDirectory']).toBe('/remote/app');
+    expect(sshChildMetadata['sshConnectionId']).toBe('ssh-conn-inherit');
   });
 });
 

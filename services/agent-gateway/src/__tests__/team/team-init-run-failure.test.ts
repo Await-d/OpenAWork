@@ -22,7 +22,7 @@ vi.mock('../../provider/auxiliary-llm-config.js', () => ({
   resolveAuxiliaryLlmConfigCandidates: async () => [],
 }));
 
-// 注入故障：bind-tools-per-layer 写回时抛错，模拟单步失败。
+// 保留旧绑定步骤故障桩，验证新批量路径不会把隐藏绑定项作为交互步骤执行。
 vi.mock('../../team/init/team-init-store.js', async (importOriginal) => {
   const actual = await importOriginal<typeof TeamInitStoreModule>();
   return {
@@ -135,17 +135,15 @@ describe('POST /init/run 部分失败', () => {
         { stepKey: 'read-project-level1', ok: true },
         { stepKey: 'extract-project-memory', ok: true },
         { stepKey: 'understand-architecture', ok: true },
-        { stepKey: 'bind-tools-per-layer', ok: false, reason: 'simulated bind failure' },
       ]);
       const steps = body.teamInit.steps;
       expect(steps.find((s) => s.key === 'read-project-level1')?.status).toBe('done');
       expect(steps.find((s) => s.key === 'extract-project-memory')?.status).toBe('done');
       expect(steps.find((s) => s.key === 'understand-architecture')?.status).toBe('done');
       const bindStep = steps.find((s) => s.key === 'bind-tools-per-layer');
-      expect(bindStep?.status).toBe('failed');
-      expect(bindStep?.error).toContain('simulated bind failure');
+      expect(bindStep?.status).toBe('not_applicable');
       expect(body.teamInit.bindings.architectureSummary).toContain('项目顶层目录');
-      expect(body.teamInit.phase).toBe('in_progress');
+      expect(body.teamInit.phase).toBe('completed');
     } finally {
       await app.close();
     }
@@ -192,9 +190,7 @@ describe('POST /init/run 部分失败', () => {
       const body = second.json() as {
         results: Array<{ stepKey: string; ok: boolean; reason?: string }>;
       };
-      expect(body.results).toEqual([
-        { stepKey: 'bind-tools-per-layer', ok: false, reason: 'simulated bind failure' },
-      ]);
+      expect(body.results).toEqual([]);
     } finally {
       await app.close();
     }

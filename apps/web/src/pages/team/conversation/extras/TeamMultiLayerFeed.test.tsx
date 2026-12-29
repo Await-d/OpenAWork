@@ -220,18 +220,50 @@ describe('TeamMultiLayerFeed · 折叠执行过程的 turnActive', () => {
     expect(container.querySelector('.execution-trace-body')).toBeNull();
   });
 
-  it('本层在流式 → 历史消息的执行过程保持展开', () => {
+  it('本层在流式但历史消息属于其它请求 → 历史过程仍保持折叠', () => {
     const streamingMessage: ChatMessage = {
       id: 'streaming:session-1',
       role: 'assistant',
       content: '继续输出',
       status: 'streaming',
+      clientRequestId: 'req-new',
     };
-    const { container } = renderHistory(makeLayer({ layer: 'pm1', streamingMessage }));
+    const historyFromOldRequest: ChatMessage = {
+      ...historyWithProcess,
+      clientRequestId: 'req-old',
+    };
+    const entries = rawListToEntries([
+      makeRawItem(historyFromOldRequest, makeLayer({ layer: 'pm1', streamingMessage })),
+    ]);
+    const entry = entries[0];
+    if (!entry) throw new Error('未生成渲染 entry');
+    const { container } = render(<>{entry.renderContent(historyFromOldRequest)}</>);
 
-    // 展开态：段内内容已渲染（工具卡在其中），折叠头仍在
-    expect(container.querySelector('.execution-trace-body')).not.toBeNull();
     expect(container.querySelector('.execution-trace-header')).not.toBeNull();
+    expect(container.querySelector('.execution-trace-body')).toBeNull();
+  });
+
+  it('本层在流式且历史消息属于当前请求 → 该回合过程保持展开', () => {
+    const streamingMessage: ChatMessage = {
+      id: 'streaming:session-1',
+      role: 'assistant',
+      content: '继续输出',
+      status: 'streaming',
+      clientRequestId: 'req-current',
+    };
+    const historyFromCurrentRequest: ChatMessage = {
+      ...historyWithProcess,
+      clientRequestId: 'req-current:assistant:1',
+    };
+    const entries = rawListToEntries([
+      makeRawItem(historyFromCurrentRequest, makeLayer({ layer: 'pm1', streamingMessage })),
+    ]);
+    const entry = entries[0];
+    if (!entry) throw new Error('未生成渲染 entry');
+    const { container } = render(<>{entry.renderContent(historyFromCurrentRequest)}</>);
+
+    expect(container.querySelector('.execution-trace-header')).not.toBeNull();
+    expect(container.querySelector('.execution-trace-body')).not.toBeNull();
   });
 });
 

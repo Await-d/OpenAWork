@@ -178,12 +178,17 @@ export function NavButton(props: {
   spinning?: boolean;
   /** 开关型按钮的激活态（例如渲染模式）。 */
   active?: boolean;
+  /** 菜单触发器语义（如「引用到对话」下拉菜单）。 */
+  ariaHasPopup?: 'menu';
+  ariaExpanded?: boolean;
 }) {
-  const { title, onClick, disabled, icon, spinning, active } = props;
+  const { title, onClick, disabled, icon, spinning, active, ariaHasPopup, ariaExpanded } = props;
   return (
     <button
       type="button"
       title={title}
+      aria-haspopup={ariaHasPopup}
+      aria-expanded={ariaExpanded}
       onClick={onClick}
       disabled={disabled}
       style={{

@@ -293,8 +293,10 @@ export interface BrowserLiveSessionLike {
   scrollMetrics?(): Promise<BrowserLiveScrollMetricsLike>;
   /** 把主文档滚到指定位置；缺省实现视为不支持拖动滚动。 */
   scrollTo?(y: number): Promise<void>;
-  /** 读取页面当前选中文本（`copySelection` 用）；缺省实现返回空串。 */
+  /** 读取页面当前选中文本（`copySelection` / `page.extract` 用）；缺省实现返回空串。 */
   selectedText?(): Promise<string>;
+  /** 读取主文档可见正文（`page.extract` 用）；缺省实现返回空串。 */
+  pageText?(): Promise<string>;
   nodeAtPoint(
     x: number,
     y: number,

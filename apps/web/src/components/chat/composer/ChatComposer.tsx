@@ -7,7 +7,7 @@ import type {
   ReasoningEffort,
   SlashCommandItem,
 } from '../../conversation-runtime/messages/support.js';
-import { splitComposerSlashHighlightSegments } from '../../conversation-runtime/messages/support.js';
+import { splitComposerHighlightSegments } from '../../conversation-runtime/messages/support.js';
 import type {
   PromptCandidate,
   PromptEvaluationResponse,
@@ -385,18 +385,23 @@ export function ChatComposer({
   const highlightLayerRef = useRef<HTMLDivElement | null>(null);
 
   const currentItems = composerMenu?.type === 'slash' ? slashCommandItems : mentionItems;
-  const slashHighlightSegments = useMemo(
+  const highlightSegments = useMemo(
     () =>
-      splitComposerSlashHighlightSegments(
-        input,
-        slashHighlightTokens,
-        composerMenu?.type === 'slash'
-          ? { start: composerMenu.start, end: composerMenu.end }
-          : null,
-      ),
+      splitComposerHighlightSegments({
+        text: input,
+        slashTokens: slashHighlightTokens,
+        slashActiveRange:
+          composerMenu?.type === 'slash'
+            ? { start: composerMenu.start, end: composerMenu.end }
+            : null,
+        mentionActiveRange:
+          composerMenu?.type === 'mention'
+            ? { start: composerMenu.start, end: composerMenu.end }
+            : null,
+      }),
     [composerMenu, input, slashHighlightTokens],
   );
-  const hasSlashHighlight = slashHighlightSegments.some((segment) => segment.highlighted);
+  const hasHighlight = highlightSegments.some((segment) => segment.kind !== null);
   const lastEscapeKeyAtRef = useRef(0);
 
   const agentCycleList = useMemo(
@@ -865,15 +870,19 @@ export function ChatComposer({
                   />
                 )}
                 <div className="composer-input-surface">
-                  {hasSlashHighlight && (
+                  {hasHighlight && (
                     <div
                       className="composer-highlight-layer"
                       aria-hidden="true"
                       ref={highlightLayerRef}
                     >
-                      {slashHighlightSegments.map((segment, index) =>
-                        segment.highlighted ? (
+                      {highlightSegments.map((segment, index) =>
+                        segment.kind === 'slash' ? (
                           <span key={index} className="composer-slash-token-highlight">
+                            {segment.text}
+                          </span>
+                        ) : segment.kind === 'mention' ? (
+                          <span key={index} className="composer-mention-token-highlight">
                             {segment.text}
                           </span>
                         ) : (

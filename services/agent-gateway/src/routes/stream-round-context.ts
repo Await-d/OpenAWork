@@ -30,31 +30,22 @@
  *（与 `stream-prompt-assembly.ts` 的约束同源）。
  */
 
-import type { DialogueMode } from '@openAwork/shared';
 import { logGatewayWarn } from '../infra/gateway-logger.js';
 import { sqliteGet, sqliteRun } from '../infra/db.js';
 import { buildFlatMcpToolDefinitions } from '../mcp/mcp-flat-tool-defs.js';
-import {
-  filterDisabledBuiltinMcpGatewayTools,
-  listMcpToolsForSession,
-} from '../mcp/mcp-runtime.js';
-import { resolveSessionMcpPolicyForSession } from '../mcp/workspace-mcp-defaults.js';
+import { listMcpToolsForSession } from '../mcp/mcp-runtime.js';
 import { isFlatMcpToolsDisabled } from '../mcp/mcp-tool-naming.js';
 import {
   isChannelManagedSessionMetadata,
   type SessionRuntimePolicy,
 } from '../session/session-runtime-policy.js';
 import { parseSessionMetadataJson } from '../session/session-workspace-metadata.js';
-import { resolveSessionWorkspacePath } from '../session/session-workspace-resolution.js';
 import {
   resolveEffectiveThinkingSelection,
   withUserDefaultThinkingFallback,
   type EffectiveThinkingSelection,
 } from '../session/session-route-selection.js';
-import {
-  filterEnabledGatewayToolsForDialogueMode,
-  filterEnabledGatewayToolsForSession,
-} from '../session/session-tool-visibility.js';
+import { filterEnabledGatewayToolsForSession } from '../session/session-tool-visibility.js';
 import { readSessionExtensionRevision } from '../session-extension/session-extension-store.js';
 import { writeToolInvokeAllowlist } from '../session/tool-invoke-allowlist.js';
 import { getEffectiveSkillsFromSessionContext } from '../skill/skill-selection-context.js';
@@ -170,7 +161,6 @@ export interface StreamToolSurfaceInput {
   /** 团队角色层（`resolveTeamSessionRoleLayer` 的结果；普通 chat 为 null）。 */
   readonly roleLayer: string | null;
   readonly runtimePolicy: SessionRuntimePolicy;
-  readonly dialogueMode?: DialogueMode;
   /**
    * 已按 websearch / 插件归属 / 模型能力过滤过的基础工具。
    *
@@ -202,9 +192,8 @@ export interface StreamToolSurface {
 /**
  * 组装本轮工具面。
  *
- * 顺序即不变量：flat 展开 → 会话可见性 → 对话模式白名单 → 内置 MCP 开关 → 团队层门控
- * → deferLoading 标记 → 折叠 → allowlist 刷新。任何一步换位都会让「模型看到的工具名」
- * 与「沙箱允许调用的工具名」错配。
+ * 顺序即不变量：flat MCP 展开 → 会话工具策略（含渠道显式白名单）→ 团队内置指令追加
+ * → deferLoading 标记 → 折叠 → allowlist 刷新。Team 层、模型能力与 MCP 动态选择不裁剪已注入工具。
  */
 export async function assembleStreamToolSurface(
   input: StreamToolSurfaceInput,
@@ -215,36 +204,9 @@ export async function assembleStreamToolSurface(
   let flatMcpDefs: GatewayToolDefinition[] = [];
   if (flatMcpToolsEnabled) {
     try {
-      const isTeamSession = isTeamRoleLayer(input.roleLayer);
-      // 未显式声明白名单时回落到「本工作区默认白名单」+「MCP 工作区可用范围」，
-      // 两者都只是可见面过滤，不改变 server 归属 / 凭据 / 连接池键。
-      //
-      // `undefined` 与 `[]` 语义**不同**：undefined = 不过滤（沿用会话已有 MCP），
-      // `[]` = 只保留内置 MCP。两条入口曾分别按这两种语义实现，普通 chat 会话在
-      // 审批续跑后就少掉全部用户 MCP 工具。
-      const mcpPolicy = resolveSessionMcpPolicyForSession({
-        explicit: input.sessionMeta['requestedMcpServers'],
-        isTeamSession,
-        userId: input.userId,
-        resolveWorkspaceRoot: () =>
-          resolveSessionWorkspacePath({
-            metadataJson: input.metadataJson,
-            sessionId: input.sessionId,
-            userId: input.userId,
-          }),
-      });
-      const mcpFilter =
-        mcpPolicy.allowedServerIds === undefined && mcpPolicy.deniedServerIds === undefined
-          ? undefined
-          : {
-              ...(mcpPolicy.allowedServerIds !== undefined
-                ? { allowedServerIds: mcpPolicy.allowedServerIds }
-                : {}),
-              ...(mcpPolicy.deniedServerIds !== undefined
-                ? { deniedServerIds: mcpPolicy.deniedServerIds }
-                : {}),
-            };
-      const catalogs = await listMcpToolsForSession(input.sessionId, mcpFilter);
+      // 注入全部已配置且启用的 MCP；server 自身 enabled / disabledTools 与连接状态
+      // 仍由 MCP runtime 执行，不再按 AI 选择、team layer 或 workspace 默认名单裁剪。
+      const catalogs = await listMcpToolsForSession(input.sessionId);
       flatMcpDefs = buildFlatMcpToolDefinitions(catalogs).definitions;
     } catch (error) {
       // MCP 抖动绝不能阻塞对话轮：退化成「本轮看不到这些 MCP 工具」。
@@ -270,18 +232,13 @@ export async function assembleStreamToolSurface(
       : []),
   ];
 
-  const filteredTools = filterEnabledGatewayToolsForDialogueMode(
-    filterEnabledGatewayToolsForSession(allTools, input.metadataJson),
-    input.dialogueMode,
-  );
-  const builtinMcpFilteredTools = filterDisabledBuiltinMcpGatewayTools(
-    input.sessionId,
-    filteredTools,
-  );
+  // 保留显式会话/渠道可见性策略；Team role/toolset 只追加内置指令，
+  // 不再按层级或成员类别删减已注入工具。
+  const filteredTools = filterEnabledGatewayToolsForSession(allTools, input.metadataJson);
   const layerFilteredTools = await applyTeamLayerToolGate({
     roleLayer: input.roleLayer,
     metadataJson: input.metadataJson,
-    filteredTools: builtinMcpFilteredTools,
+    filteredTools,
   });
   const baseToolsForRound: GatewayToolDefinition[] = input.deferToolLoading
     ? layerFilteredTools.map((tool) => ({
@@ -291,7 +248,7 @@ export async function assembleStreamToolSurface(
     : layerFilteredTools;
 
   // 工具折叠（对齐参考库 Code Mode 目录的模型可见面预算）：普通 chat 会话启用；
-  // team / 渠道会话沿用完整工具面（它们有各自显式的工具清单与层级门控）。
+  // team / 渠道会话沿用完整工具面。
   const foldedSurface =
     isToolFoldingEnabled() &&
     input.roleLayer === null &&

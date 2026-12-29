@@ -155,6 +155,7 @@ export function useComposerCallbacks(opts: ComposerCallbacksOptions): ComposerCa
       return;
     }
     replaceComposerToken(composerMenu.start, composerMenu.end, item.insertText);
+    await item.onSelect?.();
   }
 
   function shouldNavigateOlderInputHistory(textarea: HTMLTextAreaElement) {

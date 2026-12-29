@@ -51,7 +51,8 @@ export function normalizeWorkspaceTasksForAdoption(content: string): string {
     }
     if (!/\*\*验证\*\*/.test(joined)) {
       const depIndex = block.findIndex((line) => /^\s*\*\*依赖\*\*/.test(line));
-      const verifyLine = '  **验证**：按验收标准执行测试与检查并记录证据。';
+      const verifyLine =
+        '  **验证**：按验收标准执行检查并记录证据（文档任务用只读核对，不运行测试/构建）。';
       if (depIndex >= 0) {
         block.splice(depIndex, 0, verifyLine);
       } else {

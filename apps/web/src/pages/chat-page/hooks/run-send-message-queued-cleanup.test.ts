@@ -12,6 +12,7 @@
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CommandDescriptor } from '@openAwork/shared';
+import type { ChatMessage } from '../../../components/conversation-runtime/messages/support.js';
 import type { SendMessageDeps } from './run-send-message.js';
 
 const mocks = vi.hoisted(() => ({
@@ -398,6 +399,102 @@ describe('待发队列的消费清理', () => {
     expect(mocks.toast).toHaveBeenCalledWith('会话正忙，这条消息已排队，稍后会自动发送。', 'info');
     // 不再按错误终态处理。
     expect(setStreamError).not.toHaveBeenCalledWith('当前会话已有请求正在运行。');
+  });
+
+  it('直接发送被 SESSION_PENDING_INTERACTION 拒绝时，排队并同步待交互状态而不是报错', async () => {
+    // 现场：另一端起轮并停在审批/提问（或前端还没收到 paused），本端按发送被网关的
+    // 待交互门禁拒成 409。修复前会落一条本地错误气泡并置 idle——错误气泡不在服务端
+    // 快照里，会一直展示到整页刷新；同时审批卡 / 提问面板也不会出现。现在必须与
+    // SESSION_ALREADY_RUNNING 同路：撤回乐观气泡、入队、置 paused 并立刻拉快照。
+    const setStreamError = vi.fn();
+    const setSessionStateStatus = vi.fn();
+    const loadCurrentSessionSnapshot = vi.fn(async () => undefined);
+    const resetStreamState = vi.fn();
+    let messages: ChatMessage[] = [];
+    const stream = vi.fn(
+      (
+        _sid: string,
+        _text: string,
+        handlers: { onError?: (code: string, message?: string) => void },
+      ) => {
+        handlers.onError?.(
+          'SESSION_PENDING_INTERACTION',
+          '会话正在等待你的回答或审批，请先处理后再发送消息。',
+        );
+      },
+    );
+    const result = await runSendMessage(
+      createDeps({
+        activeModelOption: undefined,
+        activeProvider: undefined,
+        client: {
+          getActiveStreamClientRequestId: () => null,
+          stream,
+        },
+        currentAssistantStreamMessageIdRef: { current: null },
+        dialogueMode: 'coding',
+        effectiveAgentId: '',
+        effectiveModelId: 'gpt-5-mini',
+        ensureSession: async () => ({ sessionId: 'session-1' }),
+        INITIAL_TURN_LIMIT: 10,
+        loadCurrentSessionSnapshot,
+        reasoningEffort: undefined,
+        resetStreamState,
+        scrollToBottom: vi.fn(),
+        sessionModesHydrated: false,
+        sessionModelSelectionSourceRef: { current: null },
+        setActiveStreamFirstTokenLatencyMs: vi.fn(),
+        setActiveStreamRoundStartedAt: vi.fn(),
+        setActiveStreamStartedAt: vi.fn(),
+        setHasPendingFollowContent: vi.fn(),
+        setMessages: (action: Parameters<SendMessageDeps['setMessages']>[0]) => {
+          messages = typeof action === 'function' ? action(messages) : action;
+        },
+        setReportedStreamUsage: vi.fn(),
+        setRightPanelState: vi.fn(),
+        setSessionStateStatus,
+        setShowScrollToBottom: vi.fn(),
+        setStoppingStream: vi.fn(),
+        setStreamBuffer: vi.fn(),
+        setStreamError,
+        setStreamThinkingBlocks: vi.fn(),
+        setStreamThinkingBuffer: vi.fn(),
+        setStreaming: vi.fn(),
+        stoppingStreamRef: { current: false },
+        streamRevealNextAllowedAtRef: { current: 0 },
+        streamRevealTargetCodePointsRef: { current: [] },
+        streamRevealTargetRef: { current: '' },
+        streamRevealVisibleCodePointCountRef: { current: 0 },
+        streamRevealVisibleRef: { current: '' },
+        streamingRef: { current: false },
+        thinkingEnabled: false,
+        webSearchEnabled: false,
+        yoloMode: false,
+      } as unknown as Partial<SendMessageDeps>),
+      '等待回答时敲的一句话',
+    );
+
+    expect(result).toBe(true);
+    expect(stream).toHaveBeenCalledTimes(1);
+    // 消息未落库，但必须进待发队列（交互消解后由网关自动续跑）。
+    expect(mocks.enqueueCalls).toHaveLength(1);
+    expect(mocks.enqueueCalls[0]?.sessionId).toBe('session-1');
+    expect(mocks.rejectedNotifications).toHaveLength(1);
+    expect(mocks.rejectedNotifications[0]?.text).toBe('等待回答时敲的一句话');
+    expect(mocks.toast).toHaveBeenCalledWith(
+      '会话正在等待你的回答或审批，这条消息已排队，处理后会自动发送。',
+      'info',
+    );
+    // 乐观用户气泡撤掉（服务端历史里没有它，留着会变成本地幽灵消息）。
+    expect(messages).toEqual([]);
+    // 立刻进入 paused 并拉一次快照，把 pendingPermissions / pendingQuestions 带回来。
+    expect(setSessionStateStatus).toHaveBeenLastCalledWith('paused');
+    expect(resetStreamState).toHaveBeenCalled();
+    expect(loadCurrentSessionSnapshot).toHaveBeenCalledWith('session-1', { messageLimit: 10 });
+    // 不按错误终态处理：不写错误条、不弹网关错误文案。
+    expect(setStreamError).not.toHaveBeenCalledWith(
+      '会话正在等待你的回答或审批，请先处理后再发送消息。',
+    );
   });
 
   it('流已开但 streaming 状态尚未提交时（streamingRef 置位），重复发送被挡下', async () => {

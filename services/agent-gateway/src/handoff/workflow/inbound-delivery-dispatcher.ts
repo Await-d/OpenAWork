@@ -1,4 +1,5 @@
 import type { InputImageContent, TeamReasoningEffort } from '@openAwork/shared';
+import { readUserInputFileMeta } from '@openAwork/shared';
 import { randomUUID } from 'node:crypto';
 import { sqliteAll, sqliteGet, sqliteRun, sqliteTransaction } from '../../infra/db.js';
 import { appendSessionMessageV2 } from '../../message/message-v2-adapter.js';
@@ -255,10 +256,12 @@ async function runDelivery(row: DeliveryRow, token: string): Promise<void> {
     else {
       const payload = JSON.parse(row.payload_json) as Record<string, unknown>;
       const metadata = JSON.parse(row.metadata_json ?? '{}') as Record<string, unknown>;
+      const userInputFile = readUserInputFileMeta(payload);
       outcome = await orchestrateReceptionInput({
         userId: row.user_id,
         receptionSessionId: row.to_session_id,
         userIntent: typeof payload['text'] === 'string' ? payload['text'] : '',
+        ...(userInputFile ? { userInputFile } : {}),
         ...(Array.isArray(payload['inputParts'])
           ? { inputParts: payload['inputParts'] as InputImageContent[] }
           : {}),
@@ -303,8 +306,11 @@ async function runDelivery(row: DeliveryRow, token: string): Promise<void> {
       [
         'direct-answer',
         'light-answer',
+        'discuss-answer',
+        'grill-answer',
         'clarify-needed',
         'already-running',
+        'cancelled-active-work',
         'grill-started',
         'grill-images-added',
         'grill-cancelled',

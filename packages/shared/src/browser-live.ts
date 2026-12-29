@@ -22,6 +22,8 @@ export type BrowserLiveChannel =
   | 'screenshot'
   | 'device'
   | 'clipboard'
+  /** `page.extract` 回包：选区文本 / 主文档可见正文（不写剪贴板）。 */
+  | 'pageExtract'
   /** 主文档滚动指标（内容高度 / 视口 / 当前位置）：客户端据此画出可拖动的滚动条。 */
   | 'scroll'
   | 'error'
@@ -282,6 +284,12 @@ export interface BrowserLiveClipboardPayload {
   text: string;
 }
 
+/** `page.extract` 的回包：按请求的 scope 返回选中文本或主文档可见正文。 */
+export interface BrowserLivePageExtractPayload {
+  scope: 'selection' | 'page';
+  text: string;
+}
+
 /**
  * `scroll.metrics` / `scrollTo` 的回包：主文档的滚动几何。
  *
@@ -476,6 +484,11 @@ export type BrowserLiveControlMessage =
    * 前端再写入本地剪贴板。
    */
   | { ch: 'control'; action: 'copySelection' }
+  /**
+   * 提取远端页面文本并回 `pageExtract` 通道（不触碰剪贴板）：
+   * `selection` = 当前选区，`page` = 主文档可见正文。
+   */
+  | { ch: 'control'; action: 'page.extract'; scope: 'selection' | 'page' }
   | { ch: 'control'; action: 'screenshot'; fullPage?: boolean }
   | { ch: 'control'; action: 'ping' }
   | { ch: 'control'; action: 'dom.tree'; depth?: number }

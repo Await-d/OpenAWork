@@ -78,6 +78,11 @@ team/conversation/
   （与 `subagent-notice` / `dispatch-card` 同一套按 `createdAt` 插入算法），**不进入
   `ChatMessage[]`**；渲染组件是 `components/chat/message/handoff-event-row.tsx`。
 - `createdAt` 取 `startedAt ?? updatedAt`（保证状态跃迁时位置稳定）；默认最多保留最近 40 条。
+- 行内右侧展示「领取：<成员>」与处理耗时：进行中按秒刷新「已用 …」，终态用
+  `endedAt - startedAt` 展示「耗时 …」。成员名取 `layerNodes.get(toSessionId).displayName`
+  （角色实例展示名）；缺失或与目标层同名时不重复展示（标题已有 `→ <层名>`）；
+  `pending` 尚未领取，不显示领取人与耗时。时间字段由 `buildTeamHandoffEventGroups` 传入
+  （`startedAt` 缺失时回退 `createdAt`）。
 
 ## 角色窗口墙（TeamMultiLayerCardWall）的几个硬约束
 

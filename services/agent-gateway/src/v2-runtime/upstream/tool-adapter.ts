@@ -44,7 +44,7 @@ const zodTypeName = (value: unknown): string | undefined => {
   return typeof name === 'string' ? name : undefined;
 };
 
-const zodToJsonSchema = (value: unknown): OpenCodeLLM.JsonSchema => {
+export const zodSchemaToJsonSchema = (value: unknown): OpenCodeLLM.JsonSchema => {
   const definition = isRecord(value) && isRecord(value['_def']) ? value['_def'] : undefined;
   switch (zodTypeName(value)) {
     // zod v3 下 `.refine()/.superRefine()/.transform()` 会把 schema 包成
@@ -55,13 +55,13 @@ const zodToJsonSchema = (value: unknown): OpenCodeLLM.JsonSchema => {
     // 这类调用。effects 只做校验/变换，不改变 JSON Schema 的结构描述，
     // 因此直接解包到内层 schema。
     case 'ZodEffects':
-      return zodToJsonSchema(definition?.['schema']);
+      return zodSchemaToJsonSchema(definition?.['schema']);
     // 同理：`.default()` / `.optional()` / `.nullable()` 只包裹内层类型，
     // JSON Schema 层面描述的是内层类型本身。
     case 'ZodDefault':
     case 'ZodOptional':
     case 'ZodNullable':
-      return zodToJsonSchema(definition?.['innerType']);
+      return zodSchemaToJsonSchema(definition?.['innerType']);
     case 'ZodObject': {
       const shapeValue = definition?.['shape'];
       const shape = typeof shapeValue === 'function' ? shapeValue() : shapeValue;
@@ -69,7 +69,7 @@ const zodToJsonSchema = (value: unknown): OpenCodeLLM.JsonSchema => {
       const required: string[] = [];
       if (isRecord(shape)) {
         for (const [key, field] of Object.entries(shape)) {
-          properties[key] = zodToJsonSchema(field);
+          properties[key] = zodSchemaToJsonSchema(field);
           // `.default()` / `.optional()` 包裹的字段同样不算必填。
           const fieldType = zodTypeName(field);
           if (fieldType !== 'ZodOptional' && fieldType !== 'ZodDefault') required.push(key);
@@ -84,7 +84,7 @@ const zodToJsonSchema = (value: unknown): OpenCodeLLM.JsonSchema => {
     case 'ZodArray':
       return {
         type: 'array',
-        items: zodToJsonSchema(definition?.['type']),
+        items: zodSchemaToJsonSchema(definition?.['type']),
       };
     case 'ZodBoolean':
       return { type: 'boolean' };
@@ -109,7 +109,7 @@ const zodToJsonSchema = (value: unknown): OpenCodeLLM.JsonSchema => {
     case 'ZodUnion': {
       const options = definition?.['options'];
       return {
-        anyOf: Array.isArray(options) ? options.map((option) => zodToJsonSchema(option)) : [],
+        anyOf: Array.isArray(options) ? options.map((option) => zodSchemaToJsonSchema(option)) : [],
       };
     }
     // ZodDiscriminatedUnion.options 在本 zod 版本（^3.25）是 schema 数组；
@@ -117,34 +117,37 @@ const zodToJsonSchema = (value: unknown): OpenCodeLLM.JsonSchema => {
     case 'ZodDiscriminatedUnion': {
       const options = definition?.['options'];
       const schemas = Array.isArray(options)
-        ? options.map((option) => zodToJsonSchema(option))
+        ? options.map((option) => zodSchemaToJsonSchema(option))
         : isRecord(options)
-          ? Object.values(options).map((option) => zodToJsonSchema(option))
+          ? Object.values(options).map((option) => zodSchemaToJsonSchema(option))
           : [];
       return { anyOf: schemas };
     }
     // ZodIntersection 的 JSON Schema 近似：任一分支成立即可。
     case 'ZodIntersection':
       return {
-        anyOf: [zodToJsonSchema(definition?.['left']), zodToJsonSchema(definition?.['right'])],
+        anyOf: [
+          zodSchemaToJsonSchema(definition?.['left']),
+          zodSchemaToJsonSchema(definition?.['right']),
+        ],
       };
     case 'ZodRecord':
       return {
         type: 'object',
-        additionalProperties: zodToJsonSchema(definition?.['valueType']),
+        additionalProperties: zodSchemaToJsonSchema(definition?.['valueType']),
       };
     case 'ZodTuple': {
       const items = definition?.['items'];
       return {
         type: 'array',
-        prefixItems: Array.isArray(items) ? items.map((item) => zodToJsonSchema(item)) : [],
+        prefixItems: Array.isArray(items) ? items.map((item) => zodSchemaToJsonSchema(item)) : [],
       };
     }
     // ZodBranded / ZodReadonly / ZodCatch 只做类型装饰，不改变结构描述。
     case 'ZodBranded':
     case 'ZodReadonly':
     case 'ZodCatch':
-      return zodToJsonSchema(definition?.['innerType'] ?? definition?.['type']);
+      return zodSchemaToJsonSchema(definition?.['innerType'] ?? definition?.['type']);
     // ZodAny / ZodUnknown：JSON Schema 里不加约束即等价。
     case 'ZodAny':
     case 'ZodUnknown':
@@ -168,7 +171,7 @@ export function wrapToolForNative(toolDef: ToolDefinition): NativeTool {
   return new OpenCodeLLM.ToolDefinition({
     name: toolDef.name,
     description: toolDef.description,
-    inputSchema: zodToJsonSchema(toolDef.inputSchema),
+    inputSchema: zodSchemaToJsonSchema(toolDef.inputSchema),
   });
 }
 
@@ -202,7 +205,7 @@ export function wrapToolsForNativeDeclarationsOnly(tools: ToolDefinition[]): Nat
     set[definition.name] = new OpenCodeLLM.ToolDefinition({
       name: definition.name,
       description: definition.description,
-      inputSchema: zodToJsonSchema(definition.inputSchema),
+      inputSchema: zodSchemaToJsonSchema(definition.inputSchema),
     });
   }
   return set;

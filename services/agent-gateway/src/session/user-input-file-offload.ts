@@ -30,8 +30,10 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { MessageContent, TextContent, UserInputFileMeta } from '@openAwork/shared';
 import {
+  buildUserInputFileIndexText,
   buildUserInputFilePreview,
   extractUserInputFileOutline,
+  readUserInputFileMeta,
   USER_INPUT_FILE_METADATA_KEY,
 } from '@openAwork/shared';
 import { sqliteGet } from '../infra/db.js';
@@ -220,4 +222,79 @@ export function maybeOffloadUserInputContent(input: {
   });
 
   return changed ? next : input.content;
+}
+
+/**
+ * 从已落盘的 content 里取回 `metadata.userInputFile` 元数据（没有则返回 null）。
+ *
+ * 供 team inbound 等调用方在落库后把同一份索引元数据传给下游编排层，避免下游
+ * 再读一次文件或重新计算索引。
+ */
+export function findUserInputFileMeta(
+  content: readonly MessageContent[],
+): UserInputFileMeta | null {
+  for (const part of content) {
+    if (part.type !== 'text' || part.synthetic === true) continue;
+    const meta = readUserInputFileMeta(part.metadata);
+    if (meta) return meta;
+  }
+  return null;
+}
+
+/** 判断索引元数据是否确实对应当前正文（防止 grill 确认等改写 userIntent 的路径串用旧元数据）。 */
+export function userInputFileMatchesText(meta: UserInputFileMeta, text: string): boolean {
+  if (meta.chars !== text.length) return false;
+  return meta.sha256 === createHash('sha256').update(text, 'utf8').digest('hex');
+}
+
+/** 把已生成的索引元数据挂到第一条非 synthetic 的 text part 上（幂等）。 */
+export function attachUserInputFileMeta(
+  content: MessageContent[],
+  meta: UserInputFileMeta,
+): MessageContent[] {
+  let changed = false;
+  const next = content.map((part) => {
+    if (part.type !== 'text' || part.synthetic === true) return part;
+    if (part.metadata?.[USER_INPUT_FILE_METADATA_KEY] !== undefined) return part;
+    changed = true;
+    return {
+      ...part,
+      metadata: { ...part.metadata, [USER_INPUT_FILE_METADATA_KEY]: meta },
+    } satisfies TextContent;
+  });
+  return changed ? next : content;
+}
+
+/**
+ * 无工具辅助 LLM 的节选上限（索引 + 首尾节选）。
+ *
+ * team 编排链路里的路由 / 改写 / PM1 规划都是纯文本补全、没有 read 工具；
+ * 只给索引可能丢失需求细节，整段原文又会撑爆上下文。这里统一用「索引 + 首尾
+ * 节选」把单次注入限制在固定字符预算内，完整原文仍留在工作区文件里。
+ */
+export const TEAM_PROMPT_INTENT_EXCERPT_MAX_CHARS = 4000;
+
+/** 构造无工具辅助 LLM 可用的长输入文本：文件索引 + 有界首尾节选。 */
+export function buildBoundedUserInputPromptText(
+  meta: UserInputFileMeta,
+  rawText: string,
+  maxExcerptChars = TEAM_PROMPT_INTENT_EXCERPT_MAX_CHARS,
+): string {
+  const index = buildUserInputFileIndexText(meta, { readToolAvailable: false });
+  if (maxExcerptChars <= 0 || rawText.length === 0) return index;
+  if (rawText.length <= maxExcerptChars) {
+    return `${index}\n\n[原文全文（${rawText.length} 字符）]\n${rawText}`;
+  }
+  const headChars = Math.ceil(maxExcerptChars * 0.7);
+  const tailChars = maxExcerptChars - headChars;
+  const head = rawText.slice(0, headChars);
+  const tail = tailChars > 0 ? rawText.slice(-tailChars) : '';
+  return [
+    index,
+    '',
+    `[原文节选：前 ${head.length} 字符 + 后 ${tail.length} 字符；中间省略，完整内容见文件]`,
+    head,
+    '…（中间省略）…',
+    tail,
+  ].join('\n');
 }

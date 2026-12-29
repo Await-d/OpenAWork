@@ -769,6 +769,27 @@ export class BrowserLiveSession {
   }
 
   /**
+   * 读取主文档可见正文（`control.page.extract` 的 `scope='page'` 用）。
+   *
+   * 与 `selectedText` 同口径：取 `document.body.innerText`（保留可见文本的换行），
+   * 任何失败返回空串，不让一次内容读取失败打断控制通道。长度上限由路由层裁剪。
+   */
+  async pageText(): Promise<string> {
+    try {
+      const cdp = this.requireCdp();
+      const evaluation = (await cdp.send('Runtime.evaluate', {
+        expression: 'document.body?.innerText ?? ""',
+        returnByValue: true,
+      })) as { result?: { value?: unknown } };
+      const value = evaluation.result?.value;
+      return typeof value === 'string' ? value : '';
+    } catch (error) {
+      console.warn('[browser-live-session] failed to read page text', error);
+      return '';
+    }
+  }
+
+  /**
    * 读取主文档滚动几何（`control.scroll.metrics` 用）。
    *
    * 实时画面不渲染浏览器滚动条，前端需要这些数字才能画出一条按比例、可拖动的

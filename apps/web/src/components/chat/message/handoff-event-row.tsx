@@ -1,4 +1,4 @@
-import type { CSSProperties, ReactElement } from 'react';
+import { useEffect, useState, type CSSProperties, type ReactElement } from 'react';
 
 export type ChatHandoffEventState =
   'pending' | 'claimed' | 'running' | 'completed' | 'failed' | 'cancelled';
@@ -12,6 +12,12 @@ export interface ChatHandoffEvent {
   failureReason: string | null;
   /** 目标层主配色（CSS 变量）；有值时整行按层级区分，失败仍保留危险色。 */
   toLayerColor?: string | null;
+  /** 开始处理时间（毫秒）：进入 claimed/running 的时间，缺失时回退到创建时间。 */
+  startedAt?: number | null;
+  /** 结束时间（毫秒）：进入终态（completed/failed/cancelled）的时间。 */
+  endedAt?: number | null;
+  /** 领取/处理该任务的成员展示名（角色实例 displayName）。 */
+  claimedByLabel?: string | null;
 }
 
 const STATE_LABEL: Record<ChatHandoffEventState, string> = {
@@ -40,6 +46,48 @@ const STATE_COLOR: Record<ChatHandoffEventState, string> = {
   failed: 'var(--danger)',
   cancelled: 'var(--fg-muted)',
 };
+
+const LIVE_STATES = new Set<ChatHandoffEventState>(['claimed', 'running']);
+const TERMINAL_STATES = new Set<ChatHandoffEventState>(['completed', 'failed', 'cancelled']);
+
+/** 处理耗时展示：不足 1 秒 / N 秒 / N 分 [M 秒] / N 小时 [M 分]。 */
+export function formatHandoffDuration(durationMs: number): string {
+  const safeMs = Number.isFinite(durationMs) ? Math.max(0, durationMs) : 0;
+  if (safeMs < 1_000) {
+    return '不足 1 秒';
+  }
+  const totalSeconds = Math.floor(safeMs / 1_000);
+  if (totalSeconds < 60) {
+    return `${String(totalSeconds)} 秒`;
+  }
+  const totalMinutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  if (totalMinutes < 60) {
+    return seconds > 0
+      ? `${String(totalMinutes)} 分 ${String(seconds)} 秒`
+      : `${String(totalMinutes)} 分`;
+  }
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  return minutes > 0 ? `${String(hours)} 小时 ${String(minutes)} 分` : `${String(hours)} 小时`;
+}
+
+function useLiveNow(active: boolean): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!active) {
+      return undefined;
+    }
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 1_000);
+    return () => clearInterval(timer);
+  }, [active]);
+  return now;
+}
+
+function readTimestamp(value: number | null | undefined): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
 
 const ROW_STYLE: CSSProperties = {
   display: 'flex',
@@ -91,6 +139,21 @@ const DETAIL_STYLE: CSSProperties = {
   whiteSpace: 'nowrap',
 };
 
+const META_STYLE: CSSProperties = {
+  flexShrink: 0,
+  display: 'flex',
+  alignItems: 'center',
+  gap: 8,
+  whiteSpace: 'nowrap',
+  fontVariantNumeric: 'tabular-nums',
+};
+
+const META_ITEM_STYLE: CSSProperties = {
+  color: 'var(--fg-muted)',
+  fontSize: 10.5,
+  lineHeight: 1.4,
+};
+
 export function HandoffEventRow({ event }: { event: ChatHandoffEvent }): ReactElement {
   const statusColor = STATE_COLOR[event.state] ?? 'var(--fg-muted)';
   const color = event.state === 'failed' ? statusColor : (event.toLayerColor ?? statusColor);
@@ -99,6 +162,24 @@ export function HandoffEventRow({ event }: { event: ChatHandoffEvent }): ReactEl
     event.state === 'failed'
       ? (event.failureReason ?? event.summary)
       : (event.summary ?? event.failureReason);
+  const live = LIVE_STATES.has(event.state);
+  const terminal = TERMINAL_STATES.has(event.state);
+  const now = useLiveNow(live);
+  const startedAt = readTimestamp(event.startedAt);
+  const endedAt = readTimestamp(event.endedAt);
+  let durationMs: number | null = null;
+  if (startedAt !== null) {
+    if (live) {
+      durationMs = Math.max(0, now - startedAt);
+    } else if (terminal && endedAt !== null) {
+      durationMs = Math.max(0, endedAt - startedAt);
+    }
+  }
+  const durationText = durationMs === null ? null : formatHandoffDuration(durationMs);
+  const claimedBy = event.claimedByLabel?.trim() || null;
+  // 领取人缺失或与目标层同名时不再重复展示「领取：<层名>」——标题已有「→ <层名>」。
+  const claimantLabel =
+    event.state === 'pending' || !claimedBy || claimedBy === event.toLabel ? null : claimedBy;
 
   return (
     <div
@@ -130,6 +211,36 @@ export function HandoffEventRow({ event }: { event: ChatHandoffEvent }): ReactEl
           </span>
         ) : null}
       </div>
+      {claimantLabel || durationText ? (
+        <div style={META_STYLE}>
+          {claimantLabel ? (
+            <span
+              data-handoff-claimed-by={claimantLabel}
+              title={`领取处理的成员：${claimantLabel}`}
+              style={META_ITEM_STYLE}
+            >
+              领取：{claimantLabel}
+            </span>
+          ) : null}
+          {durationText ? (
+            <span
+              data-handoff-duration={live ? 'running' : 'terminal'}
+              title={
+                live
+                  ? `开始处理于 ${new Date(startedAt ?? 0).toLocaleTimeString('zh-CN', { hour12: false })}，已处理 ${durationText}`
+                  : `本次处理耗时 ${durationText}`
+              }
+              style={{
+                ...META_ITEM_STYLE,
+                ...(live ? { color: statusColor } : null),
+              }}
+            >
+              {live ? '已用 ' : '耗时 '}
+              {durationText}
+            </span>
+          ) : null}
+        </div>
+      ) : null}
     </div>
   );
 }

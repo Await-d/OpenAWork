@@ -10,6 +10,11 @@
  */
 
 import type { HandoffTaskRunner } from './watcher.js';
+import { buildUserInputFileIndexText, readUserInputFileMeta } from '@openAwork/shared';
+import {
+  buildBoundedUserInputPromptText,
+  userInputFileMatchesText,
+} from '../../session/user-input-file-offload.js';
 import { runArtifactChain } from './artifact-chain.js';
 import { requestPlanningCompletion } from './planning-completion.js';
 import { createPlanningStageTracker } from './planning-progress.js';
@@ -18,8 +23,14 @@ import {
   formatPlanningProjectInvestigationFailure,
 } from './planning-project-context.js';
 import { investigatePlanningProject } from './planning-investigation.js';
+import {
+  clearPlanningInvestigationResumeState,
+  loadPlanningInvestigationCache,
+  loadPlanningInvestigationResumeState,
+  savePlanningInvestigationCache,
+  savePlanningInvestigationResumeState,
+} from './planning-investigation-cache.js';
 import { PlanningFailure } from '../capability/planning-failure.js';
-import { validateExecutionGoalConservation } from '../capability/goal-conservation.js';
 import { resolveAuxiliaryLlmConfig } from '../../provider/auxiliary-llm-config.js';
 import {
   buildAuxiliaryTeamInstructionPrefix,
@@ -43,7 +54,7 @@ import {
 import { inferExecutionSummaryVerdict } from '../workflow/execution-output-normalization.js';
 import { listSessionMessagesV2 } from '../../message/message-v2-adapter.js';
 import { extractLatestChildSessionSummary } from '../../task/task-result-extraction.js';
-import { resolveSessionWorkspacePath } from '../../session/session-workspace-resolution.js';
+import { resolveSessionWorkspaceResolution } from '../../session/session-workspace-resolution.js';
 import { adoptWorkspacePlanningArtifacts } from './workspace-artifact-adoption.js';
 import { sqliteGet } from '../../infra/db.js';
 import { logGatewayWarn } from '../../infra/gateway-logger.js';
@@ -56,6 +67,37 @@ import {
   PM1_EXECUTOR_ROLE_INSTRUCTION,
   PM1_REVIEWER_ROLE_INSTRUCTION,
 } from './role-instructions.js';
+
+/**
+ * 解析 PM1 规划阶段使用的工作目录。
+ *
+ * 与 PM2 / 接管 / reception 快照 / stream 指令栈同口径：沿 `team_parent_session_id`
+ * 递归解析父链，不能只看 PM1 会话自身的 `metadata.workingDirectory`——通过
+ * `POST /team/sessions` 等入口创建的会话可能没有直接写入该字段，否则规划时
+ * `collectPlanningProjectContext` 会被静默跳过，模型看不到 `.agentdocs` 上下文。
+ */
+export function resolvePm1PlanningWorkspace(input: {
+  sessionId: string;
+  userId: string;
+}): { path: string; remote: boolean } | null {
+  const sessionMetaRow = sqliteGet<{ metadata_json: string | null }>(
+    `SELECT metadata_json FROM sessions WHERE id = ? AND user_id = ? LIMIT 1`,
+    [input.sessionId, input.userId],
+  );
+  if (!sessionMetaRow?.metadata_json) return null;
+  return resolveSessionWorkspaceResolution({
+    metadataJson: sessionMetaRow.metadata_json,
+    sessionId: input.sessionId,
+    userId: input.userId,
+  });
+}
+
+export function resolvePm1PlanningWorkingDirectory(input: {
+  sessionId: string;
+  userId: string;
+}): string | null {
+  return resolvePm1PlanningWorkspace(input)?.path ?? null;
+}
 
 /**
  * 创建一个 task runner，根据 toRoleLayer 分发。
@@ -685,6 +727,34 @@ async function runPm1(input: Parameters<HandoffTaskRunner>[0]): Promise<void> {
         : '未提供意图';
   const sourceIntent =
     typeof payload?.['sourceIntent'] === 'string' ? payload['sourceIntent'] : rewrittenIntent;
+  const approvedPlan =
+    typeof payload?.['approvedPlan'] === 'string' && payload['approvedPlan'].trim().length > 0
+      ? payload['approvedPlan'].trim()
+      : null;
+  const parsedSourceIntentFile = readUserInputFileMeta(
+    payload && 'sourceIntentFile' in payload
+      ? { userInputFile: payload['sourceIntentFile'] }
+      : undefined,
+  );
+  const sourceIntentFile =
+    parsedSourceIntentFile && userInputFileMatchesText(parsedSourceIntentFile, sourceIntent)
+      ? parsedSourceIntentFile
+      : null;
+  // 用户长输入已落盘时，模型侧只带文件索引 + 有界节选；规则门禁仍使用原始 sourceIntent。
+  const promptSourceIntent = sourceIntentFile
+    ? buildBoundedUserInputPromptText(sourceIntentFile, sourceIntent)
+    : sourceIntent;
+  // 规划前调查是带只读 read 动作的循环，给带 read 指引的索引文本，让它按需分段读原文。
+  // 方案审批通过后 sourceIntent 只是“确认执行已批准方案”这类通用指令，真正的范围在
+  // approvedPlan（和已完成扩写的 rewrittenIntent）里；不注入它，调查阶段会误判证据不足。
+  const approvedPlanBlock = approvedPlan
+    ? `\n\n【用户已批准的实施方案（必须按此落地）】\n${approvedPlan}`
+    : '';
+  const investigationIntent = sourceIntentFile
+    ? buildUserInputFileIndexText(sourceIntentFile, { readToolAvailable: true })
+    : approvedPlan
+      ? `${rewrittenIntent}${approvedPlanBlock}`
+      : sourceIntent;
   const inputParts =
     payload?.['inputParts'] === undefined
       ? undefined
@@ -701,11 +771,6 @@ async function runPm1(input: Parameters<HandoffTaskRunner>[0]): Promise<void> {
     typeof payload?.['escalationRound'] === 'number' ? payload['escalationRound'] : 0;
   const reuseWorkspaceArtifacts = payload?.['reuseWorkspaceArtifacts'] === true;
   const executionFastPath = payload?.['executionFastPath'] === true;
-  const approvedPlan =
-    typeof payload?.['approvedPlan'] === 'string' && payload['approvedPlan'].trim().length > 0
-      ? payload['approvedPlan'].trim()
-      : null;
-
   // 工作区已有完整 `.agentdocs/spec.md | plan.md | tasks.md` 且本次是「继续/完成任务」：
   // 直接接管为当前 PM1 会话的产物并跳过重新规划，交由 watcher auto-chain 到 PM2 派发执行。
   // 这是「自动识别工作区任务」的执行侧闭环——只识别不接管仍会让 PM1 重写一遍规划。
@@ -715,13 +780,16 @@ async function runPm1(input: Parameters<HandoffTaskRunner>[0]): Promise<void> {
         `SELECT metadata_json FROM sessions WHERE id = ? LIMIT 1`,
         [input.toSessionId],
       );
-      const workspaceRoot = sessionMetaRow?.metadata_json
-        ? resolveSessionWorkspacePath({
+      const workspaceResolution = sessionMetaRow?.metadata_json
+        ? resolveSessionWorkspaceResolution({
             metadataJson: sessionMetaRow.metadata_json,
             sessionId: input.toSessionId,
             userId: input.handoff.userId,
           })
         : null;
+      // SSH 远端工作区不读取网关本机同名路径：跳过工作区产物接管（远端 .agentdocs 同步尚未实现）。
+      const workspaceRoot =
+        workspaceResolution && !workspaceResolution.remote ? workspaceResolution.path : null;
       if (workspaceRoot) {
         const adopted = await adoptWorkspacePlanningArtifacts({
           handoffId: input.handoff.id,
@@ -1044,23 +1112,36 @@ async function runPm1(input: Parameters<HandoffTaskRunner>[0]): Promise<void> {
   // 从实际工作目录收集有界只读证据，覆盖目录、项目约定与构建测试脚本。
   let projectContext: string | null = null;
   try {
-    const sessionMetaRow = sqliteGet<{ metadata_json: string | null }>(
-      `SELECT metadata_json FROM sessions WHERE id = ? LIMIT 1`,
-      [input.toSessionId],
-    );
-    if (sessionMetaRow?.metadata_json) {
-      const meta = JSON.parse(sessionMetaRow.metadata_json) as Record<string, unknown>;
-      const workingDir =
-        typeof meta['workingDirectory'] === 'string' ? meta['workingDirectory'] : null;
-      if (workingDir) {
-        // 工作目录不可读（不存在 / 无权限）不该让整条 handoff 失败，但也不能静默
-        // 降级 —— 那会让规划模型以为没有项目就是事实，凭空臆造项目结构。这里把
-        // 「目录不可用」明确写进规划输入，把不确定性交给下游。
-        // 调查阶段（LLM 取证）失败时仍保留 `collectPlanningProjectContext` 已经
-        // 采集到的目录/配置快照，不能谎报「目录不可读」把真实证据丢掉。
-        // PlanningFailure（如「调查证据不足」）仍按原语义向上抛，不在此降级：
-        // 那是对**已有证据**的真实判定，吞掉它会让失败被掩盖。
-        let collectedContext: string | null = null;
+    const planningWorkspace = resolvePm1PlanningWorkspace({
+      sessionId: input.toSessionId,
+      userId: input.handoff.userId,
+    });
+    if (planningWorkspace?.remote) {
+      // 远端 SSH 工作区：不能把远端路径交给本地 fs 扫描（否则会误读网关本机同名目录）。
+      projectContext =
+        '（当前团队工作区绑定 SSH 远端主机：网关不在本机读取远端项目文件，本次规划不包含工作区目录 / .agentdocs 上下文。）';
+    } else if (planningWorkspace?.path) {
+      const workingDir = planningWorkspace.path;
+      // 工作目录不可读（不存在 / 无权限）不该让整条 handoff 失败，但也不能静默
+      // 降级 —— 那会让规划模型以为没有项目就是事实，凭空臆造项目结构。这里把
+      // 「目录不可用」明确写进规划输入，把不确定性交给下游。
+      // 调查阶段（LLM 取证）失败时仍保留 `collectPlanningProjectContext` 已经
+      // 采集到的目录/配置快照，不能谎报「目录不可读」把真实证据丢掉。
+      // PlanningFailure（如「调查证据不足」）仍按原语义向上抛，不在此降级：
+      // 那是对**已有证据**的真实判定，吞掉它会让失败被掩盖。
+      let collectedContext: string | null = null;
+      const cachedInvestigation = isQualityFeedback
+        ? loadPlanningInvestigationCache({
+            userId: input.handoff.userId,
+            sessionId: input.toSessionId,
+            directory: workingDir,
+            intent: investigationIntent,
+          })
+        : null;
+      if (cachedInvestigation) {
+        // 质量评审退回重新规划：复用上一轮调查结论，不再重复跑 6 轮只读调查。
+        projectContext = cachedInvestigation;
+      } else {
         const investigationTracker = createPlanningStageTracker({
           userId: input.handoff.userId,
           handoffId: input.handoff.id,
@@ -1073,11 +1154,28 @@ async function runPm1(input: Parameters<HandoffTaskRunner>[0]): Promise<void> {
         let investigationCompleted = false;
         try {
           collectedContext = await collectPlanningProjectContext(workingDir);
+          const resumeState = loadPlanningInvestigationResumeState({
+            userId: input.handoff.userId,
+            sessionId: input.toSessionId,
+            handoffId: input.handoff.id,
+            directory: workingDir,
+            intent: investigationIntent,
+          });
           projectContext = await investigatePlanningProject({
             directory: workingDir,
-            intent: sourceIntent,
+            intent: investigationIntent,
             initialContext: collectedContext,
             signal: input.signal,
+            resumeState,
+            onProgress: (state) =>
+              savePlanningInvestigationResumeState({
+                userId: input.handoff.userId,
+                sessionId: input.toSessionId,
+                handoffId: input.handoff.id,
+                directory: workingDir,
+                intent: investigationIntent,
+                state,
+              }),
             callLlm: async (systemPrompt, userMessage) => {
               input.signal.throwIfAborted();
               investigationTracker.beginAttempt();
@@ -1085,8 +1183,23 @@ async function runPm1(input: Parameters<HandoffTaskRunner>[0]): Promise<void> {
             },
           });
           investigationCompleted = true;
+          savePlanningInvestigationCache({
+            userId: input.handoff.userId,
+            sessionId: input.toSessionId,
+            directory: workingDir,
+            intent: investigationIntent,
+            content: projectContext,
+          });
+          clearPlanningInvestigationResumeState({
+            userId: input.handoff.userId,
+            sessionId: input.toSessionId,
+          });
         } catch (dirErr) {
           if (input.signal.aborted) throw dirErr;
+          clearPlanningInvestigationResumeState({
+            userId: input.handoff.userId,
+            sessionId: input.toSessionId,
+          });
           if (dirErr instanceof PlanningFailure) throw dirErr;
           const dirMessage = dirErr instanceof Error ? dirErr.message : String(dirErr);
           logGatewayWarn(`[pm1-runner] 团队工作目录不可用/调查失败：${workingDir} — ${dirMessage}`);
@@ -1116,6 +1229,7 @@ async function runPm1(input: Parameters<HandoffTaskRunner>[0]): Promise<void> {
     sessionId: input.toSessionId,
     handoff: input.handoff,
     sourceIntent,
+    promptSourceIntent,
     rewrittenIntent: approvedPlan
       ? `${rewrittenIntent}\n\n【用户已批准的实施方案（必须按此落地）】\n${approvedPlan}`
       : rewrittenIntent,
@@ -1125,40 +1239,9 @@ async function runPm1(input: Parameters<HandoffTaskRunner>[0]): Promise<void> {
     ...(taskStatusSummary ? { taskStatusSummary } : {}),
     ...(projectContext ? { projectContext } : {}),
   };
-  const chainResult = await runArtifactChain({
+  await runArtifactChain({
     ...artifactChainBaseInput,
     ...(qualityFeedback ? { qualityFeedback } : {}),
     ...(executionFastPath ? { executionFastPath: true } : {}),
   });
-
-  // 产物级目标守恒门禁：非直达路径的正常规划，若用户原始意图是直接执行操作，
-  // 但产出任务全是文档/取证/核对类任务，则降级到执行型直达路径重新生成合规任务。
-  if (!executionFastPath && !approvedPlan) {
-    try {
-      const tasksRow = sqliteGet<{ content: string }>(
-        `SELECT content FROM artifacts WHERE id = ? AND user_id = ? LIMIT 1`,
-        [chainResult.tasksArtifactId, input.handoff.userId],
-      );
-      if (tasksRow) {
-        const gate = validateExecutionGoalConservation({
-          sourceIntent,
-          tasksContent: tasksRow.content,
-        });
-        if (!gate.ok) {
-          logGatewayWarn(
-            `[pm1-runner] 规划产物偏离用户执行目标（${gate.reason ?? 'unknown'}），降级执行型直达路径重新生成任务`,
-          );
-          await runArtifactChain({
-            ...artifactChainBaseInput,
-            executionFastPath: true,
-          });
-        }
-      }
-    } catch (gateErr) {
-      if (gateErr instanceof PlanningFailure || input.signal.aborted) throw gateErr;
-      logGatewayWarn(
-        `[pm1-runner] 目标守恒门禁校验失败（不阻塞规划）：${gateErr instanceof Error ? gateErr.message : String(gateErr)}`,
-      );
-    }
-  }
 }

@@ -140,4 +140,115 @@ describe('useTeamRouteSessionSync', () => {
     rerender({ ...input, active: true, groups: GROUPS });
     expect(setSelectedTeamId).toHaveBeenCalledWith('team-b');
   });
+
+  it('切换团队工作区时清掉旧工作区选中态（新工作区没有默认会话）', () => {
+    const setSelectedTeamId = vi.fn();
+    const selectTeam = vi.fn();
+    const input = createInput({
+      defaultSessionId: 'team-a',
+      searchParams: new URLSearchParams(),
+      selectedTeamId: 'team-a',
+      setSelectedTeamId,
+      selectTeam,
+      teamWorkspaceId: 'ws-1',
+      workspaces: [
+        { id: 'ws-1', defaultWorkingRoot: '/work/acme' },
+        { id: 'ws-empty', defaultWorkingRoot: '/work/empty' },
+      ],
+    });
+    const { rerender } = renderHook(
+      (props: UseTeamRouteSessionSyncInput) => useTeamRouteSessionSync(props),
+      { initialProps: input },
+    );
+    setSelectedTeamId.mockClear();
+    selectTeam.mockClear();
+
+    rerender({
+      ...input,
+      defaultSessionId: '',
+      teamWorkspaceId: 'ws-empty',
+    });
+
+    expect(setSelectedTeamId).toHaveBeenCalledWith('');
+    expect(selectTeam).toHaveBeenCalledWith('');
+  });
+
+  it('切换团队工作区时自动选中新工作区的默认会话', () => {
+    const setSelectedTeamId = vi.fn();
+    const selectTeam = vi.fn();
+    const input = createInput({
+      defaultSessionId: 'team-a',
+      searchParams: new URLSearchParams(),
+      selectedTeamId: 'team-a',
+      setSelectedTeamId,
+      selectTeam,
+      teamWorkspaceId: 'ws-1',
+      workspaces: [
+        { id: 'ws-1', defaultWorkingRoot: '/work/acme' },
+        { id: 'ws-2', defaultWorkingRoot: '/work/beta' },
+      ],
+    });
+    const { rerender } = renderHook(
+      (props: UseTeamRouteSessionSyncInput) => useTeamRouteSessionSync(props),
+      { initialProps: input },
+    );
+    setSelectedTeamId.mockClear();
+    selectTeam.mockClear();
+
+    rerender({
+      ...input,
+      defaultSessionId: 'beta-root',
+      groups: [...GROUPS, { workspacePath: '/work/beta', sessions: [{ id: 'beta-root' }] }],
+      selectedTeamId: 'team-a',
+      teamWorkspaceId: 'ws-2',
+    });
+
+    expect(setSelectedTeamId).toHaveBeenCalledWith('beta-root');
+    expect(selectTeam).toHaveBeenCalledWith('beta-root');
+  });
+
+  it('URL 中残留的其他工作区 sessionId 不会被选中', () => {
+    const setSelectedTeamId = vi.fn();
+    const input = createInput({
+      defaultSessionId: 'beta-root',
+      groups: [...GROUPS, { workspacePath: '/work/beta', sessions: [{ id: 'beta-root' }] }],
+      searchParams: new URLSearchParams('sessionId=team-b'),
+      setSelectedTeamId,
+      teamWorkspaceId: 'ws-2',
+      workspaces: [
+        { id: 'ws-1', defaultWorkingRoot: '/work/acme' },
+        { id: 'ws-2', defaultWorkingRoot: '/work/beta' },
+      ],
+    });
+    renderHook(() => useTeamRouteSessionSync(input));
+
+    expect(setSelectedTeamId).toHaveBeenCalledWith('beta-root');
+    expect(setSelectedTeamId).not.toHaveBeenCalledWith('team-b');
+    expect(input.setSearchParams).toHaveBeenCalledWith(expect.any(URLSearchParams), {
+      replace: true,
+    });
+    const params = (input.setSearchParams as ReturnType<typeof vi.fn>).mock.calls.at(-1)?.[0] as
+      URLSearchParams | undefined;
+    expect(params?.get('sessionId')).toBe('beta-root');
+  });
+
+  it('共用根目录的工作区按 metadata 归属拒绝另一个工作区的 sessionId', () => {
+    const setSelectedTeamId = vi.fn();
+    const workspaces = [
+      { id: 'ws-gm', defaultWorkingRoot: '/work/game' },
+      { id: 'ws-game', defaultWorkingRoot: '/work/game' },
+    ];
+    const input = createInput({
+      defaultSessionId: '',
+      groups: [{ workspacePath: '/work/game', sessions: [{ id: 'game-root' }] }],
+      searchParams: new URLSearchParams('sessionId=game-root'),
+      sessionWorkspaceIds: new Map([['game-root', 'ws-game']]),
+      setSelectedTeamId,
+      teamWorkspaceId: 'ws-gm',
+      workspaces,
+    });
+    renderHook(() => useTeamRouteSessionSync(input));
+
+    expect(setSelectedTeamId).not.toHaveBeenCalledWith('game-root');
+  });
 });

@@ -128,7 +128,7 @@ export async function workspaceSearchRoutes(
           if (results.length >= maxResults) break;
           if (WORKSPACE_SEARCH_IGNORED_DIRS.has(entry.name)) continue;
           const fullPath = join(dirPath, entry.name);
-          if (defaultIgnoreManager.shouldIgnore(fullPath)) continue;
+          if (defaultIgnoreManager.shouldIgnoreForRead(fullPath)) continue;
           if (entry.isDirectory()) {
             await walk(fullPath);
           } else if (entry.isFile() && entry.name === name) {
@@ -214,7 +214,7 @@ export async function workspaceSearchRoutes(
           if (WORKSPACE_SEARCH_IGNORED_DIRS.has(entry.name)) continue;
 
           const fullPath = join(dirPath, entry.name);
-          if (defaultIgnoreManager.shouldIgnore(fullPath)) continue;
+          if (defaultIgnoreManager.shouldIgnoreForRead(fullPath)) continue;
           if (entry.isDirectory()) {
             await searchDirectory(fullPath);
           } else if (entry.isFile()) {

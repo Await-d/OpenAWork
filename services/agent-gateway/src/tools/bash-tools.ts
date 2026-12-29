@@ -169,8 +169,13 @@ const DISALLOWED_PATTERNS: ReadonlyArray<{
     expandableOnly: true,
   },
   {
-    pattern: /(?:^|\s)(?:PATH|LD_[A-Z_]+|DYLD_[A-Z_]+)=/,
+    // 只拦「命令位置的赋值」：`PATH=/tmp ls`、`export PATH=…`、`env PATH=…`、
+    // `FOO=1 PATH=… cmd`。旧正则 `(?:^|\s)PATH=` 会把 `echo PATH=$PATH` 这类
+    // 普通参数文本也判成环境劫持（2026-12-29 排障包：模型查看 PATH 都被拒）。
+    pattern:
+      /(?:^|[;&|(]\s*|\b(?:export|env|then|do|else|elif|if|while|until|!)\s+|\b[A-Za-z_][A-Za-z0-9_]*=\S*\s+)(?:PATH|LD_[A-Z_]+|DYLD_[A-Z_]+)=/,
     message: 'Environment variable overrides for PATH/LD_*/DYLD_* are not allowed.',
+    expandableOnly: true,
   },
   {
     pattern: /`/,

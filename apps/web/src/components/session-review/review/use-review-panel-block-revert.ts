@@ -87,11 +87,16 @@ export function useReviewPanelBlockRevert({
             revertSessionId,
             revertInput,
           ));
+      const sourceSessionId =
+        latestEntry.sessionId && latestEntry.sessionId !== sessionId
+          ? latestEntry.sessionId
+          : undefined;
       await revert(token, sessionId, {
         blockIds: [block.id],
         filePath: group.file,
         nextContent,
         requestId,
+        ...(sourceSessionId ? { sourceSessionId } : {}),
       });
       toast(`已回滚 ${group.file} 中的一处变更。`, 'success');
       onRefetch();

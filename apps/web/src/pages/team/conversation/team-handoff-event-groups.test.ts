@@ -73,6 +73,66 @@ describe('buildTeamHandoffEventGroups', () => {
     expect(group?.event.toLayerColor).toBe(getRoleLayerIdentity('executor').color);
   });
 
+  it('交接事件附带处理耗时区间与领取成员（按目标会话反查 displayName）', () => {
+    const nodes = new Map<string, LayerNode>([
+      [
+        'c1',
+        {
+          sessionId: 'c1',
+          roleLayer: 'executor',
+          parentSessionId: 'root',
+          state: 'completed',
+          displayName: '测试验证工程师',
+        },
+      ],
+    ]);
+    const [group] = buildTeamHandoffEventGroups({
+      handoffs: [
+        handoff({
+          id: 'h-timed',
+          fromSessionId: 'root',
+          toSessionId: 'c1',
+          state: 'completed',
+          createdAt: 1_000,
+          startedAt: 2_000,
+          endedAt: 122_000,
+          updatedAt: 122_000,
+        }),
+      ],
+      layerNodes: nodes,
+      sessionId: 'root',
+    });
+
+    expect(group?.event).toMatchObject({
+      startedAt: 2_000,
+      endedAt: 122_000,
+      claimedByLabel: '测试验证工程师',
+    });
+  });
+
+  it('无 startedAt 时回退 createdAt；无 displayName 时 claimedByLabel 为空', () => {
+    const [group] = buildTeamHandoffEventGroups({
+      handoffs: [
+        handoff({
+          id: 'h-no-display',
+          fromSessionId: 'root',
+          toSessionId: 'c-missing',
+          state: 'running',
+          createdAt: 1_000,
+          updatedAt: 5_000,
+        }),
+      ],
+      layerNodes,
+      sessionId: 'root',
+    });
+
+    expect(group?.event).toMatchObject({
+      startedAt: 1_000,
+      endedAt: null,
+      claimedByLabel: null,
+    });
+  });
+
   it('失败 handoff 的人性化失败原因；无 startedAt 时 createdAt 回落 updatedAt', () => {
     const [group] = buildTeamHandoffEventGroups({
       handoffs: [

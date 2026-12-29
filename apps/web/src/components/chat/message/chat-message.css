@@ -3069,7 +3069,19 @@
   outline: none;
 }
 
+.chat-user-input-file-index-preview {
+  margin: 0;
+  color: var(--fg-default);
+  overflow-wrap: anywhere;
+}
+
 .chat-user-input-file-index-original {
   padding-top: 4px;
   border-top: 1px solid var(--border-subtle);
+  /* 原文默认展开但限高滚动：用户能直接看见自己发送的内容，又不让超长输入撑爆整页。 */
+  max-height: min(50vh, 360px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }

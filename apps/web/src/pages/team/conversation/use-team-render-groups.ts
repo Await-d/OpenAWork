@@ -39,6 +39,8 @@ export interface UseTeamRenderGroupsInput {
   /** 该层消息所属会话 id：附件是磁盘型产物、按会话取流。 */
   sessionId?: string;
   visibleStreaming: boolean;
+  /** 当前活跃流的请求 id：只让「同请求」的历史回合展开过程段。 */
+  activeStreamClientRequestId?: string | null;
 }
 
 /**
@@ -65,6 +67,7 @@ export function useTeamRenderGroups(input: UseTeamRenderGroupsInput): ChatRender
     handoffEventGroups,
     sessionId,
     visibleStreaming,
+    activeStreamClientRequestId,
   } = input;
 
   const historicalEntries = useMemo(
@@ -76,8 +79,10 @@ export function useTeamRenderGroups(input: UseTeamRenderGroupsInput): ChatRender
         buildEntryActions,
         sessionId,
         visibleStreaming,
+        activeStreamClientRequestId: activeStreamClientRequestId ?? null,
       }),
     [
+      activeStreamClientRequestId,
       buildEntryActions,
       messages,
       resolveInlinePermissionActions,
@@ -105,19 +110,27 @@ export function useTeamRenderGroups(input: UseTeamRenderGroupsInput): ChatRender
     [resolveInlinePermissionActions, roleLayer, streamBuffer, streamingSegments, visibleStreaming],
   );
 
+  const historicalGroupsWithNotices = useMemo(
+    () =>
+      mergeNoticeGroupsIntoRenderGroups({
+        messageGroups: historicalGroups,
+        // 叠加层按时间混排：通知行与派工锚点段共用同一套插入算法。
+        noticeGroups: [
+          ...buildSubagentNoticeGroups(subagentNotices ?? []),
+          ...(dispatchAnchors ?? []),
+          ...(handoffEventGroups ?? []),
+        ],
+      }),
+    [dispatchAnchors, handoffEventGroups, historicalGroups, subagentNotices],
+  );
+
   return useMemo(() => {
-    const messageGroups =
-      streamingEntry === null
-        ? historicalGroups
-        : appendRenderEntryToMessageGroups(historicalGroups, streamingEntry);
-    return mergeNoticeGroupsIntoRenderGroups({
-      messageGroups,
-      // 叠加层按时间混排：通知行与派工锚点段共用同一套插入算法。
-      noticeGroups: [
-        ...buildSubagentNoticeGroups(subagentNotices ?? []),
-        ...(dispatchAnchors ?? []),
-        ...(handoffEventGroups ?? []),
-      ],
-    });
-  }, [historicalGroups, streamingEntry, subagentNotices, dispatchAnchors, handoffEventGroups]);
+    if (streamingEntry === null) {
+      return historicalGroupsWithNotices;
+    }
+    // 流式占位（底部的「运行中 / 生成中」状态）必须始终压在对话流最末尾：
+    // 先合并通知 / 交接事件 / 派工锚点，再追加流式 entry。若反过来先追加流式
+    // entry 再合并，时间戳晚于末条历史消息的叠加层群组会被插到流式状态下方。
+    return appendRenderEntryToMessageGroups(historicalGroupsWithNotices, streamingEntry);
+  }, [historicalGroupsWithNotices, streamingEntry]);
 }

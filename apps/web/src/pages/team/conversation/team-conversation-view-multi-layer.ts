@@ -51,6 +51,8 @@ export function buildTeamConversationMultiLayerMessages(input: {
   streamBuffer: string;
   streamingSegments: ChatMessagePart[];
   visibleStreaming: boolean;
+  /** 当前主会话活跃流的请求 id：写入流式占位消息，供历史消息按请求判定 turnActive。 */
+  activeStreamClientRequestId?: string | null;
 }): LayerMessages[] {
   const entries: LayerMessages[] = [];
 
@@ -90,6 +92,9 @@ export function buildTeamConversationMultiLayerMessages(input: {
       id: 'team-layer-streaming-assistant',
       role: 'assistant',
       content: input.streamBuffer.trim().length > 0 ? input.streamBuffer : '团队正在处理中…',
+      ...(input.activeStreamClientRequestId
+        ? { clientRequestId: input.activeStreamClientRequestId }
+        : {}),
       ...(input.streamingSegments.length > 0 ? { parts: input.streamingSegments } : {}),
       ...(input.roleLayer ? { agentId: input.roleLayer } : {}),
       createdAt: Date.now(),
@@ -179,7 +184,7 @@ export function buildLayerMessagesSignature(layers: readonly LayerMessages[]): s
       const streaming = layer.streamingMessage;
       const lastKey = last ? `${last.id}:${last.status ?? ''}:${last.content.length}` : '-';
       const streamingKey = streaming
-        ? `${streaming.id}:${streaming.status ?? ''}:${streaming.content.length}:${streaming.parts?.length ?? 0}`
+        ? `${streaming.id}:${streaming.clientRequestId ?? ''}:${streaming.status ?? ''}:${streaming.content.length}:${streaming.parts?.length ?? 0}`
         : '0';
       return `${layer.layer}:${layer.sessionIds.join(',')}:${layer.messages.length}:${lastKey}:${streamingKey}:${layer.lifecycle ?? ''}`;
     })

@@ -19,7 +19,6 @@ import {
 } from '../../handoff/capability/planning-validation.js';
 import { parseAllTasks, validateParsedTasks } from '../../handoff/capability/dispatch-package.js';
 import { isRecoverableFailedHandoffReason } from '../../handoff/store/handoff-store.js';
-import { validateExecutionGoalConservation } from '../../handoff/capability/goal-conservation.js';
 import {
   PLAN_SYSTEM_INSTRUCTION,
   TASKS_SYSTEM_INSTRUCTION,
@@ -252,64 +251,6 @@ describe('执行型需求轻量直达路径', () => {
     expect(reason).toContain('规划校验失败');
     expect(reason).not.toContain('需要用户介入');
     expect(isRecoverableFailedHandoffReason(reason)).toBe(true);
-  });
-
-  it('目标守恒门禁拦截只有文档/取证/核对类任务的执行型需求', () => {
-    const docOnlyTasks = `# 任务清单：部署
-## Phase 1: 文档
-- [ ] T001 [KIND:docs] [SURFACE:cross-cutting] [docs/deployment.md] 更新部署文档 - 文档已补齐
-**文件**：
-- Modify: \`docs/deployment.md\`
-**验收**：文档存在
-**依赖**：无
-**验证**：检查文件
-- [ ] T002 [KIND:verify] [SURFACE:workflow] [docs/verification/matrix.md] 补齐部署验收矩阵与取证归档 - 证据已归档
-**文件**：
-- Modify: \`docs/verification/matrix.md\`
-**验收**：验收矩阵已更新
-**依赖**：无
-**验证**：检查文件
-**检查点**：文档完成。`;
-    const blocked = validateExecutionGoalConservation({
-      sourceIntent: '本地docker部署',
-      tasksContent: docOnlyTasks,
-    });
-    expect(blocked.ok).toBe(false);
-    expect(blocked.reason).toContain('缺少直接执行');
-
-    const executableTasks = `# 任务清单：部署
-## Phase 1: 执行
-- [ ] T001 [DEPS:无] [KIND:build] [SURFACE:cross-cutting] [docker-compose.yml] 执行 docker compose up -d 部署服务并验证结果 - 容器运行且健康检查通过
-**文件**：
-- Modify: \`docker-compose.yml\`
-**验收**：容器 running/healthy
-**依赖**：无
-**验证**：检查退出码与健康接口
-**检查点**：部署完成。`;
-    expect(
-      validateExecutionGoalConservation({
-        sourceIntent: '本地docker部署',
-        tasksContent: executableTasks,
-      }).ok,
-    ).toBe(true);
-    // 非执行型原始意图不受此门禁限制
-    expect(
-      validateExecutionGoalConservation({
-        sourceIntent: '实现登录功能',
-        tasksContent: docOnlyTasks,
-      }).ok,
-    ).toBe(true);
-    // 执行型轻量路径模板自身必须通过门禁
-    const bundle = buildExecutionFastPathArtifacts({
-      sourceIntent: '本地docker部署',
-      rewrittenIntent: '在本地用 docker compose 部署服务',
-    });
-    expect(
-      validateExecutionGoalConservation({
-        sourceIntent: '本地docker部署',
-        tasksContent: bundle.tasks,
-      }).ok,
-    ).toBe(true);
   });
 
   it('PM1 提示词明确目标守恒与历史任务线隔离约束', () => {

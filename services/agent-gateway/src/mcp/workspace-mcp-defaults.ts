@@ -283,11 +283,8 @@ export interface ResolveSessionMcpAllowlistForSessionInput {
 /**
  * 会话视角的便捷入口：把「会话显式声明 → 工作区默认 → 不过滤」三级回落收在一处。
  *
- * **三个调用点必须共用它**（flat chat / flat team / legacy 执行作用域），否则同一
- * 个会话在不同路径下会拿到不同白名单：flat 模式走 `stream.ts` 的扁平工具注入，
- * legacy 模式（`OPENAWORK_DISABLE_MCP_FLAT_TOOLS=1`）走 `mcp_list_tools` /
- * `mcp_call` 的 `buildSessionMcpExecutionScope`——只改前者时，工作区默认在 legacy
- * 部署里完全不生效（当前生产就是 legacy）。
+ * 普通会话的声明与执行路径共用它，确保会话显式声明 / 工作区默认策略一致。Team
+ * 会话的 MCP 已在 Team 初始化阶段统一绑定，不使用该工作区白名单。
  *
  * **显式声明时不调 `resolveWorkspaceRoot`**：工作区解析会递归遍历父会话链，而显式
  * 声明的会话根本用不到它。执行作用域是每次工具调用都会算的路径，这个短路省掉的

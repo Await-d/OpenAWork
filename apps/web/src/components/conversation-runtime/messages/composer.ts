@@ -96,6 +96,8 @@ export interface MentionItem {
   source?: 'bot' | 'ssh' | 'ssh-category';
   /** 选中后保持菜单打开并继续下钻（目录条目 / SSH 分类入口）。 */
   keepsMenuOpen?: boolean;
+  /** 选中并写入输入框后触发的附加动作（如 SSH 连接引用绑定当前会话）。 */
+  onSelect?: () => void | Promise<void>;
 }
 
 export type ComposerMenuState =

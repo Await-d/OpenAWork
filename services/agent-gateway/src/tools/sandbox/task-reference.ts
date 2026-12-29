@@ -124,11 +124,9 @@ export function buildDelegatedChildRequestData(input: {
 /**
  * 读取某 session 的 MCP 作用域原料：metadata 原值 + 归属用户 + 是否团队会话。
  *
- * 用于 `mcp_list_tools` / `mcp_call` / 扁平工具路径的按需过滤（flat 模式下包装工具
- * 通常隐藏，但 flat 关闭时仍需尊重白名单）。**这里不再自己判定白名单**——三级回落
- * （会话显式 > 工作区默认 > 不过滤）与工作区范围限制统一走
- * `resolveSessionMcpPolicyForSession`，否则 legacy 路径会与 `stream.ts` 的扁平工具
- * 注入漂移：同一会话在两种模式下拿到不同的可见面。
+ * 用于 `mcp_list_tools` / `mcp_call` / 扁平 MCP 调用的执行作用域。Team 会话已在
+ * 初始化阶段把所有启用 MCP 绑定到各层，因此不再按 requestedMcpServers 或工作区默认值
+ * 做第二次筛选；普通会话仍保留会话显式声明、工作区默认与工作区范围策略。
  */
 function readSessionMcpScope(sessionId: string): {
   readonly isTeamSession: boolean;
@@ -167,34 +165,28 @@ function readSessionMcpScope(sessionId: string): {
 export function buildSessionMcpExecutionScope(sessionId: string): McpSessionScope | undefined {
   const mcpScope = readSessionMcpScope(sessionId);
   const userId = mcpScope.userId;
-  // 无归属用户（会话行不完整 / 已删除）时无法解析工作区默认，回落到「仅会话显式
-  // 声明」的既有语义。**不能直接返回 undefined**：那会把 team 会话的「空名单 =
-  // 只有内置」放宽成「不过滤 = 全部可见」，是权限方向的回退。
-  //
-  // **不得在这里改调 `resolveSessionWorkspacePath`**：那条链会拉进
-  // `session-workspace-resolution.js` → `session-workspace-metadata.js` →
-  // `workspace-paths.js`，而后者在模块加载期就要 `infra/db.js` 的
-  // `WORKSPACE_ROOTS`。本文件被大量 mock 了 `infra/db.js` 的测试引入（沙箱 /
-  // 权限边界），新增该 import 会让它们在**加载期**崩掉，报错与它们测的东西无关。
-  // 取舍：这里只读会话自己的 `workingDirectory`，不递归父链。team 子会话因此拿不到
-  // 工作区默认（回落为「无默认」），而 flat 路径（`stream.ts`）用的是完整递归解析
-  // ——工作区默认是可见面优化、不是安全边界，拿不到时退回既有行为是安全的。
-  const policy = userId
-    ? resolveSessionMcpPolicyForSession({
-        explicit: mcpScope.rawRequestedMcpServers,
-        isTeamSession: mcpScope.isTeamSession,
-        userId,
-        resolveWorkspaceRoot: () => {
-          const meta = parseSessionMetadataJson(mcpScope.metadataJson);
-          return typeof meta['workingDirectory'] === 'string' ? meta['workingDirectory'] : null;
-        },
-      })
-    : resolveSessionMcpPolicy({
-        explicit: mcpScope.rawRequestedMcpServers,
-        isTeamSession: mcpScope.isTeamSession,
-        workspaceDefaults: [],
-        deniedServerIds: [],
-      });
+  // Team 会话的 MCP 工具面已由 Team 绑定步骤决定，返回 undefined 允许所有当前会话
+  // 已配置且 enabled 的 MCP；这与普通会话的工作区策略隔离。普通会话仍按会话显式声明、
+  // 工作区默认和工作区范围计算执行过滤。
+  const policy = mcpScope.isTeamSession
+    ? undefined
+    : userId
+      ? resolveSessionMcpPolicyForSession({
+          explicit: mcpScope.rawRequestedMcpServers,
+          isTeamSession: false,
+          userId,
+          resolveWorkspaceRoot: () => {
+            const meta = parseSessionMetadataJson(mcpScope.metadataJson);
+            return typeof meta['workingDirectory'] === 'string' ? meta['workingDirectory'] : null;
+          },
+        })
+      : resolveSessionMcpPolicy({
+          explicit: mcpScope.rawRequestedMcpServers,
+          isTeamSession: false,
+          workspaceDefaults: [],
+          deniedServerIds: [],
+        });
+  if (!policy) return undefined;
   return policy.allowedServerIds === undefined && policy.deniedServerIds === undefined
     ? undefined
     : policy;

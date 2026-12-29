@@ -422,10 +422,24 @@ export function resolveMemberCapabilities(input: {
   fromSessionId: string;
   toRoleLayer: HandoffRoleLayer;
   payload: unknown;
-}): { skillIds: string[]; mcpServerIds: string[]; toolsets: string[] } {
+}): {
+  skillIds: string[];
+  mcpServerIds: string[];
+  toolsets: string[];
+  skillsConfigured: boolean;
+  mcpConfigured: boolean;
+} {
   const metadata = loadRootSessionMetadata(input.fromSessionId);
   const slots = readMemberSlots(metadata);
-  if (slots.length === 0) return { skillIds: [], mcpServerIds: [], toolsets: [] };
+  if (slots.length === 0) {
+    return {
+      skillIds: [],
+      mcpServerIds: [],
+      toolsets: [],
+      skillsConfigured: false,
+      mcpConfigured: false,
+    };
+  }
 
   const assignedMember = isRecord(input.payload) ? input.payload['assignedMember'] : undefined;
   const personaKey =
@@ -447,7 +461,15 @@ export function resolveMemberCapabilities(input: {
         (Array.isArray(s.skillIds) || Array.isArray(s.mcpServerIds) || Array.isArray(s.toolsets)),
     );
   }
-  if (!slot) return { skillIds: [], mcpServerIds: [], toolsets: [] };
+  if (!slot) {
+    return {
+      skillIds: [],
+      mcpServerIds: [],
+      toolsets: [],
+      skillsConfigured: false,
+      mcpConfigured: false,
+    };
+  }
   const toolsets = toStrArr(slot.toolsets);
   return {
     skillIds: toStrArr(slot.skillIds),
@@ -459,24 +481,34 @@ export function resolveMemberCapabilities(input: {
       toolsets,
       toolsetsCustomized: slot.toolsetsCustomized,
     }),
+    skillsConfigured: Array.isArray(slot.skillIds),
+    mcpConfigured: Array.isArray(slot.mcpServerIds),
   };
 }
 
 /**
  * 把成员的初始能力（skills / mcp / toolsets）写入子 session metadata：
- *   - skillIds → metadata.requestedSkills（运行时已识别）
- *   - mcpServerIds → metadata.requestedMcpServers（MCP 白名单，运行时按它过滤）
- *   - toolsets → metadata.toolsets（工具类别白名单，stream 与层级白名单取交集）
- * 不覆盖已存在的值；空数组不写。
+ *   - skillIds → metadata.requestedSkills（运行时按会话技能上下文解析）
+ *   - mcpServerIds → metadata.requestedMcpServers（记录成员绑定来源；Team 工具面不再按它二次裁剪）
+ *   - toolsets → metadata.toolsets（保留协议字段，Team 工具面不再按类别二次裁剪）
+ * 已显式配置的能力会写入空数组，表示该类能力不继承父级默认；旧 roster 未声明该字段时保留旧行为。
  */
 export function mergeMemberCapabilitiesIntoMetadata(
   metadataJson: string | undefined,
-  caps: { skillIds: string[]; mcpServerIds: string[]; toolsets: string[] } | undefined,
+  caps:
+    | {
+        skillIds: string[];
+        mcpServerIds: string[];
+        toolsets: string[];
+        skillsConfigured?: boolean;
+        mcpConfigured?: boolean;
+      }
+    | undefined,
 ): string | undefined {
-  if (
-    !caps ||
-    (caps.skillIds.length === 0 && caps.mcpServerIds.length === 0 && caps.toolsets.length === 0)
-  ) {
+  if (!caps) return metadataJson;
+  const skillsConfigured = caps.skillsConfigured ?? caps.skillIds.length > 0;
+  const mcpConfigured = caps.mcpConfigured ?? caps.mcpServerIds.length > 0;
+  if (!skillsConfigured && !mcpConfigured && caps.toolsets.length === 0) {
     return metadataJson;
   }
   let metadata: Record<string, unknown> = {};
@@ -488,10 +520,10 @@ export function mergeMemberCapabilitiesIntoMetadata(
       metadata = {};
     }
   }
-  if (caps.skillIds.length > 0 && !Array.isArray(metadata['requestedSkills'])) {
+  if (skillsConfigured && !Array.isArray(metadata['requestedSkills'])) {
     metadata['requestedSkills'] = [...caps.skillIds];
   }
-  if (caps.mcpServerIds.length > 0 && !Array.isArray(metadata['requestedMcpServers'])) {
+  if (mcpConfigured && !Array.isArray(metadata['requestedMcpServers'])) {
     metadata['requestedMcpServers'] = [...caps.mcpServerIds];
   }
   if (caps.toolsets.length > 0 && !Array.isArray(metadata['toolsets'])) {

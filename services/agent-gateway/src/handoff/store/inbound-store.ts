@@ -127,6 +127,14 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+const MAX_INBOUND_EVENT_SUMMARY_CHARS = 2000;
+
+function truncateInboundEventSummary(text: string): string {
+  return text.length > MAX_INBOUND_EVENT_SUMMARY_CHARS
+    ? `${text.slice(0, MAX_INBOUND_EVENT_SUMMARY_CHARS)}…`
+    : text;
+}
+
 function buildInboundEventPayload(record: InboundMessageRecord): Record<string, unknown> {
   const payload = isRecord(record.payload) ? record.payload : {};
   const eventPayload: Record<string, unknown> = {
@@ -146,7 +154,7 @@ function buildInboundEventPayload(record: InboundMessageRecord): Record<string, 
     const text = typeof payload['text'] === 'string' ? payload['text'].trim() : '';
     if (text.length > 0) {
       eventPayload['textPreview'] = text.length > 160 ? `${text.slice(0, 160)}...` : text;
-      eventPayload['summary'] = text;
+      eventPayload['summary'] = truncateInboundEventSummary(text);
     }
     return eventPayload;
   }

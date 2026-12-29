@@ -13,12 +13,33 @@ import type {
 import {
   getRoleLayerIdentity,
   getRoleLayerIdentityFromAgentId,
+  resolveRoleLayerFromAgentId,
 } from '../runtime/data/role-layer-identity.js';
+import { isMessageInActiveTurn } from '../../../components/conversation-runtime/messages/request-id.js';
 import { TeamRuntimeNoticeCard } from './extras/TeamRuntimeNoticeCard.js';
 import { parseTeamRuntimeNoticeFromMessage } from './extras/team-runtime-notice.js';
 import type { ResolveInlinePermissionActionsFn } from '../../../components/chat/session/ChatPageSections.js';
 
 export const TEAM_STREAMING_MESSAGE_ID = 'team-streaming-assistant';
+
+/**
+ * 消息分组身份 key。
+ *
+ * 历史消息的 `agentId` 可能是具体 agent（如 `hephaestus` / `atlas`），也可能是
+ * 层级名或缺失；流式占位消息则固定用 `roleLayer`。必须先反解到所属层级再比较，
+ * 否则同一层的「执行层」历史消息与实时流式消息会被拆成上下两个分组（与 chat
+ * 相邻同角色消息合并成一组的行为不一致，底部实时消息会另起一个头像/标题头）。
+ */
+function resolveTeamGroupIdentityKey(
+  agentId: string | undefined,
+  roleLayer: string | null,
+): string {
+  const normalizedAgentId = agentId?.trim();
+  if (normalizedAgentId) {
+    return resolveRoleLayerFromAgentId(normalizedAgentId) ?? normalizedAgentId;
+  }
+  return roleLayer?.trim() || 'layer:fallback';
+}
 
 export interface BuildTeamMessageEntriesInput {
   buildEntryActions: (message: ChatMessage) => ChatRenderAction[];
@@ -31,6 +52,12 @@ export interface BuildTeamMessageEntriesInput {
    */
   sessionId?: string;
   visibleStreaming: boolean;
+  /**
+   * 当前活跃流的请求 id。历史消息是否展开执行过程必须按「消息所属请求 === 当前
+   * 活跃请求」判定；拿全局 `visibleStreaming` 近似会在发送瞬间把所有历史回合的
+   * 过程段一起展开（旧方案 / 历史工具输出整屏铺开），刷新回快照后又全部折回。
+   */
+  activeStreamClientRequestId?: string | null;
 }
 
 /**
@@ -41,6 +68,7 @@ export interface BuildTeamMessageEntriesInput {
  * （见 `useTeamRenderGroups`）。依赖里不要引入 streamBuffer / streamingSegments。
  */
 export function buildTeamMessageEntries(input: BuildTeamMessageEntriesInput): ChatRenderEntry[] {
+  const activeStreamClientRequestId = input.activeStreamClientRequestId ?? null;
   const seenMessageIds = new Set<string>();
   const messages = input.messages.filter((message) => {
     if (seenMessageIds.has(message.id)) {
@@ -77,23 +105,18 @@ export function buildTeamMessageEntries(input: BuildTeamMessageEntriesInput): Ch
           resolveInlinePermissionActions: input.resolveInlinePermissionActions,
           ...(input.sessionId ? { sessionId: input.sessionId } : {}),
           /**
-           * team 没有「单条活跃请求 id」可用：多层级各自跑、各自有 requestId，
-           * 而主会话的 startStream 也没把 requestId 落进 state，因此拿不到
-           * chat 那边的 `activeStreamClientRequestId`。这里用**本视图是否在流式**
-           * 做近似：跑的时候整段过程保留展开，跑完再折。
-           *
-           * 取舍：流式期间更早的历史轮次也会保持展开（多显示过程，不丢信息）；
-           * 反过来用 `message.status` 判定则会把**正在跑**的那一轮提前折叠，
-           * 那才是用户会立刻察觉的错误方向。
+           * 过程段是否展开按**请求归属**判定：只有属于当前活跃流的回合（含其
+           * 中间轮 `:assistant:N`）保持展开。不能拿「本视图是否在流式」或
+           * `message.status` 代替：前者会在发送瞬间把全部历史回合的过程段一起
+           * 展开（旧工具卡 / 历史方案整屏铺出，刷新后又折回），后者会把网关按轮
+           * 落库、下一轮开始即标记 completed 的中间轮提前折叠。
            */
-          turnActive: input.visibleStreaming,
+          turnActive: isMessageInActiveTurn(message.clientRequestId, activeStreamClientRequestId),
         });
       },
       ...(message.role === 'assistant'
         ? {
-            groupIdentityKey:
-              message.agentId?.trim() ||
-              (input.roleLayer ? `layer:${input.roleLayer}` : 'layer:fallback'),
+            groupIdentityKey: resolveTeamGroupIdentityKey(message.agentId, input.roleLayer),
             identityOverride: {
               color: messageIdentity?.color,
               displayName: messageIdentity?.label ?? '团队',
@@ -141,9 +164,7 @@ export function buildTeamStreamingMessageEntry(
         // 流式占位消息本身就是「回合进行中」。
         turnActive: true,
       }),
-    groupIdentityKey:
-      streamingMessage.agentId?.trim() ||
-      (input.roleLayer ? `layer:${input.roleLayer}` : 'layer:fallback'),
+    groupIdentityKey: resolveTeamGroupIdentityKey(streamingMessage.agentId, input.roleLayer),
     identityOverride: {
       color: streamingIdentity.color,
       displayName: streamingIdentity.label,

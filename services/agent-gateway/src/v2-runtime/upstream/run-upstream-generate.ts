@@ -177,6 +177,10 @@ export class UpstreamGenerateAbortError extends Error {
   }
 }
 
+export class UpstreamGenerateOutputError extends Error {
+  override readonly name = 'UpstreamGenerateOutputError';
+}
+
 function makeAbortSignalEffect(
   signal: AbortSignal,
 ): Effect.Effect<never, UpstreamGenerateAbortError> {
@@ -192,7 +196,10 @@ function makeAbortSignalEffect(
 }
 
 export type RunUpstreamGenerateError =
-  OpenCodeLLM.LLMError | UpstreamGenerateTimeoutError | UpstreamGenerateAbortError;
+  | OpenCodeLLM.LLMError
+  | UpstreamGenerateTimeoutError
+  | UpstreamGenerateAbortError
+  | UpstreamGenerateOutputError;
 
 const nativeGenerateLayer = OpenCodeLLM.LLMClient.layer.pipe(
   Layer.provide(OpenCodeLLM.RequestExecutor.fetchLayer),
@@ -277,126 +284,248 @@ function resolveUpstreamGenerateTimeoutMs(): number {
  * Throws on transport errors, upstream HTTP failures, or empty
  * responses — callers may decide whether to retry / fall back.
  */
+const prepareGenerateRequest = Effect.fn('UpstreamGenerate.prepare')(function* (
+  input: RunUpstreamGenerateInput,
+) {
+  const omit = input.requestOverrides?.omitBodyKeys;
+
+  const transformedMessages = applyProviderMessageTransforms(
+    guardNativeToolContext(normalizeMessages(input.messages), {
+      maxTotalToolCostChars: resolveToolContextPolicy({
+        ...(input.contextWindowTokens ? { contextWindowTokens: input.contextWindowTokens } : {}),
+        ...(input.contextWindowOverrideTokens
+          ? { contextWindowOverrideTokens: input.contextWindowOverrideTokens }
+          : {}),
+      }).maxTotalToolCostChars,
+    }),
+    {
+      providerType: input.providerType,
+      model: input.model,
+    },
+  );
+
+  const systemMessages: SystemPart[] =
+    input.system === undefined
+      ? []
+      : (typeof input.system === 'string'
+          ? [{ type: 'text', text: input.system }]
+          : Array.isArray(input.system)
+            ? input.system
+            : [input.system]
+        ).map((message) => ({
+          ...message,
+          type: 'text' as const,
+          text: sanitizeSurrogates(message.text),
+        }));
+  const providerOptions = mergeProviderOptions(
+    buildBaseProviderOptions({
+      providerType: input.providerType,
+      model: input.model,
+      sessionId: input.sessionId,
+      openaiFastMode: input.openaiFastMode,
+    }),
+    buildProviderOptions({
+      ...(input.thinking ? { thinking: input.thinking } : {}),
+      providerType: input.providerType,
+      ...(input.upstreamProtocol ? { upstreamProtocol: input.upstreamProtocol } : {}),
+      model: input.model,
+    }),
+  );
+
+  const timeoutMs = input.timeoutMs ?? resolveUpstreamGenerateTimeoutMs();
+  // Invariant: every outbound model request must run the same `chat.params`
+  // hook chain as the streaming runner — non-streaming callers (compaction,
+  // titles, workflow, look-at, memory extraction) must not bypass plugins.
+  const chatParamsOutput: ChatParamsOutput = { options: {} };
+  seedChatParamsOutput(buildGenerationOptions(input, omit), chatParamsOutput);
+  yield* Effect.promise(() =>
+    dispatchChatParams(
+      { sessionID: input.sessionId ?? '', modelId: input.model },
+      chatParamsOutput,
+    ),
+  );
+  const generation = resolveGenerationFromChatParams(chatParamsOutput);
+  const body = input.requestOverrides?.body;
+  const headers = withOpencodeSessionHeader(input.requestOverrides?.headers, {
+    providerType: input.providerType,
+    baseUrl: input.baseURL,
+    sessionId: input.sessionId,
+  });
+  const httpTimeouts = input.httpTimeouts;
+  const http =
+    body === undefined && headers === undefined && httpTimeouts === undefined
+      ? undefined
+      : new OpenCodeLLM.HttpOptions({
+          ...(body === undefined ? {} : { body }),
+          ...(headers === undefined ? {} : { headers }),
+          ...(httpTimeouts?.totalMs === undefined ? {} : { timeout: httpTimeouts.totalMs }),
+          ...(httpTimeouts?.chunkMs === undefined ? {} : { chunkTimeout: httpTimeouts.chunkMs }),
+        });
+  const model = buildNativeModel(input);
+  const promptCacheKey =
+    input.preserveRequestPrefix && input.sessionId ? input.sessionId : undefined;
+  return {
+    model,
+    systemMessages,
+    transformedMessages,
+    timeoutMs,
+    generation,
+    providerOptions,
+    http,
+    promptCacheKey,
+  };
+});
+
+function withGenerateDeadline<A, E>(
+  effect: Effect.Effect<A, E>,
+  timeoutMs: number,
+  signal: AbortSignal | undefined,
+): Effect.Effect<A, E | UpstreamGenerateTimeoutError | UpstreamGenerateAbortError> {
+  const bounded =
+    timeoutMs > 0
+      ? effect.pipe(
+          Effect.timeoutOption(`${timeoutMs} millis`),
+          Effect.flatMap((value) =>
+            Option.isSome(value)
+              ? Effect.succeed(value.value)
+              : Effect.fail(new UpstreamGenerateTimeoutError(timeoutMs)),
+          ),
+        )
+      : effect;
+  return signal ? Effect.raceFirst(bounded, makeAbortSignalEffect(signal)) : bounded;
+}
+
+function toGenerateResult(result: OpenCodeLLM.LLMResponse): RunUpstreamGenerateResult {
+  return {
+    text: result.text,
+    inputTokens: normalizeTokenCount(
+      result.usage?.nonCachedInputTokens ?? result.usage?.inputTokens,
+    ),
+    outputTokens: normalizeTokenCount(result.usage?.outputTokens),
+    cacheReadTokens: normalizeTokenCount(result.usage?.cacheReadInputTokens),
+    cacheWriteTokens: normalizeTokenCount(result.usage?.cacheWriteInputTokens),
+    finishReason: result.finishReason.normalized,
+    raw: result,
+  } satisfies RunUpstreamGenerateResult;
+}
+
+/**
+ * Drive a native OpenCode LLM generate request against the configured provider
+ * and return the assistant text plus token usage.
+ *
+ * Throws on transport errors, upstream HTTP failures, or empty
+ * responses — callers may decide whether to retry / fall back.
+ */
 export function runUpstreamGenerate(
   input: RunUpstreamGenerateInput,
 ): Effect.Effect<RunUpstreamGenerateResult, RunUpstreamGenerateError> {
   return Effect.gen(function* () {
-    const omit = input.requestOverrides?.omitBodyKeys;
-
-    const transformedMessages = applyProviderMessageTransforms(
-      guardNativeToolContext(normalizeMessages(input.messages), {
-        maxTotalToolCostChars: resolveToolContextPolicy({
-          ...(input.contextWindowTokens ? { contextWindowTokens: input.contextWindowTokens } : {}),
-          ...(input.contextWindowOverrideTokens
-            ? { contextWindowOverrideTokens: input.contextWindowOverrideTokens }
-            : {}),
-        }).maxTotalToolCostChars,
-      }),
-      {
-        providerType: input.providerType,
-        model: input.model,
-      },
-    );
-
-    const systemMessages: SystemPart[] =
-      input.system === undefined
-        ? []
-        : (typeof input.system === 'string'
-            ? [{ type: 'text', text: input.system }]
-            : Array.isArray(input.system)
-              ? input.system
-              : [input.system]
-          ).map((message) => ({
-            ...message,
-            type: 'text' as const,
-            text: sanitizeSurrogates(message.text),
-          }));
-    const providerOptions = mergeProviderOptions(
-      buildBaseProviderOptions({
-        providerType: input.providerType,
-        model: input.model,
-        sessionId: input.sessionId,
-        openaiFastMode: input.openaiFastMode,
-      }),
-      buildProviderOptions({
-        ...(input.thinking ? { thinking: input.thinking } : {}),
-        providerType: input.providerType,
-        ...(input.upstreamProtocol ? { upstreamProtocol: input.upstreamProtocol } : {}),
-        model: input.model,
-      }),
-    );
-
-    const timeoutMs = input.timeoutMs ?? resolveUpstreamGenerateTimeoutMs();
-    // Invariant: every outbound model request must run the same `chat.params`
-    // hook chain as the streaming runner — non-streaming callers (compaction,
-    // titles, workflow, look-at, memory extraction) must not bypass plugins.
-    const chatParamsOutput: ChatParamsOutput = { options: {} };
-    seedChatParamsOutput(buildGenerationOptions(input, omit), chatParamsOutput);
-    yield* Effect.promise(() =>
-      dispatchChatParams(
-        { sessionID: input.sessionId ?? '', modelId: input.model },
-        chatParamsOutput,
-      ),
-    );
-    const generation = resolveGenerationFromChatParams(chatParamsOutput);
-    const body = input.requestOverrides?.body;
-    const headers = withOpencodeSessionHeader(input.requestOverrides?.headers, {
-      providerType: input.providerType,
-      baseUrl: input.baseURL,
-      sessionId: input.sessionId,
-    });
-    const httpTimeouts = input.httpTimeouts;
-    const http =
-      body === undefined && headers === undefined && httpTimeouts === undefined
-        ? undefined
-        : new OpenCodeLLM.HttpOptions({
-            ...(body === undefined ? {} : { body }),
-            ...(headers === undefined ? {} : { headers }),
-            ...(httpTimeouts?.totalMs === undefined ? {} : { timeout: httpTimeouts.totalMs }),
-            ...(httpTimeouts?.chunkMs === undefined ? {} : { chunkTimeout: httpTimeouts.chunkMs }),
-          });
+    const {
+      model,
+      systemMessages,
+      transformedMessages,
+      timeoutMs,
+      generation,
+      providerOptions,
+      http,
+      promptCacheKey,
+    } = yield* prepareGenerateRequest(input);
     const request = new OpenCodeLLM.LLMRequest({
-      model: buildNativeModel(input),
+      model,
       system: systemMessages,
       messages: transformedMessages,
-      tools: input.preserveRequestPrefix
-        ? resolveUpstreamToolDeclarations(input, transformedMessages)
-        : [],
-      ...(input.preserveRequestPrefix && input.sessionId
-        ? { promptCacheKey: input.sessionId }
-        : {}),
       ...(generation === undefined ? {} : { generation }),
       ...(providerOptions ? { providerOptions } : {}),
       ...(http ? { http } : {}),
+      ...(promptCacheKey ? { promptCacheKey } : {}),
+      tools: input.preserveRequestPrefix
+        ? resolveUpstreamToolDeclarations(input, transformedMessages)
+        : [],
     });
     const generated = OpenCodeLLM.LLMClient.generate(request).pipe(
       Effect.provide(nativeGenerateLayer),
     );
-    const effect =
-      timeoutMs > 0
-        ? generated.pipe(
-            Effect.timeoutOption(`${timeoutMs} millis`),
-            Effect.flatMap((value) =>
-              Option.isSome(value)
-                ? Effect.succeed(value.value)
-                : Effect.fail(new UpstreamGenerateTimeoutError(timeoutMs)),
-            ),
-          )
-        : generated;
-    const result = yield* input.signal
-      ? Effect.raceFirst(effect, makeAbortSignalEffect(input.signal))
-      : effect;
+    const result = yield* withGenerateDeadline(generated, timeoutMs, input.signal);
+    return toGenerateResult(result);
+  });
+}
 
+export interface RunUpstreamGenerateObjectInput extends RunUpstreamGenerateInput {
+  /** JSON Schema describing the object the model must return through the forced tool call. */
+  jsonSchema: OpenCodeLLM.JsonSchema;
+  /** Tool name the model must call (generic structured-decision tool). */
+  toolName: string;
+  /** Tool description shown to the model. */
+  toolDescription: string;
+}
+
+export interface RunUpstreamGenerateObjectResult extends RunUpstreamGenerateResult {
+  /** Structured object returned by the model (already decoded against `jsonSchema`). */
+  object: unknown;
+}
+
+/**
+ * Like `runUpstreamGenerate`, but forces a synthetic `generate_object` tool call
+ * and returns the decoded object. Uniform across providers (no native JSON mode).
+ */
+export function runUpstreamGenerateObject(
+  input: RunUpstreamGenerateObjectInput,
+): Effect.Effect<RunUpstreamGenerateObjectResult, RunUpstreamGenerateError> {
+  return Effect.gen(function* () {
+    const {
+      model,
+      systemMessages,
+      transformedMessages,
+      timeoutMs,
+      generation,
+      providerOptions,
+      http,
+      promptCacheKey,
+    } = yield* prepareGenerateRequest(input);
+    const request = new OpenCodeLLM.LLMRequest({
+      model,
+      system: systemMessages,
+      messages: transformedMessages,
+      ...(generation === undefined ? {} : { generation }),
+      ...(providerOptions ? { providerOptions } : {}),
+      ...(http ? { http } : {}),
+      ...(promptCacheKey ? { promptCacheKey } : {}),
+      tools: [
+        new OpenCodeLLM.ToolDefinition({
+          name: input.toolName,
+          description: input.toolDescription,
+          inputSchema: input.jsonSchema,
+        }),
+      ],
+      toolChoice: new OpenCodeLLM.ToolChoice({ type: 'tool', name: input.toolName }),
+    });
+    const generated = OpenCodeLLM.LLMClient.generate(request).pipe(
+      Effect.provide(nativeGenerateLayer),
+    );
+    const result = yield* withGenerateDeadline(generated, timeoutMs, input.signal);
+    const call = result.toolCalls.find((event) => event.name === input.toolName);
+    if (!call) {
+      return yield* Effect.fail(
+        new UpstreamGenerateOutputError(
+          `upstream generate object: model did not call forced tool \`${input.toolName}\``,
+        ),
+      );
+    }
+    let object: unknown = call.input;
+    if (typeof object === 'string') {
+      try {
+        object = JSON.parse(object);
+      } catch {
+        return yield* Effect.fail(
+          new UpstreamGenerateOutputError(
+            `upstream generate object: tool \`${input.toolName}\` input is not valid JSON`,
+          ),
+        );
+      }
+    }
     return {
-      text: result.text,
-      inputTokens: normalizeTokenCount(
-        result.usage?.nonCachedInputTokens ?? result.usage?.inputTokens,
-      ),
-      outputTokens: normalizeTokenCount(result.usage?.outputTokens),
-      cacheReadTokens: normalizeTokenCount(result.usage?.cacheReadInputTokens),
-      cacheWriteTokens: normalizeTokenCount(result.usage?.cacheWriteInputTokens),
-      finishReason: result.finishReason.normalized,
-      raw: result,
-    } satisfies RunUpstreamGenerateResult;
+      ...toGenerateResult(result),
+      object,
+    };
   });
 }

@@ -133,6 +133,7 @@ function sameAgentData(current: StudioAgent[], next: StudioAgent[]): boolean {
     const b = next[i]!;
     if (
       a.id !== b.id ||
+      a.sessionId !== b.sessionId ||
       a.department !== b.department ||
       a.departmentLabel !== b.departmentLabel ||
       a.departmentShort !== b.departmentShort ||
@@ -140,6 +141,7 @@ function sameAgentData(current: StudioAgent[], next: StudioAgent[]): boolean {
       a.departmentAccentHex !== b.departmentAccentHex ||
       a.seat !== b.seat ||
       a.name !== b.name ||
+      a.baseName !== b.baseName ||
       a.role !== b.role ||
       a.task !== b.task ||
       a.note !== b.note ||

@@ -21,7 +21,13 @@ import {
   restoreQueuedComposerFiles,
 } from '../../../pages/chat-page/conversation/composer/queued-composer-file-store.js';
 import { useComposerQueueBackend } from '../../../pages/chat-page/conversation/composer/use-composer-queue-backend.js';
-import type { ComposerQueueBatchClaim, ComposerQueueClaimResult } from '@openAwork/web-client';
+import type {
+  ComposerQueueBatchClaim,
+  ComposerQueueClaimResult,
+  SSHConnectionEntry,
+} from '@openAwork/web-client';
+import { toast } from '../../common/feedback/ToastNotification.js';
+import { bindSshReferenceToSession } from '../../../pages/chat-page/conversation/composer/ssh-connection-binding.js';
 import {
   onQueuedMessageSendRejected,
   onQueuedMessageSteeringApplied,
@@ -757,6 +763,50 @@ export function useUnifiedComposerState(opts: UseUnifiedComposerStateOptions) {
   ]);
 
   // ─── Menu items hook ──────────────────────────────────────────────────────
+  /**
+   * `@ssh:` 选中具体连接后把当前会话真正绑到该 SSH 连接（草稿态记入待创建
+   * metadata），后续消息里的 bash / 文件工具才会在远端执行；运行中的会话
+   * 不允许切换，避免影响在途回合。
+   */
+  const handleSelectSshConnection = useCallback(
+    async (connection: SSHConnectionEntry) => {
+      if (!token) {
+        toast('请先登录后再引用 SSH 连接', 'warning');
+        return;
+      }
+      if (sessionId && (streaming || sessionBusyState !== null)) {
+        toast('当前会话正在运行，暂不能切换 SSH 连接，请稍后重试', 'warning');
+        return;
+      }
+      try {
+        const result = await bindSshReferenceToSession({
+          gatewayUrl,
+          token,
+          sessionId,
+          connection,
+        });
+        if (result.kind === 'draft') {
+          toast(
+            result.connected
+              ? `已选择 SSH 连接「${result.label}」，发送消息将在该主机执行`
+              : `已选择 SSH 连接「${result.label}」（当前未连接，请先在设置中连接）`,
+            result.connected ? 'success' : 'warning',
+          );
+          return;
+        }
+        toast(
+          result.connected
+            ? `已绑定 SSH 连接「${result.label}」，后续消息将在该主机执行`
+            : `已绑定 SSH 连接「${result.label}」（当前未连接，请先在设置中连接）`,
+          result.connected ? 'success' : 'warning',
+        );
+      } catch (error: unknown) {
+        toast(error instanceof Error ? error.message : '绑定 SSH 连接失败', 'error');
+      }
+    },
+    [gatewayUrl, sessionBusyState, sessionId, streaming, token],
+  );
+
   const mentionSearchState = useMentionFileSearch({
     enabled: composerMenu?.type === 'mention',
     query: composerMenu?.type === 'mention' ? composerMenu.query : null,
@@ -767,6 +817,7 @@ export function useUnifiedComposerState(opts: UseUnifiedComposerStateOptions) {
     composerCommandDescriptors,
     composerWorkspaceCatalog,
     mentionSearch: mentionSearchState.result,
+    onSelectSshConnection: handleSelectSshConnection,
   });
   /**
    * 输入框里展示的是 `/git-master` 这类 token；发送给模型前按目录展开成

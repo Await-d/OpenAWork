@@ -50,6 +50,8 @@ export const fileChangeReviewSchema = z
     filePath: z.string().min(1),
     forceConflicts: z.boolean().optional().default(false),
     requestId: z.string().min(1),
+    /** 团队合并文件变更：实际产生该变更的后代会话 id（可选，缺省即当前会话）。 */
+    sourceSessionId: z.string().min(1).optional(),
   })
   .strict();
 
@@ -62,6 +64,8 @@ export const fileChangeContentRevertSchema = z
     nextContent: z.string().max(16 * 1024 * 1024),
     // 该文件当前最新一条 diff 记录的 request id，用于定位 workspace root 与归属。
     requestId: z.string().min(1),
+    /** 团队合并文件变更：实际产生该变更的后代会话 id（可选，缺省即当前会话）。 */
+    sourceSessionId: z.string().min(1).optional(),
   })
   .strict();
 
@@ -87,12 +91,14 @@ export interface FileReviewActionOutcome {
 
 export async function applySessionFileReviewDecision(input: {
   body: FileChangeReviewBody;
+  /** 广播刷新事件使用的会话 id（团队合并视图下为根会话，便于团队页监听）。 */
+  eventSessionId?: string;
   session: FileReviewSessionRow;
   sessionId: string;
   step: FileReviewWorkflowStep;
   userId: string;
 }): Promise<FileReviewActionOutcome> {
-  const { body, session, sessionId, step, userId } = input;
+  const { body, eventSessionId, session, sessionId, step, userId } = input;
 
   const details = await getSessionFileDiffDetails({
     sessionId,
@@ -388,6 +394,7 @@ export async function applySessionFileReviewDecision(input: {
     }
     if (!decision) {
       decision = {
+        sessionId,
         requestId: body.requestId,
         filePath: body.filePath,
         decision: body.decision,
@@ -415,11 +422,14 @@ export async function applySessionFileReviewDecision(input: {
       reverted: revertClientRequestId !== null,
     });
     // 跨端广播：owner 的其他窗口与共享协作者即时刷新（不持久化，断线靠轮询兜底）。
-    publishSessionReviewChanged({
-      ownerUserId: userId,
-      reason: 'review_decided',
-      sessionId,
-    });
+    // 团队合并视图按根会话监听，直接打开子会话的面板按子会话监听，两处都要发。
+    for (const publishSessionId of new Set([eventSessionId ?? sessionId, sessionId])) {
+      publishSessionReviewChanged({
+        ownerUserId: userId,
+        reason: 'review_decided',
+        sessionId: publishSessionId,
+      });
+    }
     return {
       status: 200,
       body: {
@@ -453,12 +463,14 @@ export async function applySessionFileReviewDecision(input: {
 
 export async function applySessionFileContentRevert(input: {
   body: FileChangeContentRevertBody;
+  /** 广播刷新事件使用的会话 id（团队合并视图下为根会话）。 */
+  eventSessionId?: string;
   session: FileReviewSessionRow;
   sessionId: string;
   step: FileReviewWorkflowStep;
   userId: string;
 }): Promise<FileReviewActionOutcome> {
-  const { body, session, sessionId, step, userId } = input;
+  const { body, eventSessionId, session, sessionId, step, userId } = input;
 
   const details = await getSessionFileDiffDetails({
     sessionId,
@@ -603,11 +615,13 @@ export async function applySessionFileContentRevert(input: {
   }
 
   step.succeed(undefined, { filePath: body.filePath });
-  publishSessionReviewChanged({
-    ownerUserId: userId,
-    reason: 'block_reverted',
-    sessionId,
-  });
+  for (const publishSessionId of new Set([eventSessionId ?? sessionId, sessionId])) {
+    publishSessionReviewChanged({
+      ownerUserId: userId,
+      reason: 'block_reverted',
+      sessionId: publishSessionId,
+    });
+  }
   return {
     status: 200,
     body: {

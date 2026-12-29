@@ -1,12 +1,8 @@
 import { sqliteGet } from '../../infra/db.js';
 import { logGatewayWarn } from '../../infra/gateway-logger.js';
-import { resolveSessionWorkspacePath } from '../../session/session-workspace-resolution.js';
+import { resolveSessionWorkspaceResolution } from '../../session/session-workspace-resolution.js';
 import { buildReceptionConversationHistory } from './reception-conversation-history.js';
-import {
-  isResumeCommandIntent,
-  shouldAdoptWorkspaceArtifactsForIntent,
-  type RouteLlmContext,
-} from './reception-router.js';
+import type { RouteLlmContext } from './reception-router.js';
 import {
   readWorkspaceTaskSnapshot,
   type WorkspaceTaskSnapshot,
@@ -46,13 +42,14 @@ export async function loadWorkspaceSnapshotForReception(input: {
       [input.receptionSessionId, input.userId],
     );
     if (!sessionRow?.metadata_json) return null;
-    const workspacePath = resolveSessionWorkspacePath({
+    const resolution = resolveSessionWorkspaceResolution({
       metadataJson: sessionRow.metadata_json,
       sessionId: input.receptionSessionId,
       userId: input.userId,
     });
-    if (!workspacePath) return null;
-    return await readWorkspaceTaskSnapshot(workspacePath);
+    // SSH 远端工作区不做本地 fs 快照读取，避免误读网关本机同名路径。
+    if (!resolution || resolution.remote) return null;
+    return await readWorkspaceTaskSnapshot(resolution.path);
   } catch (err) {
     logGatewayWarn(
       `[reception-orchestrator] 读取工作区任务上下文失败：${err instanceof Error ? err.message : String(err)}`,
@@ -176,16 +173,11 @@ function isResumeTemplateIntent(intent: string | null | undefined): boolean {
   return typeof intent === 'string' && intent.trim().startsWith(RESUME_INTENT_TEMPLATE_PREFIX);
 }
 
-function isResumeCommandLiteral(intent: string | null | undefined): boolean {
-  return typeof intent === 'string' && isResumeCommandIntent(intent.trim());
-}
-
 function readUsableResumeIntent(intent: string | null | undefined): string | null {
   if (typeof intent !== 'string') return null;
   const trimmed = intent.trim();
   if (!trimmed) return null;
   if (isResumeTemplateIntent(trimmed)) return null;
-  if (isResumeCommandLiteral(trimmed)) return null;
   return trimmed;
 }
 
@@ -237,6 +229,8 @@ export async function tryResumePreviousWork(input: {
   teamWorkspaceId: string | null;
   persistAck: boolean;
   streamClientRequestId: string;
+  /** AI 判定的策略：是否允许复用工作区已有 spec/plan/tasks。 */
+  allowWorkspaceArtifactsReuse?: boolean;
 }): Promise<TryResumeResult> {
   // 1. 解析 root session id
   const sessionRow = sqliteGet<{ metadata_json: string | null }>(
@@ -316,11 +310,8 @@ export async function tryResumePreviousWork(input: {
     resumeContext.artifacts[0]?.title.trim() ||
     null;
   const originalGoal = resolvedIntakeIntent.goal ?? fallbackGoalFromContext;
-  const nonCommandUserIntent = isResumeCommandLiteral(input.userIntent)
-    ? null
-    : input.userIntent.trim() || null;
-  const originalSourceIntent =
-    resolvedIntakeIntent.sourceIntent ?? nonCommandUserIntent ?? originalGoal;
+  // 续接的目标来自上一轮任务本身，不把当前「继续 / 重试」这类续接指令当作新目标。
+  const originalSourceIntent = resolvedIntakeIntent.sourceIntent ?? originalGoal;
   const resumeSummaryParts = [
     originalGoal ? `原任务目标：${originalGoal}` : null,
     incompleteTaskSummary
@@ -339,7 +330,7 @@ export async function tryResumePreviousWork(input: {
     receptionSessionId: input.receptionSessionId,
   });
   const reuseWorkspaceArtifacts =
-    shouldAdoptWorkspaceArtifactsForIntent(input.userIntent, { resume: true }) &&
+    input.allowWorkspaceArtifactsReuse === true &&
     workspacePlanningArtifactsReady(workspaceSnapshot);
 
   if (hasActiveHandoffFor(input.receptionSessionId)) {

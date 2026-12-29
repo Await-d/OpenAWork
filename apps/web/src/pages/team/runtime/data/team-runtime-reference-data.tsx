@@ -386,6 +386,7 @@ export function useResolvedTeamRuntimeReferenceData(
     () =>
       buildWorkspaceGroupsProjection({
         activeWorkspaceDefaultWorkingRoot: activeWorkspace?.defaultWorkingRoot ?? null,
+        activeWorkspaceId: options.activeWorkspaceId ?? activeWorkspace?.id ?? null,
         createdSessionId,
         effectiveSharedSessions,
         effectiveSessions,
@@ -396,6 +397,8 @@ export function useResolvedTeamRuntimeReferenceData(
       }),
     [
       activeWorkspace?.defaultWorkingRoot,
+      activeWorkspace?.id,
+      options.activeWorkspaceId,
       effectiveAllRuntimeTasks,
       collaboration.selectedSharedSessionId,
       createdSessionId,

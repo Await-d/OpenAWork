@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { SSHConnectionEntry } from '@openAwork/web-client';
 import { buildSshCategoryMentionItem, buildSshMentionItems } from './ssh-mention-items.js';
 
@@ -94,6 +94,21 @@ describe('buildSshMentionItems', () => {
         insertText: '@ssh:dev@dev.local:2200 (dev@dev.local:2200) ',
       },
     ]);
+  });
+
+  it('传入 onSelectConnection 时给每个连接条目挂上选中回调', async () => {
+    const onSelectConnection = vi.fn();
+    const [item] = buildSshMentionItems(connections, 'ssh:', { onSelectConnection });
+
+    await item?.onSelect?.();
+
+    expect(onSelectConnection).toHaveBeenCalledTimes(1);
+    expect(onSelectConnection).toHaveBeenCalledWith(connections[0]);
+  });
+
+  it('未传 onSelectConnection 时不产生 onSelect 字段', () => {
+    const [item] = buildSshMentionItems(connections, 'ssh:');
+    expect(item).not.toHaveProperty('onSelect');
   });
 
   it('按名称 / 端点 / id 大小写不敏感过滤（下钻内与直接搜索均可）', () => {

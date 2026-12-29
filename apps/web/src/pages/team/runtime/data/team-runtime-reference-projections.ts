@@ -1,4 +1,6 @@
 import { parseServerTimestamp, toServerIsoString } from '@openAwork/shared';
+import { readTeamSessionMetadataWorkspaceId } from '../../../../utils/session/team-session-route.js';
+import { isPathWithinRoot } from '../../../../utils/workspace-path.js';
 import type {
   SessionTask,
   SharedSessionDetailRecord,
@@ -184,6 +186,7 @@ function buildWorkspaceExtraFields(
 
 export function buildWorkspaceGroupsProjection(input: {
   activeWorkspaceDefaultWorkingRoot?: string | null;
+  activeWorkspaceId?: string | null;
   createdSessionId: string | null;
   effectiveSharedSessions: SharedSessionSummaryRecord[];
   effectiveSessions: TeamRuntimeSessionRecord[];
@@ -290,33 +293,56 @@ export function buildWorkspaceGroupsProjection(input: {
   const runningTeams = allSidebarTeams.filter((team) => team.status === 'running');
   const historyTeams = allSidebarTeams.filter((team) => team.status !== 'running');
   const preferredWorkspacePath = input.activeWorkspaceDefaultWorkingRoot ?? null;
-  const defaultSelectedTeamId =
-    input.effectiveSessions.find(
-      (session) =>
-        preferredWorkspacePath != null && session.workspacePath === preferredWorkspacePath,
-    )?.id ??
-    input.effectiveSharedSessions.find(
-      (session) =>
-        session.sessionId === input.selectedSharedSessionId &&
-        (preferredWorkspacePath == null || session.workspacePath === preferredWorkspacePath),
-    )?.sessionId ??
-    input.effectiveSharedSessions.find(
-      (session) =>
-        preferredWorkspacePath != null && session.workspacePath === preferredWorkspacePath,
-    )?.sessionId ??
-    input.selectedSharedSessionId ??
-    runningTeams[0]?.id ??
-    historyTeams[0]?.id ??
-    '';
-
-  const inWorkspaceRoots = input.effectiveSessions.filter(
-    (session) =>
-      session.parentSessionId == null &&
-      (preferredWorkspacePath == null || session.workspacePath === preferredWorkspacePath),
+  const preferredWorkspaceId = input.activeWorkspaceId ?? null;
+  const sessionOwnsPreferredWorkspace = (session: TeamRuntimeSessionRecord): boolean => {
+    if (preferredWorkspaceId) {
+      const metadataWorkspaceId = readTeamSessionMetadataWorkspaceId(session.metadataJson);
+      if (metadataWorkspaceId) {
+        return metadataWorkspaceId === preferredWorkspaceId;
+      }
+    }
+    if (preferredWorkspacePath == null) {
+      return preferredWorkspaceId == null;
+    }
+    const workspacePath = session.workspacePath?.trim();
+    if (!workspacePath) return false;
+    return (
+      workspacePath === preferredWorkspacePath ||
+      isPathWithinRoot(workspacePath, preferredWorkspacePath)
+    );
+  };
+  const inPreferredWorkspace = (workspacePath: string | null | undefined): boolean => {
+    if (preferredWorkspacePath == null) return preferredWorkspaceId == null;
+    const trimmed = workspacePath?.trim();
+    if (!trimmed) return false;
+    return trimmed === preferredWorkspacePath || isPathWithinRoot(trimmed, preferredWorkspacePath);
+  };
+  const preferredRootSessions = input.effectiveSessions.filter(
+    (session) => session.parentSessionId == null && sessionOwnsPreferredWorkspace(session),
   );
+  const preferredSharedSessions = input.effectiveSharedSessions.filter((session) =>
+    inPreferredWorkspace(session.workspacePath),
+  );
+  const defaultSelectedTeamId =
+    preferredRootSessions[0]?.id ??
+    preferredSharedSessions.find((session) => session.sessionId === input.selectedSharedSessionId)
+      ?.sessionId ??
+    preferredSharedSessions[0]?.sessionId ??
+    // 只有工作区根目录未知（未绑定 / 尚未加载）时才跨分组回退；已指定工作区根时
+    // 不能把别的团队的会话当成默认选中项，否则切换工作区后 git / 变更 tab 会解析到
+    // 上一个工作区的会话与仓库。
+    (preferredWorkspacePath == null && preferredWorkspaceId == null
+      ? (input.selectedSharedSessionId ?? runningTeams[0]?.id ?? historyTeams[0]?.id ?? '')
+      : '');
+
   const allRoots = input.effectiveSessions.filter((session) => session.parentSessionId == null);
   const defaultReceptionSessionId =
-    inWorkspaceRoots[0]?.id ?? allRoots[0]?.id ?? input.createdSessionId ?? defaultSelectedTeamId;
+    preferredRootSessions[0]?.id ??
+    (preferredWorkspacePath == null && preferredWorkspaceId == null
+      ? allRoots[0]?.id
+      : undefined) ??
+    input.createdSessionId ??
+    defaultSelectedTeamId;
 
   return {
     defaultReceptionSessionId,

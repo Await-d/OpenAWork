@@ -669,6 +669,36 @@ export function cleanAgentLabel(label: string): string {
     .trim();
 }
 
+/**
+ * 同作用域同名消歧：同一作用域出现多个同名条目时，按出现顺序追加 ` #1` / ` #2`，
+ * 与层级会话抽屉（layer-conversation-drawer-model）的展示约定一致。
+ */
+export function disambiguateNames<T>(
+  items: readonly T[],
+  scopeOf: (item: T) => string,
+  nameOf: (item: T) => string,
+): string[] {
+  const totals = new Map<string, Map<string, number>>();
+  for (const item of items) {
+    const scope = scopeOf(item);
+    const name = nameOf(item);
+    const names = totals.get(scope) ?? new Map<string, number>();
+    names.set(name, (names.get(name) ?? 0) + 1);
+    totals.set(scope, names);
+  }
+  const seen = new Map<string, Map<string, number>>();
+  return items.map((item) => {
+    const scope = scopeOf(item);
+    const name = nameOf(item);
+    if ((totals.get(scope)?.get(name) ?? 0) <= 1) return name;
+    const names = seen.get(scope) ?? new Map<string, number>();
+    const occurrence = (names.get(name) ?? 0) + 1;
+    names.set(name, occurrence);
+    seen.set(scope, names);
+    return `${name} #${occurrence}`;
+  });
+}
+
 function isCssColorLike(value: string): boolean {
   const v = value.trim();
   return /^#[0-9a-f]{3,8}$/i.test(v) || /^var\(--[\w-]+\)$/.test(v) || /^[a-z]+$/i.test(v);
@@ -805,6 +835,8 @@ export { parseTeamRosterSlots, resolveSpecialtyLabel };
 
 interface MemberDraft {
   id: string;
+  /** 该成员对应的运行时角色会话 id（来自层级节点；编制占位成员为空）。 */
+  sessionId?: string;
   name: string;
   /** 名称是否已由权威来源锁定（编制 displayName / 角色绑定标签），后续节点不覆盖。 */
   nameLocked: boolean;
@@ -826,6 +858,8 @@ interface MemberDraft {
   accentSoft: string;
   crown: boolean;
   external: boolean;
+  /** 是否为活跃会话（running / claimed / pending）：只有活跃会话的并行实例才额外占座展示。 */
+  active?: boolean;
   /** 同一 id 多个层级节点合并时保留更活跃的状态（running > claimed > pending > …）。 */
   priority: number;
 }
@@ -848,8 +882,9 @@ export function summarizeStudioMessage(content: string, max = 72): string {
  * 把生产数据映射为部门圆桌成员（每个部门按槽位顺序落座，部门内最多 16 人）：
  *   - rosterSlots（团队编制，AI 创建的角色与名称）是部门成员的权威来源：每个槽位一名
  *     成员，名称取 `displayName`，角色取专长文案；尚无运行时会话时以「待命中」落座；
- *   - layerNodes（层级节点 / 运行时会话）按 personaKey 与编制成员合并（状态取最活跃者、
- *     任务取会话标题、实时动作取 substate 文案）；未命中编制的会话作为额外成员追加；
+ *   - layerNodes（层级节点 / 运行时会话）：首个会话接管同 personaKey 的编制槽位（或创建
+ *     成员），同一 personaKey 的其余并行会话各自独立成为成员（名称按同名规则消歧）；
+ *     未命中编制的会话作为额外成员追加；
  *   - layerMessages（对话面板上报的 LayerMessages）提供每个成员的最新对话摘要 / 流式状态；
  *   - 没有编制数据（旧会话 / 未初始化 / 夹具）时，回落到 officeAgents 角色绑定槽位。
  */
@@ -982,10 +1017,23 @@ export function buildStudioAgents(input: StudioAgentAdapterInput): StudioAgent[]
     if (list) list.push(entry);
     else nodesByDept.set(department, [entry]);
   }
+  /** 已被层级节点认领的成员草稿 id：同 personaKey 的后续会话不再合并，而是各自成为独立成员。 */
+  const claimedDraftIds = new Set<string>();
   for (const dept of STUDIO_DEPARTMENTS) {
     const entries = nodesByDept.get(dept.id);
     if (!entries || entries.length === 0) continue;
-    entries.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    entries.sort((a, b) => {
+      if (a.id !== b.id) return a.id < b.id ? -1 : 1;
+      // 同 personaKey 内活跃会话优先（作为主成员），其次按状态优先级，最后按 sessionId 稳定排序。
+      const aState = a.node.state ?? 'idle';
+      const bState = b.node.state ?? 'idle';
+      const aActive = mapLayerNodeState(aState) === 'resting' ? 0 : 1;
+      const bActive = mapLayerNodeState(bState) === 'resting' ? 0 : 1;
+      if (aActive !== bActive) return bActive - aActive;
+      const priorityDiff = layerNodePriority(bState) - layerNodePriority(aState);
+      if (priorityDiff !== 0) return priorityDiff;
+      return a.node.sessionId < b.node.sessionId ? -1 : a.node.sessionId > b.node.sessionId ? 1 : 0;
+    });
     const drafts = draftsOf(dept.id);
     for (const { id, node } of entries) {
       const state = node.state ?? 'idle';
@@ -993,6 +1041,7 @@ export function buildStudioAgents(input: StudioAgentAdapterInput): StudioAgent[]
       const status: StudioAgentStatus = runtimeStatus === 'running' ? rawStatus : 'resting';
       const statusLabel = resolveLayerNodeStatusLabel(runtimeStatus, state, status);
       const holdSeat = runtimeStatus !== 'running';
+      const activeSession = rawStatus !== 'resting';
       const title = node.title?.trim() ?? '';
       const nodeName = node.displayName?.trim() ?? '';
       // 实时动作：substate（如 草拟规格 / 派发任务 / 实现中）优先，无 substate 时回落状态文案。
@@ -1008,47 +1057,104 @@ export function buildStudioAgents(input: StudioAgentAdapterInput): StudioAgent[]
         substateProgress != null ? substateProgress : resolveProgress(undefined, status);
       const existing = draftById.get(id);
       if (existing) {
-        // 同一成员（personaKey 相同或与绑定成员同 id）的多个会话 / 绑定：合并为一人。
-        if (existing.external) {
-          existing.status = status;
-          existing.statusLabel = statusLabel;
-          existing.action = action;
-          existing.holdSeat = holdSeat;
-          existing.progress = progress;
-          if (title) {
-            existing.note = existing.note || title;
-            existing.task = existing.task || title;
+        if (!claimedDraftIds.has(existing.id)) {
+          // 首个会话认领编制槽位（或外部绑定成员 / 新建成员），沿用原合并逻辑。
+          claimedDraftIds.add(existing.id);
+          existing.sessionId = node.sessionId;
+          existing.active = activeSession;
+          if (existing.external) {
+            existing.status = status;
+            existing.statusLabel = statusLabel;
+            existing.action = action;
+            existing.holdSeat = holdSeat;
+            existing.progress = progress;
+            if (title) {
+              existing.note = existing.note || title;
+              existing.task = existing.task || title;
+            }
+            sessionDraft.set(node.sessionId, existing);
+            continue;
+          }
+          if (!existing.nameLocked && nodeName) {
+            existing.name = nodeName;
+            existing.nameLocked = true;
+          }
+          const priority = layerNodePriority(state);
+          if (priority > existing.priority) {
+            existing.priority = priority;
+            existing.status = status;
+            existing.statusLabel = statusLabel;
+            existing.action = action;
+            existing.holdSeat = holdSeat;
+            existing.progress = progress;
+            if (title) {
+              existing.note = title;
+              existing.task = title;
+            }
+          } else if (priority === existing.priority && title && !existing.note) {
+            existing.note = title;
+            existing.task = title;
           }
           sessionDraft.set(node.sessionId, existing);
           continue;
         }
-        if (!existing.nameLocked && nodeName) {
-          existing.name = nodeName;
-          existing.nameLocked = true;
-        }
-        const priority = layerNodePriority(state);
-        if (priority > existing.priority) {
-          existing.priority = priority;
-          existing.status = status;
-          existing.statusLabel = statusLabel;
-          existing.action = action;
-          existing.holdSeat = holdSeat;
-          existing.progress = progress;
-          if (title) {
+        if (!activeSession) {
+          // 已结束的历史会话不额外占座：主成员活跃时忽略；主成员也非活跃时合并进同一成员
+          //（保持旧语义，避免 4 个已完成会话挤占圆桌席位把运行中的角色挤掉）。
+          if (existing.active) continue;
+          const priority = layerNodePriority(state);
+          if (priority > existing.priority) {
+            existing.priority = priority;
+            existing.status = status;
+            existing.statusLabel = statusLabel;
+            existing.action = action;
+            existing.holdSeat = holdSeat;
+            existing.progress = progress;
+            if (title) {
+              existing.note = title;
+              existing.task = title;
+            }
+          } else if (priority === existing.priority && title && !existing.note) {
             existing.note = title;
             existing.task = title;
           }
-        } else if (priority === existing.priority && title && !existing.note) {
-          existing.note = title;
-          existing.task = title;
+          sessionDraft.set(node.sessionId, existing);
+          continue;
         }
-        sessionDraft.set(node.sessionId, existing);
+        // 同一 personaKey 的并行活跃会话：各自成为独立成员，名称按同名规则消歧。
+        const extraId = `layer:${dept.id}:${node.sessionId}`;
+        const extraDraft: MemberDraft = {
+          id: extraId,
+          sessionId: node.sessionId,
+          name: nodeName || existing.name,
+          nameLocked: nodeName.length > 0 || existing.nameLocked,
+          role: existing.role,
+          task: title || dept.duty,
+          note: title,
+          status,
+          statusLabel,
+          action,
+          holdSeat,
+          progress,
+          accent: existing.accent,
+          accentHex: existing.accentHex,
+          accentSoft: existing.accentSoft,
+          crown: false,
+          external: false,
+          active: true,
+          priority: layerNodePriority(state),
+        };
+        drafts.push(extraDraft);
+        draftById.set(extraId, extraDraft);
+        claimedDraftIds.add(extraId);
+        sessionDraft.set(node.sessionId, extraDraft);
         continue;
       }
       const personaSpecialty = node.personaKey?.split(':')[1];
       const specialtyLabel = resolveSpecialtyLabel(personaSpecialty);
       const draft: MemberDraft = {
         id,
+        sessionId: node.sessionId,
         name: nodeName || node.personaKey?.trim() || `成员 ${drafts.length + 1}`,
         nameLocked: nodeName.length > 0,
         role: specialtyLabel || dept.short,
@@ -1064,10 +1170,12 @@ export function buildStudioAgents(input: StudioAgentAdapterInput): StudioAgent[]
         accentSoft: dept.accentSoft,
         crown: false,
         external: false,
+        active: activeSession,
         priority: layerNodePriority(state),
       };
       drafts.push(draft);
       draftById.set(id, draft);
+      claimedDraftIds.add(id);
       sessionDraft.set(node.sessionId, draft);
     }
   }
@@ -1086,7 +1194,9 @@ export function buildStudioAgents(input: StudioAgentAdapterInput): StudioAgent[]
         const department = resolveLayerDepartment(entry.layer);
         const name = entry.displayName?.trim();
         if (department && name) {
-          target = draftsOf(department).find((draft) => draft.name === name);
+          const candidates = draftsOf(department).filter((draft) => draft.name === name);
+          // 同部门存在多个同名成员时无法判定归属，宁可不挂消息也不串到别的成员。
+          if (candidates.length === 1) target = candidates[0];
         }
       }
       if (!target) continue;
@@ -1113,11 +1223,25 @@ export function buildStudioAgents(input: StudioAgentAdapterInput): StudioAgent[]
   // 5 · 按部门顺序 × 槽位顺序收集成员（超出 16 席的成员暂不展示，由名册计数体现）。
   const ordered: Array<{ dept: StudioDepartmentDef; slot: number; draft: MemberDraft }> = [];
   for (const dept of STUDIO_DEPARTMENTS) {
-    const drafts = draftsByDept.get(dept.id) ?? [];
-    for (let slot = 0; slot < Math.min(drafts.length, MAX_DEPT_SEATS); slot++) {
+    const allDrafts = draftsByDept.get(dept.id) ?? [];
+    // 超出圆桌容量时优先保留活跃成员，避免闲置占位成员把运行中的角色实例挤掉。
+    const drafts =
+      allDrafts.length <= MAX_DEPT_SEATS
+        ? allDrafts
+        : [
+            ...allDrafts.filter((draft) => draft.active === true),
+            ...allDrafts.filter((draft) => draft.active !== true),
+          ].slice(0, MAX_DEPT_SEATS);
+    for (let slot = 0; slot < drafts.length; slot++) {
       ordered.push({ dept, slot, draft: drafts[slot]! });
     }
   }
+  // 同部门同名成员按出现顺序追加 ` #N` 序号，避免 3D 标签 / 名册 / 详情卡无法区分。
+  const displayNames = disambiguateNames(
+    ordered,
+    (item) => item.dept.id,
+    (item) => item.draft.name,
+  );
   // 6 · 按状态分流到功能区：工作 → 工作区工位，休息 → 休息区沙发，讨论 / 溢出 → 部门圆桌。
   //     同一成员集合下分区座位稳定；状态变化会切换 targetSeat，由行走系统驱动成员走过去。
   const workSeats = assignZoneSeats(
@@ -1129,7 +1253,8 @@ export function buildStudioAgents(input: StudioAgentAdapterInput): StudioAgent[]
     'rest',
   );
   const agents: StudioAgent[] = [];
-  for (const { dept, slot, draft } of ordered) {
+  for (let index = 0; index < ordered.length; index++) {
+    const { dept, slot, draft } = ordered[index]!;
     const accentHex = deptAccentHex(dept);
     const zoneSeat =
       draft.status === 'working'
@@ -1139,13 +1264,15 @@ export function buildStudioAgents(input: StudioAgentAdapterInput): StudioAgent[]
           : undefined;
     agents.push({
       id: draft.id,
+      ...(draft.sessionId ? { sessionId: draft.sessionId } : {}),
       department: dept.id,
       departmentLabel: dept.label,
       departmentShort: dept.short,
       departmentColor: dept.color,
       departmentAccentHex: accentHex,
       seat: zoneSeat ?? makeSeatId(dept.id, slot),
-      name: draft.name,
+      name: displayNames[index] ?? draft.name,
+      baseName: draft.name,
       role: draft.role,
       task: draft.task,
       note: draft.note,
@@ -1187,20 +1314,44 @@ export function applyStudioAgentLatestMessages(
   if (agents.length === 0) return agents;
 
   const agentById = new Map<string, StudioAgent>();
-  for (const agent of agents) agentById.set(agent.id, agent);
+  const agentBySessionId = new Map<string, StudioAgent>();
+  for (const agent of agents) {
+    agentById.set(agent.id, agent);
+    if (agent.sessionId) agentBySessionId.set(agent.sessionId, agent);
+  }
   const agentIdBySessionId = new Map<string, string>();
   for (const node of layerNodes ?? []) {
     if (!node || !node.sessionId) continue;
+    const department = resolveLayerDepartment(node.roleLayer);
     const persona = node.personaKey?.trim();
-    let target = persona ? agentById.get(persona) : undefined;
-    if (!target) target = agentById.get(node.sessionId);
+    const derivedId =
+      persona && persona.length > 0
+        ? persona
+        : department
+          ? `layer:${department}:${node.sessionId}`
+          : null;
+    let target = agentBySessionId.get(node.sessionId);
+    if (!target && derivedId) {
+      const candidate = agentById.get(derivedId);
+      if (candidate && (!candidate.sessionId || candidate.sessionId === node.sessionId)) {
+        target = candidate;
+      }
+    }
     if (!target) {
-      const department = resolveLayerDepartment(node.roleLayer);
+      const candidate = agentById.get(node.sessionId);
+      if (candidate && (!candidate.sessionId || candidate.sessionId === node.sessionId)) {
+        target = candidate;
+      }
+    }
+    if (!target) {
       const displayName = node.displayName?.trim();
       if (department && displayName) {
-        target = agents.find(
-          (agent) => agent.department === department && agent.name === displayName,
+        const matches = agents.filter(
+          (agent) =>
+            agent.department === department && (agent.baseName ?? agent.name) === displayName,
         );
+        // 同部门多个同名成员无法按名字判定归属，避免把会话挂到错误成员。
+        if (matches.length === 1) target = matches[0];
       }
     }
     if (target) agentIdBySessionId.set(node.sessionId, target.id);
@@ -1221,9 +1372,10 @@ export function applyStudioAgentLatestMessages(
       const department = resolveLayerDepartment(entry.layer);
       const name = entry.displayName?.trim();
       if (department && name) {
-        targetId = agents.find(
-          (agent) => agent.department === department && agent.name === name,
-        )?.id;
+        const matches = agents.filter(
+          (agent) => agent.department === department && (agent.baseName ?? agent.name) === name,
+        );
+        if (matches.length === 1) targetId = matches[0]?.id;
       }
     }
     if (!targetId) continue;

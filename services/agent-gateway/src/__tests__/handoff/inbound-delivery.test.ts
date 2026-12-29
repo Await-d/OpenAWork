@@ -1,4 +1,8 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { readUserInputFileMeta } from '@openAwork/shared';
 import type * as Db from '../../infra/db.js';
 import type * as Delivery from '../../handoff/workflow/inbound-delivery-dispatcher.js';
 import { submitInboundWithHistory } from '../../handoff/store/inbound-delivery.js';
@@ -14,6 +18,7 @@ let db: typeof Db;
 let delivery: typeof Delivery;
 const userId = 'u-delivery';
 const sessionId = 's-delivery';
+const workspaceRoots: string[] = [];
 
 function seedSession(id = sessionId, status = 'idle') {
   db.sqliteRun(
@@ -54,6 +59,7 @@ beforeEach(() => {
 });
 afterAll(async () => {
   await db.closeDb();
+  for (const root of workspaceRoots) rmSync(root, { recursive: true, force: true });
 });
 
 describe('持久入站投递', () => {
@@ -73,6 +79,9 @@ describe('持久入站投递', () => {
       'too-many-image-sources',
       'image-source-unavailable',
       'l1-fast-lane',
+      'cancelled-active-work',
+      'discuss-answer',
+      'grill-answer',
     ]) {
       db.sqliteRun('DELETE FROM sessions WHERE id = ?', [sessionId]);
       db.sqliteRun('DELETE FROM users WHERE id = ?', [userId]);
@@ -415,6 +424,54 @@ describe('持久入站投递', () => {
     expect(read(old.record.id)?.state).toBe('dead');
     await delivery.dispatchInboundDeliveries();
     expect(read(next.record.id)?.state).toBe('delivered');
+  });
+
+  it('长 user_input 落盘为工作区文件索引，并把元数据传给编排层', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'openawork-team-long-input-'));
+    workspaceRoots.push(root);
+    db.sqliteRun('UPDATE sessions SET metadata_json = ? WHERE id = ?', [
+      JSON.stringify({ workingDirectory: root }),
+      sessionId,
+    ]);
+    const longText = `# 长需求\n${'需要团队处理的详细内容。'.repeat(800)}`;
+    expect(longText.length).toBeGreaterThan(8000);
+
+    const item = submitInboundWithHistory({
+      userId,
+      toSessionId: sessionId,
+      roleLayer: 'reception',
+      fromRoleLayer: 'user',
+      messageType: 'user_input',
+      payload: { text: longText },
+      clientIdempotencyKey: 'long-input-1',
+      requestId: 'long-input-1',
+    });
+
+    const { listMessagesWithParts } = await import('../../message/message-store-v2.js');
+    const stored = listMessagesWithParts({ sessionId, userId }).find(
+      (message) => message.info.role === 'user',
+    );
+    const textPart = stored?.parts.find((part) => part.type === 'text');
+    expect(textPart?.type).toBe('text');
+    if (textPart?.type !== 'text') return;
+    // 原文完整保留（UI / 编辑重发仍用原文），metadata 携带文件索引。
+    expect(textPart.text).toBe(longText);
+    const meta = readUserInputFileMeta(textPart.metadata);
+    expect(meta).not.toBeNull();
+    if (!meta) return;
+    expect(meta.path).toMatch(/^\.openAwork\/user-input\/user-input-[0-9a-f]{16}\.md$/);
+    expect(readFileSync(join(root, meta.path), 'utf8')).toBe(longText);
+
+    const payloadRow = db.sqliteGet<{ payload_json: string }>(
+      'SELECT payload_json FROM session_inbound_messages WHERE id = ?',
+      [item.record.id],
+    );
+    expect(readUserInputFileMeta(JSON.parse(payloadRow!.payload_json))).toEqual(meta);
+
+    await delivery.dispatchInboundDeliveries();
+    expect(mocks.orchestrate).toHaveBeenCalledWith(
+      expect.objectContaining({ userIntent: longText, userInputFile: meta }),
+    );
   });
 
   it('关闭时停止新领取并等待已启动worker完成', async () => {

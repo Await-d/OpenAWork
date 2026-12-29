@@ -7,6 +7,7 @@ import type {
   BrowserLiveEnvelope,
   BrowserLiveHelloPayload,
   BrowserLiveNodePayload,
+  BrowserLivePageExtractPayload,
   BrowserLiveScrollPayload,
 } from '@openAwork/shared';
 import type * as AuthModule from '../../infra/auth.js';
@@ -49,6 +50,8 @@ const liveMocks = vi.hoisted(() => {
     dispatchInput: vi.fn(),
     scrollMetrics: vi.fn(),
     scrollTo: vi.fn(),
+    selectedText: vi.fn(),
+    pageText: vi.fn(),
     nodeAtPoint: vi.fn(),
     domTree: vi.fn(),
     accessibilitySnapshot: vi.fn(),
@@ -249,6 +252,8 @@ beforeEach(() => {
   liveMocks.session.dispatchInput.mockReset();
   liveMocks.session.scrollMetrics.mockReset();
   liveMocks.session.scrollTo.mockReset();
+  liveMocks.session.selectedText.mockReset();
+  liveMocks.session.pageText.mockReset();
   liveMocks.session.setDeviceMetricsOverride.mockReset();
   liveMocks.session.setUserAgentOverride.mockReset();
   liveMocks.session.goto.mockReset();
@@ -673,6 +678,33 @@ describe('browser live routes', () => {
 
       expect(pong.ch).toBe('pong');
       expect(typeof pong.payload.timestamp).toBe('number');
+
+      socket.ws.terminate();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('replies on pageExtract channel for selection and page scopes', async () => {
+    liveMocks.session.selectedText.mockResolvedValue('selected words');
+    liveMocks.session.pageText.mockResolvedValue('page body text');
+
+    const app = await buildApp();
+    try {
+      const socket = await openSocket(app, `/browser-live?token=${encodeURIComponent(token(app))}`);
+      await socket.nextMessage();
+
+      socket.ws.send(JSON.stringify({ ch: 'control', action: 'page.extract', scope: 'selection' }));
+      const selection =
+        await socket.nextMessage<BrowserLiveEnvelope<BrowserLivePageExtractPayload>>();
+      expect(selection.ch).toBe('pageExtract');
+      expect(selection.payload).toEqual({ scope: 'selection', text: 'selected words' });
+
+      socket.ws.send(JSON.stringify({ ch: 'control', action: 'page.extract', scope: 'page' }));
+      const page = await socket.nextMessage<BrowserLiveEnvelope<BrowserLivePageExtractPayload>>();
+      expect(page.ch).toBe('pageExtract');
+      expect(page.payload).toEqual({ scope: 'page', text: 'page body text' });
+      expect(liveMocks.session.pageText).toHaveBeenCalledTimes(1);
 
       socket.ws.terminate();
     } finally {

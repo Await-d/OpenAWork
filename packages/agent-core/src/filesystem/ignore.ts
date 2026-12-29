@@ -83,7 +83,17 @@ export interface AgentIgnoreManager {
   /** 搜索 / 上下文可见性：`.gitignore` 参与判定；显式目录作用域仅跳过 Git 忽略。 */
   shouldIgnore(filePath: string, options?: { scope: 'explicit-directory' }): boolean;
   /**
-   * 精确读写（`read` / `write` / `edit` / `multi_edit`）的安全边界：
+   * 读取 / 检索 / 展示可见性：`.gitignore` 照常参与（`explicit-directory` 同样跳过
+   * Git 忽略），但**不应用** `.agentignore` / 全局 / runtime 等 agent 排除策略。
+   *
+   * 用于 list / glob / grep / `@` 索引 / 工作台搜索 / 文件树等读取展示路径：
+   * 排除策略只约束写入（`shouldProtect`）与内置敏感模式，不应让文件从读取、搜索或
+   * 展示中消失（例如被 `.agentignore` 排除出上下文的 `.agentdocs/workflow/` 归档）。
+   * 内置敏感模式（`.env` / 私钥 / `.db` / `.git` / `node_modules`）仍拒绝。
+   */
+  shouldIgnoreForRead(filePath: string, options?: { scope: 'explicit-directory' }): boolean;
+  /**
+   * 写入 / 编辑等精确访问的安全边界：
    * **跳过 `.gitignore`**，只由内置敏感模式 + `.agentignore` + 全局 + runtime 规则拒绝。
    *
    * 理由：`.gitignore` 表达的是「不进版本库」，不是「禁止 Agent 写」。把它当成写保护
@@ -91,12 +101,21 @@ export interface AgentIgnoreManager {
    */
   shouldProtect(filePath: string): boolean;
   /**
+   * Agent 显式读取（`read` 工具）的安全边界：只保留内置敏感模式
+   * （`.env` / 私钥 / `.db` / `.git` / `node_modules` 等），**不应用** `.agentignore`
+   * / 全局 / runtime 等排除策略。
+   *
+   * `.agentignore` 只约束写入（以及可作为用户的排除意图记录），不应连带阻止模型
+   * 按已知路径显式读取文件（例如历史 `.agentdocs/workflow/` 归档）。写入仍按
+   * `shouldProtect` 判定；内置敏感模式仍硬拒绝，避免读取通道泄露凭据。
+   */
+  shouldProtectForRead(filePath: string): boolean;
+  /**
    * 用户只读预览（工作台文件树 / 聊天路径悬浮预览等 HTTP GET）的安全边界：
    * 只保留内置敏感模式（`.env` / 私钥 / `.db` / `.git` 等），**不应用** `.agentignore`
    * / 全局 / runtime 等 agent 策略。
    *
-   * `.agentignore` 约束的是 agent 的读写与检索（例如把历史 `.agentdocs/workflow/`
-   * 归档排除出模型上下文），不应连带挡住用户本人在工作台里预览自己的文件——
+   * `.agentignore` 只约束写入，不应连带挡住用户本人在工作台里预览自己的文件——
    * 文件树本来就按设计展示这些路径。内置敏感模式仍硬拒绝，避免预览通道泄露凭据。
    */
   shouldProtectForPreview(filePath: string): boolean;
@@ -342,10 +361,15 @@ export function createAgentIgnoreManager(): AgentIgnoreManager {
    *   写脚本 → write 拒绝工作区外 → 退到 temp/ 又被 .gitignore 判成 agentignore」
    *   会形成闭环，模型无路可走（2026-11-18 排障）。
    */
-  const evaluate = (filePath: string, includeGitignore: boolean): boolean => {
+  const evaluate = (
+    filePath: string,
+    includeGitignore: boolean,
+    includeAgentPolicy = true,
+  ): boolean => {
     const { rel, base } = resolvePathParts(filePath);
 
     if (isExemptToolArtifact(rel, base)) {
+      if (!includeAgentPolicy) return false;
       let decision = false;
       for (const pattern of [
         ...rules.agentignorePatterns,
@@ -377,6 +401,8 @@ export function createAgentIgnoreManager(): AgentIgnoreManager {
       }
     }
 
+    if (!includeAgentPolicy) return decision;
+
     const agentPolicyPatterns = [
       ...rules.agentignorePatterns,
       ...rules.userGlobalPatterns,
@@ -390,11 +416,11 @@ export function createAgentIgnoreManager(): AgentIgnoreManager {
   };
 
   /**
-   * 只读预览判据：只跑内置敏感模式，不读取 `.agentignore` / 全局 / runtime 策略。
-   * `.env.*` 的安全模板例外沿用同一口径；其余 `.env.*` 仍按基线拒绝（不允许被
-   * 任何用户策略「放行」到预览通道）。
+   * 只跑内置敏感模式，不读取 `.agentignore` / 全局 / runtime 排除策略。
+   * `.env.*` 的安全模板例外沿用同一口径；其余 `.env.*` 仍按基线拒绝。
+   * 显式 `read` 与只读预览共用该边界。
    */
-  const evaluatePreviewProtection = (filePath: string): boolean => {
+  const evaluateBuiltinOnlyProtection = (filePath: string): boolean => {
     const { rel, base } = resolvePathParts(filePath);
     if (isExemptToolArtifact(rel, base)) return false;
     const builtin = evaluateBuiltin(rel, base);
@@ -431,12 +457,20 @@ export function createAgentIgnoreManager(): AgentIgnoreManager {
       return evaluate(filePath, options === undefined);
     },
 
+    shouldIgnoreForRead(filePath: string, options?: { scope: 'explicit-directory' }): boolean {
+      return evaluate(filePath, options === undefined, false);
+    },
+
     shouldProtect(filePath: string): boolean {
       return evaluateProtection(filePath);
     },
 
+    shouldProtectForRead(filePath: string): boolean {
+      return evaluateBuiltinOnlyProtection(filePath);
+    },
+
     shouldProtectForPreview(filePath: string): boolean {
-      return evaluatePreviewProtection(filePath);
+      return evaluateBuiltinOnlyProtection(filePath);
     },
 
     async listIgnored(dir: string): Promise<string[]> {

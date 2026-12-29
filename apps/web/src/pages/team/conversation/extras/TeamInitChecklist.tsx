@@ -4,16 +4,16 @@
  * 渲染在 reception 空态卡片内（团队已就位下方）。能力：
  *   - 顶部进度条 + 完成计数 + 项目类型徽章 + 「一键执行全部 / 跳过初始化」
  *   - 「一键执行全部」走一次批量请求，失败步骤汇总原因展示，可单独重试
- *   - 每个步骤：状态图标（含 running 旋转）、AI 徽章、一句话说明、执行/跳过/重试
+ *   - 每个可操作步骤：状态图标（含 running 旋转）、AI 徽章、一句话说明、执行/跳过/重试
+ *   - 工具绑定由后端在会话创建后自动完成，不出现在确认清单中。
  *   - 完成步骤可展开「预览」：
  *       · 一级结构 → 目录 / 文件 chips
  *       · 项目记忆 → 各来源摘录（markdown）
  *       · 架构理解 → 架构摘要（markdown）
- *       · 工具绑定 → 各层 skill / mcp 明细
  *       · 记忆骨架 → markdown
  *   - 失败步骤行内红色错误 + 重试
  *
- * 约束：所有带副作用的步骤都需用户显式确认后才执行（方案要求）。
+ * 约束：项目分析与记忆生成步骤仍遵循现有确认/自动执行策略；工具注入是创建阶段的确定性自动动作。
  */
 
 import { useState, type CSSProperties, type ReactNode } from 'react';
@@ -220,20 +220,8 @@ function renderStepResultSummary(step: TeamInitStep): string | null {
       return `读取记忆来源 ${r['foundCount'] ?? 0} 个${r['usedLlm'] ? ' · 已用 AI 提炼' : ''}`;
     case 'understand-architecture':
       return r['usedLlm'] ? '已用 AI 生成架构摘要' : '已生成架构摘要（启发式）';
-    case 'bind-tools-per-layer': {
-      if (r['mode'] === 'waiting-for-goal') {
-        return `等待首个目标后绑定工具 · 已发现可用 skill ${
-          r['availableSkillCount'] ?? 0
-        } · MCP ${r['availableMcpCount'] ?? 0}`;
-      }
-      const prefix = r['mode'] === 'goal-driven' ? '按首个目标绑定' : '绑定';
-      const suffix = r['usedLlm']
-        ? r['mode'] === 'goal-driven'
-          ? ' · AI 按目标挑选'
-          : ' · AI 按项目挑选'
-        : '';
-      return `${prefix} skill ${r['skillCount'] ?? 0} · MCP ${r['mcpCount'] ?? 0}${suffix}`;
-    }
+    case 'bind-tools-per-layer':
+      return `已自动绑定 skill ${r['skillCount'] ?? 0} · MCP ${r['mcpCount'] ?? 0}`;
     case 'scaffold-memory':
       if (r['mode'] === 'waiting-for-goal') {
         return '等待首个项目目标后生成项目记忆骨架';
@@ -655,7 +643,9 @@ export function TeamInitChecklistBody({ checklist }: { checklist: TeamInitCheckl
     return null;
   }
 
-  const actionableSteps = teamInit.steps.filter((step) => step.status !== 'not_applicable');
+  const actionableSteps = teamInit.steps.filter(
+    (step) => step.key !== 'bind-tools-per-layer' && step.status !== 'not_applicable',
+  );
   const doneCount = actionableSteps.filter(
     (step) => step.status === 'done' || step.status === 'skipped',
   ).length;
@@ -688,7 +678,7 @@ export function TeamInitChecklistBody({ checklist }: { checklist: TeamInitCheckl
             </span>
           </div>
           <div style={{ ...SUBTITLE_STYLE, marginTop: 4 }}>
-            只读分析会自动后台执行；工具绑定等写操作步骤由你确认后执行，也可一次批量执行或逐项跳过。
+            已启用的 Skill 与 MCP 会在会话创建后自动注入；项目分析与记忆步骤可批量执行或逐项处理。
             失败步骤会汇总原因，可单独重试。
           </div>
         </div>

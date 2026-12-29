@@ -8,8 +8,9 @@
  * 写入新会话的 metadata。清单本身不执行任何带副作用的动作——除了 scan-shared-record
  * 这一步纯读、零副作用，planner 会就地把它标记为 done 并填入判定结果。
  *
- * 真正的执行（解读结构 / 提炼记忆 / 理解架构 / 绑定工具 / 生成骨架）由 team-init-runner
- * 在用户逐项确认后进行，分析类步骤优先调用辅助 LLM（无配置时回落启发式）。
+ * 真正的执行（解读结构 / 提炼记忆 / 理解架构 / 生成骨架）由 team-init-runner
+ * 在用户逐项确认后进行，分析类步骤优先调用辅助 LLM（无配置时回落启发式）。工具绑定
+ * 在会话创建后由确定性流程自动完成，不出现在用户确认清单中。
  */
 
 import { promises as fs } from 'node:fs';
@@ -297,28 +298,23 @@ export function buildTeamInitSteps(
     usesLlm: true,
   });
 
-  // 5) 各层根据项目结构绑定工具（skill / mcp）—— 空/非空都需要。
+  // 5) 工具绑定由会话创建后的确定性流程自动完成，不作为用户确认项展示。
+  // 保留步骤 key 以兼容旧 metadata / runner / schema，并用 not_applicable 让 UI 隐藏它。
   steps.push({
     key: 'bind-tools-per-layer',
-    title: canInitializeEmptyProject ? '按首个目标绑定工具能力' : '为各层绑定工具能力',
-    description: isExisting
-      ? '依据项目类型为执行 / 规划等层级推荐并绑定合适的 skill 与 MCP。'
-      : canInitializeEmptyProject
-        ? '结合用户首个项目目标，为执行 / 规划等层级推荐并绑定合适的 skill 与 MCP。'
-        : probe.projectKind === 'unknown'
-          ? '工作目录暂不可判定，先不做项目化工具绑定；收到有效工作区与明确需求后再处理。'
-          : '空项目尚无明确目标，先不做工具绑定；收到首个需求后再按目标自动绑定。',
-    status: isExisting || canInitializeEmptyProject ? 'proposed' : 'not_applicable',
-    requiresConfirm: isExisting || canInitializeEmptyProject,
-    usesLlm: isExisting || canInitializeEmptyProject,
+    title: '自动绑定工具能力',
+    description: '会话创建后自动注入所有已启用的 Skill 与 MCP，无需单独确认。',
+    status: 'not_applicable',
+    requiresConfirm: false,
+    usesLlm: false,
     ...(initialGoal
       ? {
           result: {
-            deferredFromProjectKind: probe.projectKind,
+            autoBinding: true,
             initialGoalPreview: initialGoal,
           },
         }
-      : {}),
+      : { result: { autoBinding: true } }),
   });
 
   // 6) 空项目专属：生成初始项目记忆骨架（仅会话内摘要，不落盘）—— AI 按项目类型定制。

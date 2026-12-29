@@ -246,6 +246,34 @@ describe('executor write scope guard (active handoff)', () => {
     }
   });
 
+  it('工作区外的临时路径不归 ownedPaths 管，但经软链接指回工作区仍按真实路径拦截', () => {
+    seedActiveExecutorHandoff({ ownedPaths: ['src/auth/login.ts'] });
+    const scratchScript = join(tmpdir(), 'openawork-scratch-script.js');
+    expect(() =>
+      scopeGuard.assertExecutorWriteAllowed({
+        sessionId: EXEC_SESSION_ID,
+        filePath: scratchScript,
+      }),
+    ).not.toThrow();
+
+    if (process.platform === 'win32') return;
+    const sharedPath = join(workspaceRoot, 'package.json');
+    writeFileSync(sharedPath, '{"name":"shared"}\n', 'utf8');
+    const linkPath = join(tmpdir(), 'openawork-scratch-link.json');
+    rmSync(linkPath, { force: true });
+    symlinkSync(sharedPath, linkPath);
+    try {
+      expect(() =>
+        scopeGuard.assertExecutorWriteAllowed({
+          sessionId: EXEC_SESSION_ID,
+          filePath: linkPath,
+        }),
+      ).toThrow(/write_outside_owned_paths/);
+    } finally {
+      rmSync(linkPath, { force: true });
+    }
+  });
+
   it('共享文件越界时额外提示由收口任务统一修改', () => {
     seedActiveExecutorHandoff({ ownedPaths: ['src/auth/login.ts'] });
     expect(() =>

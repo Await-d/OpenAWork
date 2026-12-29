@@ -137,21 +137,16 @@ export function filterToolsByAllowedSets<T extends { function: { name: string } 
     (tool) =>
       allowedNames.has(tool.function.name) ||
       ALWAYS_ALLOWED_INTERNAL_TOOLS.has(tool.function.name) ||
-      // 动态注入的 MCP 扁平工具（mcp__<server>__<tool>）不在静态类别表里，但它们已在上游
-      // 按会话 metadata.requestedMcpServers 白名单过滤过——是「该成员显式绑定授权」的工具，
-      // 不应再被层类别表二次拦截（否则 team 各层绑定了 MCP 也调不到）。放行。
+      // 动态注入的 MCP 扁平工具（mcp__<server>__<tool>）不在静态类别表里；
+      // 工具面组装器负责注入所有已配置且启用的 MCP，Team 层不再做类别二次裁剪。放行。
       isDynamicallyBoundTool(tool.function.name),
   );
 }
 
 /**
- * 判断某工具是否为「动态绑定」工具——这类工具名不在 TOOLSET_TO_TOOL_NAMES 的静态类别表里，
- * 但已在 stream 管道上游按会话级白名单（requestedMcpServers / requestedSkills）过滤授权过，
- * 因此应绕过 toolset 类别门控直接放行：
- *   - MCP 扁平工具：mcp__<server>__<tool>（前缀 MCP_FLAT_TOOL_PREFIX）。
- *
- * 注意：这不放宽安全边界——能到这一步的 MCP 工具一定是该会话 metadata 显式绑定的；
- * 未绑定的 MCP server 在 listMcpToolsForSession 阶段就已被 allowedServerIds 挡掉。
+ * 判断某工具是否为动态 MCP 工具。它不在 TOOLSET_TO_TOOL_NAMES 的静态类别表里，
+ * 因此绕过 Team toolset 类别门控直接放行；会话/渠道可见性与 MCP server 的 enabled /
+ * disabledTools 状态仍由上游工具面和 MCP runtime 负责。
  */
 export function isDynamicallyBoundTool(toolName: string): boolean {
   return toolName.startsWith('mcp__');

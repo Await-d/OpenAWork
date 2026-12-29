@@ -83,11 +83,12 @@ const BASE_STATE: TeamInitState = {
     },
     {
       key: 'bind-tools-per-layer',
-      title: '为各层绑定工具能力',
-      description: '绑定 skill 与 MCP。',
-      status: 'proposed',
-      requiresConfirm: true,
-      usesLlm: true,
+      title: '自动绑定工具能力',
+      description: '会话创建后自动注入所有已启用的 Skill 与 MCP。',
+      status: 'not_applicable',
+      requiresConfirm: false,
+      usesLlm: false,
+      result: { skillCount: 2, mcpCount: 1 },
     },
   ],
   bindings: { perLayer: {} },
@@ -130,14 +131,14 @@ describe('TeamInitChecklist', () => {
   it('渲染步骤标题、进度计数与项目类型徽章', () => {
     render(<TeamInitChecklist sessionId="s1" sessionMetadata={buildMetadata(BASE_STATE)} />);
     expect(screen.getByText('了解项目一级结构')).toBeTruthy();
-    expect(screen.getByText('为各层绑定工具能力')).toBeTruthy();
-    // 3 步全 actionable，2 done → 2/3
-    expect(screen.getByText('2/3')).toBeTruthy();
+    expect(screen.queryByText('自动绑定工具能力')).toBeNull();
+    // 工具绑定 not_applicable 不计入 actionable，2 步全完成 → 2/2
+    expect(screen.getByText('2/2')).toBeTruthy();
     expect(screen.getByText('已有项目')).toBeTruthy();
   });
 
-  it('proposed 步骤显示执行/跳过按钮', () => {
-    render(<TeamInitChecklist sessionId="s1" sessionMetadata={buildMetadata(BASE_STATE)} />);
+  it('proposed 步骤显示执行/跳过按钮，自动绑定步骤不显示操作', () => {
+    render(<TeamInitChecklist sessionId="s1" sessionMetadata={buildMetadata(BATCH_STATE)} />);
     expect(screen.getByText('执行')).toBeTruthy();
     expect(screen.getByText('跳过')).toBeTruthy();
   });
@@ -162,10 +163,7 @@ describe('TeamInitChecklist', () => {
           status: step.status === 'not_applicable' ? step.status : 'done',
         })),
       },
-      results: [
-        { stepKey: 'bind-tools-per-layer', ok: true },
-        { stepKey: 'scaffold-memory', ok: true },
-      ],
+      results: [{ stepKey: 'scaffold-memory', ok: true }],
     }));
 
     render(<TeamInitChecklist sessionId="s1" sessionMetadata={buildMetadata(BATCH_STATE)} />);
@@ -174,42 +172,31 @@ describe('TeamInitChecklist', () => {
     await waitFor(() => {
       expect(mocks.runSessionInit).toHaveBeenCalledTimes(1);
     });
-    expect(mocks.runSessionInit).toHaveBeenCalledWith('tok', 's1', [
-      'bind-tools-per-layer',
-      'scaffold-memory',
-    ]);
+    expect(mocks.runSessionInit).toHaveBeenCalledWith('tok', 's1', ['scaffold-memory']);
     expect(mocks.confirmSessionInitStep).not.toHaveBeenCalled();
   });
 
-  it('批量执行部分失败时汇总展示失败步骤与原因', async () => {
+  it('批量执行成功时不会提交隐藏的工具绑定步骤', async () => {
     mocks.runSessionInit.mockImplementationOnce(async () => ({
       ok: true,
       teamInit: {
         ...BATCH_STATE,
-        phase: 'in_progress',
-        steps: BATCH_STATE.steps.map((step) => {
-          if (step.key === 'bind-tools-per-layer') {
-            return { ...step, status: 'failed', error: '无可用工具' };
-          }
-          if (step.key === 'scaffold-memory') {
-            return { ...step, status: 'done' };
-          }
-          return step;
-        }),
+        phase: 'completed',
+        steps: BATCH_STATE.steps.map((step) => ({
+          ...step,
+          status: step.status === 'not_applicable' ? step.status : 'done',
+        })),
       },
-      results: [
-        { stepKey: 'bind-tools-per-layer', ok: false, reason: '无可用工具' },
-        { stepKey: 'scaffold-memory', ok: true },
-      ],
+      results: [{ stepKey: 'scaffold-memory', ok: true }],
     }));
 
     render(<TeamInitChecklist sessionId="s1" sessionMetadata={buildMetadata(BATCH_STATE)} />);
     fireEvent.click(screen.getByText('一键执行全部'));
 
-    const alert = await screen.findByRole('alert');
-    expect(alert.textContent).toContain('以下初始化步骤执行失败');
-    expect(alert.textContent).toContain('为各层绑定工具能力');
-    expect(alert.textContent).toContain('无可用工具');
+    await waitFor(() => {
+      expect(mocks.runSessionInit).toHaveBeenCalledWith('tok', 's1', ['scaffold-memory']);
+    });
+    expect(screen.queryByText('自动绑定工具能力')).toBeNull();
   });
 
   it('phase=skipped 时不渲染', () => {

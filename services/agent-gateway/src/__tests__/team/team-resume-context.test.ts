@@ -665,6 +665,8 @@ describe('team-resume-context', () => {
         ].join('\n'),
       );
       writeFileSync(join(workspace, '.agentdocs', 'plan.md'), '# 实施计划');
+      writeFileSync(join(workspace, '.agentdocs', 'review-report-T001.md'), 'review T001');
+      writeFileSync(join(workspace, '.agentdocs', 'review-report-T002.md'), 'review T002');
       dbModule.sqliteRun(`INSERT INTO users (id, email, password_hash) VALUES (?, ?, 'x')`, [
         'u-workspace-tasks',
         'workspace-tasks@example.com',
@@ -696,6 +698,13 @@ describe('team-resume-context', () => {
       expect(context?.incompleteTasks[0]?.title).toContain('初始化博客项目基础');
       expect(context?.artifacts.some((artifact) => artifact.phase === 'plan')).toBe(true);
       expect(context?.artifacts.some((artifact) => artifact.phase === 'tasks')).toBe(true);
+      const reviewArtifacts = context?.artifacts.filter(
+        (artifact) => artifact.phase === 'review_report',
+      );
+      expect(reviewArtifacts?.map((artifact) => artifact.id).sort()).toEqual([
+        'workspace:review_report:review-report-T001.md',
+        'workspace:review_report:review-report-T002.md',
+      ]);
     } finally {
       rmSync(workspace, { force: true, recursive: true });
     }

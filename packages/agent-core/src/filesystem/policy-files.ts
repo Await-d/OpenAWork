@@ -2,7 +2,7 @@
  * 策略文件（policy files）判据的唯一来源。
  *
  * `.agentignore` 与 `.openawork.permissions.json` 是 **agent 自己的策略面**：
- * 前者决定哪些路径对 agent 不可读写，后者决定哪些工具调用需要审批。两者都
+ * 前者决定哪些路径对 agent 受写保护，后者决定哪些工具调用需要审批。两者都
  * 不在 `BUILTIN_IGNORE_PATTERNS` 里 —— 也就是说 `shouldProtect` 回答的是
  * 「这个路径受不受策略保护」，而不是「这个路径是不是策略本身」。
  *
@@ -58,7 +58,7 @@ export function isPolicyFilePath(absolutePath: string): boolean {
 export function formatPolicyFileDenial(target: PolicyFileTarget, path: string): string {
   return (
     `Access denied: ${target} "${path}" is an OpenAWork policy file and cannot be modified by tools. ` +
-    '该类文件决定 agent 自身的访问控制与审批规则（`.agentignore` 控制路径读写、' +
+    '该类文件决定 agent 自身的访问控制与审批规则（`.agentignore` 控制路径写入保护、' +
     '`.openawork.permissions.json` 控制审批档位），由 agent 改写会构成自我提权，因此工具侧一律拒绝。' +
     '请让用户通过设置页或直接编辑该文件完成修改。'
   );

@@ -8,10 +8,11 @@
  *   - 成功路径下不易在单元测试覆盖（需要 mock LLM HTTP），但可以验证基础守卫
  */
 
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import type { HandleStreamResult } from '../../routes/stream-types.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { readUserInputFileMeta } from '@openAwork/shared';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type * as DbModule from '../../infra/db.js';
 import type * as OrchestratorModule from '../../handoff/runner/reception-orchestrator.js';
@@ -19,7 +20,7 @@ import type * as HandoffStoreModule from '../../handoff/store/handoff-store.js';
 import type * as PlannerModule from '../../team/init/team-init-planner.js';
 import type * as MemoryStoreModule from '../../memory/memory-store.js';
 
-const llmCompletion = vi.fn(async ({ prompt }: { prompt: string }) => {
+async function defaultLlmCompletion({ prompt }: { prompt: string }): Promise<string> {
   if (prompt.includes('团队工具配置专家')) {
     return JSON.stringify({
       executor: { skillIds: [], mcpServerIds: [], rationale: '测试：空工具池' },
@@ -31,7 +32,120 @@ const llmCompletion = vi.fn(async ({ prompt }: { prompt: string }) => {
     return '# 项目记忆\n- 目标：创建一个任务看板';
   }
   return '【改写结果】创建一个任务看板\n【推荐角色】planner\n【下一步】拆解任务并派发执行';
+}
+
+interface MockReceptionDecision {
+  decision:
+    'direct' | 'light' | 'discuss' | 'orchestrate' | 'clarify' | 'resume' | 'grill' | 'cancel';
+  reason: string;
+  depth?: 'L1' | 'L2' | 'L3' | null;
+  supersedeActiveWork: boolean;
+  upgradeToFullWorkflow: boolean;
+  continueExistingTask: boolean;
+  changeExistingPlan: boolean;
+  directExecutionOperation: boolean;
+}
+
+interface MockRewriteDecision {
+  rewrittenIntent: string;
+  recommendedRole: string;
+  recommendedNextStep: string;
+  preservesOriginalGoal: boolean;
+  directExecutionOperation: boolean;
+}
+
+const defaultReceptionDecision = (
+  overrides: Partial<MockReceptionDecision> = {},
+): MockReceptionDecision => ({
+  decision: 'orchestrate',
+  reason: '测试默认按任务编排',
+  depth: 'L2',
+  supersedeActiveWork: false,
+  upgradeToFullWorkflow: false,
+  continueExistingTask: false,
+  changeExistingPlan: false,
+  directExecutionOperation: false,
+  ...overrides,
 });
+
+let routerDecisionResponse: MockReceptionDecision = defaultReceptionDecision();
+let rewriteDecisionResponse: MockRewriteDecision = {
+  rewrittenIntent: '创建一个任务看板',
+  recommendedRole: 'planner',
+  recommendedNextStep: '拆解任务并派发执行',
+  preservesOriginalGoal: true,
+  directExecutionOperation: false,
+};
+let depthDecisionResponse: Record<string, unknown> = {
+  depth: 'L2',
+  reason: '测试默认深度',
+};
+
+const llmCompletion = vi.fn(defaultLlmCompletion);
+const llmObject = vi.fn(async (config: { toolName?: string }) => {
+  if (config.toolName === 'submit_reception_decision') return { ...routerDecisionResponse };
+  if (config.toolName === 'submit_intent_rewrite') return { ...rewriteDecisionResponse };
+  if (config.toolName === 'submit_orchestration_depth') return { ...depthDecisionResponse };
+  throw new Error(`unexpected structured tool: ${config.toolName ?? '(missing)'}`);
+});
+
+function mockRouterDecision(
+  decision: string,
+  options: {
+    reason?: string;
+    depth?: string | null;
+    supersedeActiveWork?: boolean;
+    upgradeToFullWorkflow?: boolean;
+    continueExistingTask?: boolean;
+    changeExistingPlan?: boolean;
+    directExecutionOperation?: boolean;
+  } = {},
+): void {
+  routerDecisionResponse = defaultReceptionDecision({
+    decision: decision.toLowerCase() as MockReceptionDecision['decision'],
+    reason: options.reason ?? '测试路由判定',
+    ...(options.depth !== undefined
+      ? { depth: options.depth as MockReceptionDecision['depth'] }
+      : {}),
+    ...(options.supersedeActiveWork !== undefined
+      ? { supersedeActiveWork: options.supersedeActiveWork }
+      : {}),
+    ...(options.upgradeToFullWorkflow !== undefined
+      ? { upgradeToFullWorkflow: options.upgradeToFullWorkflow }
+      : {}),
+    ...(options.continueExistingTask !== undefined
+      ? { continueExistingTask: options.continueExistingTask }
+      : {}),
+    ...(options.changeExistingPlan !== undefined
+      ? { changeExistingPlan: options.changeExistingPlan }
+      : {}),
+    ...(options.directExecutionOperation !== undefined
+      ? { directExecutionOperation: options.directExecutionOperation }
+      : {}),
+  });
+}
+
+function structuredCalls(): Array<{
+  toolName?: string;
+  prompt?: string;
+  system?: string;
+  signal?: AbortSignal;
+}> {
+  return llmObject.mock.calls.map(
+    (call) => call[0] as { toolName?: string; prompt?: string; system?: string },
+  );
+}
+
+function findStructuredConfig(
+  toolName: string,
+): { toolName?: string; prompt?: string; system?: string; signal?: AbortSignal } | undefined {
+  return structuredCalls().find((config) => config.toolName === toolName) as
+    { toolName?: string; prompt?: string; system?: string; signal?: AbortSignal } | undefined;
+}
+
+function rewritePromptText(): string {
+  return findStructuredConfig('submit_intent_rewrite')?.prompt ?? '';
+}
 
 const runSessionInBackgroundMock = vi.fn<() => Promise<HandleStreamResult>>(async () => ({
   statusCode: 200,
@@ -40,6 +154,7 @@ const runSessionInBackgroundMock = vi.fn<() => Promise<HandleStreamResult>>(asyn
 
 vi.mock('../../routes/workflow-llm.js', () => ({
   requestWorkflowLlmCompletion: (cfg: { prompt: string }) => llmCompletion(cfg),
+  requestWorkflowLlmObject: (cfg: { toolName?: string }) => llmObject(cfg),
 }));
 
 vi.mock('../../routes/stream-runtime.js', () => ({
@@ -252,6 +367,10 @@ beforeEach(() => {
   // 注意：message_v2 / part_v2 由 ON DELETE CASCADE 通过 sessions / users 清理
   seedUser();
   seedReception();
+  // 自然语言路由由 AI 负责：默认提供可用的辅助模型配置，个别无配置用例会在测试内删除。
+  process.env['AI_API_BASE_URL'] = 'https://example.test/v1';
+  process.env['AI_API_KEY'] = 'sk-test';
+  process.env['AI_DEFAULT_MODEL'] = 'gpt-test';
 });
 
 afterEach(() => {
@@ -259,7 +378,24 @@ afterEach(() => {
   delete process.env['AI_API_BASE_URL'];
   delete process.env['AI_API_KEY'];
   delete process.env['AI_DEFAULT_MODEL'];
-  llmCompletion.mockClear();
+  llmCompletion.mockReset();
+  llmCompletion.mockImplementation(defaultLlmCompletion);
+  llmObject.mockReset();
+  llmObject.mockImplementation(async (config: { toolName?: string }) => {
+    if (config.toolName === 'submit_reception_decision') return { ...routerDecisionResponse };
+    if (config.toolName === 'submit_intent_rewrite') return { ...rewriteDecisionResponse };
+    if (config.toolName === 'submit_orchestration_depth') return { ...depthDecisionResponse };
+    throw new Error(`unexpected structured tool: ${config.toolName ?? '(missing)'}`);
+  });
+  routerDecisionResponse = defaultReceptionDecision();
+  rewriteDecisionResponse = {
+    rewrittenIntent: '创建一个任务看板',
+    recommendedRole: 'planner',
+    recommendedNextStep: '拆解任务并派发执行',
+    preservesOriginalGoal: true,
+    directExecutionOperation: false,
+  };
+  depthDecisionResponse = { depth: 'L2', reason: '测试默认深度' };
   runSessionInBackgroundMock.mockReset();
   runSessionInBackgroundMock.mockResolvedValue({ statusCode: 200, stopReason: 'end_turn' });
 });
@@ -316,6 +452,7 @@ describe('orchestrateReceptionInput', () => {
   });
 
   it('直答流返回错误不得报告已处理成功', async () => {
+    mockRouterDecision('DIRECT', { reason: '问候语' });
     runSessionInBackgroundMock.mockResolvedValueOnce({ statusCode: 502, stopReason: 'error' });
     const result = await orchestrator.orchestrateReceptionInput({
       userId: USER_ID,
@@ -329,6 +466,7 @@ describe('orchestrateReceptionInput', () => {
   it.each(['了解一下图片的布局', ''])(
     '图片输入 %j 保存到历史并进入接待模型，而不是空文本澄清',
     async (userIntent) => {
+      mockRouterDecision('LIGHT', { reason: '只读提问' });
       const inputParts = [
         { type: 'input_image' as const, imageUrl: 'https://example.test/layout.png' },
       ];
@@ -352,6 +490,7 @@ describe('orchestrateReceptionInput', () => {
   );
 
   it('reception 会话已有活跃 handoff 时，只读提问仍即时回答且不创建新 handoff', async () => {
+    mockRouterDecision('LIGHT', { reason: '只读提问' });
     handoffStore.createHandoff({
       userId: USER_ID,
       fromSessionId: SESSION_ID,
@@ -419,6 +558,7 @@ describe('orchestrateReceptionInput', () => {
   });
 
   it('reception 会话已有活跃 handoff 时，「继续」回执 already-running 不重复续接', async () => {
+    mockRouterDecision('RESUME', { reason: '用户要求继续', continueExistingTask: true });
     handoffStore.createHandoff({
       userId: USER_ID,
       fromSessionId: SESSION_ID,
@@ -439,6 +579,10 @@ describe('orchestrateReceptionInput', () => {
   });
 
   it('reception 会话已有活跃 handoff 时，「升级为完整流程」回执并转 deferred 不并行建链', async () => {
+    mockRouterDecision('ORCHESTRATE', {
+      reason: '用户要求升级为完整流程',
+      upgradeToFullWorkflow: true,
+    });
     handoffStore.createHandoff({
       userId: USER_ID,
       fromSessionId: SESSION_ID,
@@ -458,8 +602,217 @@ describe('orchestrateReceptionInput', () => {
     expect(listSessionTextParts(SESSION_ID).join('\n')).toContain('当前已有任务在后台执行中');
   });
 
+  it('团队子树有活跃 handoff 时，新观点明确换方案会中止旧链路并按新意图重新规划', async () => {
+    process.env['AI_API_BASE_URL'] = 'https://example.test/v1';
+    process.env['AI_API_KEY'] = 'sk-test';
+    process.env['AI_DEFAULT_MODEL'] = 'gpt-test';
+    mockRouterDecision('ORCHESTRATE', {
+      reason: '新方案替换当前实现方向',
+      supersedeActiveWork: true,
+      changeExistingPlan: true,
+    });
+    const children = seedResumeChildSessions('supersede-plan');
+    createCompletedReceptionHandoff({
+      payload: { sourceIntent: '用 Next.js 实现登录页', rewrittenIntent: '用 Next.js 实现登录页' },
+      toSessionId: children.pm1,
+    });
+    const runningHandoffId = createRunningExecutorHandoff({
+      fromSessionId: children.pm2,
+      goal: '子任务：用 Next.js 实现登录页',
+      toSessionId: children.exec,
+    });
+    dbModule.sqliteRun(
+      `INSERT INTO permission_requests (id, session_id, tool_name, scope, reason, risk_level, status)
+       VALUES ('perm-supersede', ?, 'bash', 'bash:rm', '测试待审批', 'high', 'pending')`,
+      [children.exec],
+    );
+
+    const result = await orchestrator.orchestrateReceptionInput({
+      userId: USER_ID,
+      receptionSessionId: SESSION_ID,
+      userIntent: '不想使用nextjs ，我想使用rust',
+      autoRunInit: false,
+      persistUserMessage: false,
+      persistAckMessage: true,
+    });
+
+    expect(result.triggered).toBe(true);
+    const oldRunning = dbModule.sqliteGet<{ state: string }>(
+      'SELECT state FROM handoff_records WHERE id = ?',
+      [runningHandoffId],
+    );
+    expect(oldRunning?.state).toBe('cancelled');
+    const newHandoffs = dbModule.sqliteAll<{ id: string }>(
+      `SELECT id FROM handoff_records
+        WHERE from_session_id = ? AND state IN ('pending', 'claimed', 'running')`,
+      [SESSION_ID],
+    );
+    expect(newHandoffs).toHaveLength(1);
+    expect(readHandoffPayload(newHandoffs[0]!.id)['sourceIntent']).toBe(
+      '不想使用nextjs ，我想使用rust',
+    );
+    expect(readHandoffPayload(newHandoffs[0]!.id)['reuseWorkspaceArtifacts']).toBeUndefined();
+    // 下游会话：收到 cancel_signal + substate 置 cancelled + 待审批作废
+    expect(
+      dbModule.sqliteGet<{ substate: string }>('SELECT substate FROM sessions WHERE id = ?', [
+        children.exec,
+      ])?.substate,
+    ).toBe('cancelled');
+    expect(
+      dbModule.sqliteGet<{ id: string }>(
+        `SELECT id FROM session_inbound_messages
+          WHERE to_session_id = ? AND message_type = 'cancel_signal' AND state = 'pending' LIMIT 1`,
+        [children.exec],
+      ),
+    ).toBeTruthy();
+    expect(
+      dbModule.sqliteGet<{ status: string }>(
+        `SELECT status FROM permission_requests WHERE id = 'perm-supersede'`,
+      )?.status,
+    ).toBe('rejected');
+    // 早已完成的旧层会话不应被波及为 cancelled
+    expect(
+      dbModule.sqliteGet<{ substate: string | null }>(
+        'SELECT substate FROM sessions WHERE id = ?',
+        [children.pm1],
+      )?.substate,
+    ).not.toBe('cancelled');
+    // 根会话不得残留 cancel_signal（否则 dispatcher 的控制信号门控会挡住后续输入）
+    expect(
+      dbModule.sqliteGet<{ id: string }>(
+        `SELECT id FROM session_inbound_messages
+          WHERE to_session_id = ? AND message_type = 'cancel_signal' AND state = 'pending' LIMIT 1`,
+        [SESSION_ID],
+      ),
+    ).toBeFalsy();
+    expect(listSessionTextParts(SESSION_ID).join('\n')).toContain('已中止上一轮任务');
+  });
+
+  it('团队子树有活跃 handoff 时，纯中止指令取消旧链路且不新建 handoff', async () => {
+    mockRouterDecision('CANCEL', { reason: '用户要求停止当前任务', depth: null });
+    const children = seedResumeChildSessions('cancel-active');
+    createCompletedReceptionHandoff({
+      payload: { sourceIntent: '实现 X', rewrittenIntent: '实现 X' },
+      toSessionId: children.pm1,
+    });
+    const runningHandoffId = createRunningExecutorHandoff({
+      fromSessionId: children.pm2,
+      goal: '子任务：还在运行',
+      toSessionId: children.exec,
+    });
+
+    const result = await orchestrator.orchestrateReceptionInput({
+      userId: USER_ID,
+      receptionSessionId: SESSION_ID,
+      userIntent: '停止当前任务',
+      persistUserMessage: false,
+      persistAckMessage: true,
+    });
+
+    expect(result).toMatchObject({ triggered: false, reason: 'cancelled-active-work' });
+    expect(
+      dbModule.sqliteGet<{ state: string }>('SELECT state FROM handoff_records WHERE id = ?', [
+        runningHandoffId,
+      ])?.state,
+    ).toBe('cancelled');
+    expect(listHandoffsFor(SESSION_ID)).toHaveLength(1);
+    expect(listSessionTextParts(SESSION_ID).join('\n')).toContain('已停止当前正在执行的团队任务');
+  });
+
+  it('新输入不含改方案关键词但 AI 判定与当前任务冲突时中止旧链路', async () => {
+    process.env['AI_API_BASE_URL'] = 'https://example.test/v1';
+    process.env['AI_API_KEY'] = 'sk-test';
+    process.env['AI_DEFAULT_MODEL'] = 'gpt-test';
+    dbModule.sqliteRun('UPDATE sessions SET metadata_json = ? WHERE id = ?', [
+      JSON.stringify({ teamWorkspaceId: TEAM_WORKSPACE_ID }),
+      SESSION_ID,
+    ]);
+    const children = seedResumeChildSessions('semantic-supersede');
+    createCompletedReceptionHandoff({
+      payload: { sourceIntent: '用邮箱密码实现登录', rewrittenIntent: '用邮箱密码实现登录' },
+      toSessionId: children.pm1,
+    });
+    const runningHandoffId = createRunningExecutorHandoff({
+      fromSessionId: children.pm2,
+      goal: '子任务：实现邮箱密码登录页',
+      toSessionId: children.exec,
+    });
+    mockRouterDecision('ORCHESTRATE', {
+      reason: '用户调整登录方式，新目标与当前任务冲突',
+      supersedeActiveWork: true,
+      changeExistingPlan: true,
+    });
+
+    const result = await orchestrator.orchestrateReceptionInput({
+      userId: USER_ID,
+      receptionSessionId: SESSION_ID,
+      userIntent: '登录页用手机号加验证码吧',
+      autoRunInit: false,
+      persistUserMessage: false,
+      persistAckMessage: true,
+    });
+
+    expect(result.triggered).toBe(true);
+    expect(
+      dbModule.sqliteGet<{ state: string }>('SELECT state FROM handoff_records WHERE id = ?', [
+        runningHandoffId,
+      ])?.state,
+    ).toBe('cancelled');
+    const newHandoffs = dbModule.sqliteAll<{ id: string }>(
+      `SELECT id FROM handoff_records
+        WHERE from_session_id = ? AND state IN ('pending', 'claimed', 'running')`,
+      [SESSION_ID],
+    );
+    expect(newHandoffs).toHaveLength(1);
+    expect(readHandoffPayload(newHandoffs[0]!.id)['sourceIntent']).toBe('登录页用手机号加验证码吧');
+    expect(listSessionTextParts(SESSION_ID).join('\n')).toContain('已中止上一轮任务');
+  });
+
+  it('辅助 LLM 判定新输入不冲突时仍保持 deferred，不误杀运行中任务', async () => {
+    process.env['AI_API_BASE_URL'] = 'https://example.test/v1';
+    process.env['AI_API_KEY'] = 'sk-test';
+    process.env['AI_DEFAULT_MODEL'] = 'gpt-test';
+    dbModule.sqliteRun('UPDATE sessions SET metadata_json = ? WHERE id = ?', [
+      JSON.stringify({ teamWorkspaceId: TEAM_WORKSPACE_ID }),
+      SESSION_ID,
+    ]);
+    const children = seedResumeChildSessions('semantic-defer');
+    createCompletedReceptionHandoff({
+      payload: { sourceIntent: '实现 X', rewrittenIntent: '实现 X' },
+      toSessionId: children.pm1,
+    });
+    const runningHandoffId = createRunningExecutorHandoff({
+      fromSessionId: children.pm2,
+      goal: '子任务：还在运行',
+      toSessionId: children.exec,
+    });
+    mockRouterDecision('ORCHESTRATE', {
+      reason: '新任务与当前任务不冲突',
+      supersedeActiveWork: false,
+    });
+
+    const result = await orchestrator.orchestrateReceptionInput({
+      userId: USER_ID,
+      receptionSessionId: SESSION_ID,
+      userIntent: '帮我实现一个登录页面',
+      persistUserMessage: false,
+      persistAckMessage: true,
+    });
+
+    expect(result).toMatchObject({ triggered: false, reason: 'deferred-until-handoff-free' });
+    expect(
+      dbModule.sqliteGet<{ state: string }>('SELECT state FROM handoff_records WHERE id = ?', [
+        runningHandoffId,
+      ])?.state,
+    ).toBe('running');
+    expect(listHandoffsFor(SESSION_ID)).toHaveLength(1);
+  });
+
   it('无 LLM 配置 → triggered=false（reason=no-llm-config）', async () => {
     // 强制让 resolveAuxiliaryLlmConfig 返回 null：删除所有可能的 LLM 配置源
+    delete process.env['AI_API_BASE_URL'];
+    delete process.env['AI_API_KEY'];
+    delete process.env['AI_DEFAULT_MODEL'];
     delete process.env['OPENAI_API_KEY'];
     delete process.env['OPENAI_API_BASE_URL'];
     delete process.env['ANTHROPIC_API_KEY'];
@@ -483,6 +836,7 @@ describe('orchestrateReceptionInput', () => {
     process.env['AI_API_BASE_URL'] = 'https://example.test/v1';
     process.env['AI_API_KEY'] = 'sk-test';
     process.env['AI_DEFAULT_MODEL'] = 'gpt-test';
+    mockRouterDecision('DIRECT', { reason: '问候语' });
 
     const result = await orchestrator.orchestrateReceptionInput({
       userId: USER_ID,
@@ -516,7 +870,39 @@ describe('orchestrateReceptionInput', () => {
     );
   });
 
+  it('能力咨询「是否可以操作浏览器」由 AI 路由判定为 light，不创建 PM1 handoff', async () => {
+    mockRouterDecision('LIGHT', { reason: '用户在询问能力边界，直接回答即可' });
+
+    const result = await orchestrator.orchestrateReceptionInput({
+      userId: USER_ID,
+      receptionSessionId: SESSION_ID,
+      userIntent: '是否可以操作浏览器',
+      persistUserMessage: false,
+      persistAckMessage: false,
+    });
+
+    expect(result).toMatchObject({ triggered: false, reason: 'light-answer' });
+    expect(listHandoffsFor(SESSION_ID)).toHaveLength(0);
+    expect(runSessionInBackgroundMock).toHaveBeenCalledTimes(1);
+    expect(runSessionInBackgroundMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sessionId: SESSION_ID,
+        requestData: expect.objectContaining({
+          dialogueMode: 'coding',
+          message: '是否可以操作浏览器',
+        }),
+      }),
+    );
+    const routeConfig = findStructuredConfig('submit_reception_decision');
+    expect(routeConfig?.system).toContain('意图路由分类器');
+    expect(routeConfig?.prompt).toContain('是否可以操作浏览器');
+    // 命中 light 后走接待层直接回答，不应再调用意图改写模型。
+    expect(findStructuredConfig('submit_intent_rewrite')).toBeUndefined();
+    expect(llmObject).toHaveBeenCalledTimes(1);
+  });
+
   it('light 路径直接留在 reception，不创建 handoff 或调用改写 LLM', async () => {
+    mockRouterDecision('LIGHT', { reason: '只读了解' });
     const result = await orchestrator.orchestrateReceptionInput({
       userId: USER_ID,
       receptionSessionId: SESSION_ID,
@@ -537,7 +923,8 @@ describe('orchestrateReceptionInput', () => {
         }),
       }),
     );
-    expect(llmCompletion).not.toHaveBeenCalled();
+    expect(llmObject).toHaveBeenCalledTimes(1);
+    expect(findStructuredConfig('submit_reception_decision')?.system).toContain('意图路由分类器');
 
     const handoffs = dbModule.sqliteAll<{ id: string }>(
       `SELECT id FROM handoff_records WHERE from_session_id = ?`,
@@ -547,6 +934,7 @@ describe('orchestrateReceptionInput', () => {
   });
 
   it('discuss 路径用 clarify 只读模式回答，不创建 handoff 或调用改写 LLM', async () => {
+    mockRouterDecision('DISCUSS', { reason: '方案讨论' });
     const result = await orchestrator.orchestrateReceptionInput({
       userId: USER_ID,
       receptionSessionId: SESSION_ID,
@@ -567,11 +955,21 @@ describe('orchestrateReceptionInput', () => {
         }),
       }),
     );
-    expect(llmCompletion).not.toHaveBeenCalled();
+    expect(llmObject).toHaveBeenCalledTimes(1);
+    expect(findStructuredConfig('submit_reception_decision')?.system).toContain('意图路由分类器');
     expect(listHandoffsFor(SESSION_ID)).toHaveLength(0);
+    const audit = dbModule.sqliteGet<{ summary: string; detail: string }>(
+      `SELECT summary, detail FROM team_audit_logs
+        WHERE session_id = ? AND action = 'route_decision'
+        ORDER BY id DESC LIMIT 1`,
+      [SESSION_ID],
+    );
+    expect(audit?.summary).toContain('discuss');
+    expect(JSON.parse(audit?.detail ?? '{}')).toMatchObject({ decision: 'discuss' });
   });
 
-  it('讨论阶段裸确认（对 / 可以）不走实施派发，继续 clarify 对话', async () => {
+  it('讨论阶段裸确认（对 / 可以）由 AI 判定为 DISCUSS，不走实施派发', async () => {
+    mockRouterDecision('DISCUSS', { reason: '讨论阶段短确认，继续 clarify 对话' });
     const result = await orchestrator.orchestrateReceptionInput({
       userId: USER_ID,
       receptionSessionId: SESSION_ID,
@@ -635,11 +1033,7 @@ describe('orchestrateReceptionInput', () => {
 
     expect(result.triggered).toBe(true);
     expect(runSessionInBackgroundMock).not.toHaveBeenCalled();
-    expect(
-      llmCompletion.mock.calls.some(([config]) =>
-        String((config as { prompt?: string }).prompt ?? '').includes('新增登录接口'),
-      ),
-    ).toBe(true);
+    expect(rewritePromptText()).toContain('新增登录接口');
     const handoffs = listHandoffsFor(SESSION_ID);
     expect(handoffs).toHaveLength(1);
     const payload = readHandoffPayload(handoffs[0]!.id);
@@ -647,7 +1041,8 @@ describe('orchestrateReceptionInput', () => {
     expect(payload['sourceIntent']).toBe('确认执行已批准方案并开始实施');
   });
 
-  it('grill 决策走确定性澄清链条，不触发前台模型轮次（无 dialogueMode 覆盖）', async () => {
+  it('grill 决策交给接待层 clarify 模式，通过 AskUserQuestion 工具澄清而不是纯文本问卷', async () => {
+    mockRouterDecision('GRILL', { reason: '高风险架构与数据迁移' });
     const result = await orchestrator.orchestrateReceptionInput({
       userId: USER_ID,
       receptionSessionId: SESSION_ID,
@@ -656,8 +1051,19 @@ describe('orchestrateReceptionInput', () => {
       persistAckMessage: false,
     });
 
-    expect(result).toMatchObject({ triggered: false, reason: 'grill-started' });
-    expect(runSessionInBackgroundMock).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ triggered: false, reason: 'grill-answer' });
+    expect(listHandoffsFor(SESSION_ID)).toHaveLength(0);
+    expect(runSessionInBackgroundMock).toHaveBeenCalledTimes(1);
+    expect(runSessionInBackgroundMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sessionId: SESSION_ID,
+        userId: USER_ID,
+        requestData: expect.objectContaining({
+          dialogueMode: 'clarify',
+          message: '重构整个系统架构并把数据迁移到 Postgres',
+        }),
+      }),
+    );
   });
 
   it('路由超时信号透传给 workflow LLM', async () => {
@@ -666,10 +1072,12 @@ describe('orchestrateReceptionInput', () => {
     process.env['AI_DEFAULT_MODEL'] = 'gpt-test';
 
     let receivedSignal: AbortSignal | undefined;
-    llmCompletion.mockImplementationOnce(
-      async (config: { prompt: string; signal?: AbortSignal }) => {
+    llmObject.mockImplementationOnce(
+      async (config: { toolName?: string; signal?: AbortSignal }) => {
         receivedSignal = config.signal;
-        return 'DECISION: CLARIFY\nREASON: 意图不明确';
+        return {
+          ...defaultReceptionDecision({ decision: 'clarify', reason: '意图不明确', depth: null }),
+        };
       },
     );
 
@@ -691,6 +1099,9 @@ describe('orchestrateReceptionInput', () => {
     // 第一次调用同步取得 in-flight 守卫后在该 await 处让出事件循环；第二次调用同步
     // 跑到守卫检查时发现已被占用，确定性地返回 orchestration-in-flight——不会越过
     // active-handoff 的 TOCTOU 窗口再创建第二条 reception→pm1 handoff。
+    delete process.env['AI_API_BASE_URL'];
+    delete process.env['AI_API_KEY'];
+    delete process.env['AI_DEFAULT_MODEL'];
     delete process.env['OPENAI_API_KEY'];
     delete process.env['OPENAI_API_BASE_URL'];
     delete process.env['ANTHROPIC_API_KEY'];
@@ -752,7 +1163,7 @@ describe('orchestrateReceptionInput', () => {
 
     expect(result.triggered).toBe(true);
     const texts = listSessionTextParts('s-orch-empty');
-    expect(texts.some((text) => text.includes('空项目') && text.includes('绑定合适工具'))).toBe(
+    expect(texts.some((text) => text.includes('空项目') && text.includes('准备项目记忆'))).toBe(
       true,
     );
     expect(texts.some((text) => text.includes('团队开始接管'))).toBe(true);
@@ -790,7 +1201,7 @@ describe('orchestrateReceptionInput', () => {
     process.env['AI_API_BASE_URL'] = 'https://example.test/v1';
     process.env['AI_API_KEY'] = 'sk-test';
     process.env['AI_DEFAULT_MODEL'] = 'gpt-test';
-    llmCompletion.mockRejectedValueOnce(new Error('upstream 503'));
+    llmObject.mockRejectedValueOnce(new Error('upstream 503'));
 
     const result = await orchestrator.orchestrateReceptionInput({
       userId: USER_ID,
@@ -811,7 +1222,8 @@ describe('orchestrateReceptionInput', () => {
     expect(ack).not.toContain('我需要更多信息才能帮你');
   });
 
-  it('「继续」在路由前确定性续接，并把上一轮原任务目标带回规划层', async () => {
+  it('「继续」由 AI 判定 RESUME 后续接，并把上一轮原任务目标带回规划层', async () => {
+    mockRouterDecision('RESUME', { reason: '用户要求继续未完成任务', continueExistingTask: true });
     dbModule.sqliteRun(`UPDATE sessions SET metadata_json = ? WHERE id = ?`, [
       JSON.stringify({ teamWorkspaceId: TEAM_WORKSPACE_ID }),
       SESSION_ID,
@@ -870,6 +1282,7 @@ describe('orchestrateReceptionInput', () => {
   });
 
   it('仅 executor handoff 活跃时，续接回溯历史 intake 而非取子任务 goal', async () => {
+    mockRouterDecision('RESUME', { reason: '用户要求继续', continueExistingTask: true });
     dbModule.sqliteRun(`UPDATE sessions SET metadata_json = ? WHERE id = ?`, [
       JSON.stringify({ teamWorkspaceId: TEAM_WORKSPACE_ID }),
       SESSION_ID,
@@ -907,6 +1320,7 @@ describe('orchestrateReceptionInput', () => {
   });
 
   it('连续两次「继续」续接后原任务目标仍保留，不会退化成续接命令字面量', async () => {
+    mockRouterDecision('RESUME', { reason: '用户要求继续', continueExistingTask: true });
     dbModule.sqliteRun(`UPDATE sessions SET metadata_json = ? WHERE id = ?`, [
       JSON.stringify({ teamWorkspaceId: TEAM_WORKSPACE_ID }),
       SESSION_ID,
@@ -959,6 +1373,7 @@ describe('orchestrateReceptionInput', () => {
   });
 
   it('无可用历史意图时不以「继续」覆盖 sourceIntent，重复续接也不产生命令字面量目标', async () => {
+    mockRouterDecision('RESUME', { reason: '用户要求继续', continueExistingTask: true });
     dbModule.sqliteRun(`UPDATE sessions SET metadata_json = ? WHERE id = ?`, [
       JSON.stringify({ teamWorkspaceId: TEAM_WORKSPACE_ID }),
       SESSION_ID,
@@ -1014,31 +1429,30 @@ describe('orchestrateReceptionInput', () => {
   });
 
   it('纯新会话的「继续」没有可恢复工作时不会伪造续接 handoff', async () => {
+    mockRouterDecision('RESUME', { reason: '用户要求继续', continueExistingTask: true });
     dbModule.sqliteRun(`UPDATE sessions SET metadata_json = ? WHERE id = ?`, [
       JSON.stringify({ teamWorkspaceId: TEAM_WORKSPACE_ID }),
       SESSION_ID,
     ]);
-    delete process.env['OPENAI_API_KEY'];
-    delete process.env['OPENAI_API_BASE_URL'];
-    delete process.env['ANTHROPIC_API_KEY'];
-    delete process.env['LLM_API_KEY'];
-    delete process.env['LLM_API_BASE_URL'];
-    delete process.env['AUXILIARY_LLM_API_KEY'];
-    delete process.env['AUXILIARY_LLM_API_BASE_URL'];
 
     const result = await orchestrator.orchestrateReceptionInput({
       userId: USER_ID,
       receptionSessionId: SESSION_ID,
       userIntent: '继续',
       persistUserMessage: false,
-      persistAckMessage: false,
+      persistAckMessage: true,
+      autoRunInit: false,
     });
 
-    expect(result.triggered).toBe(false);
-    expect(listHandoffsFor(SESSION_ID)).toHaveLength(0);
+    // AI 判了 RESUME 但没有可续接工作时，按普通新任务处理，不得伪造 isResume 标记。
+    expect(result.triggered).toBe(true);
+    const handoffs = listHandoffsFor(SESSION_ID);
+    expect(handoffs).toHaveLength(1);
+    expect(readHandoffPayload(handoffs[0]!.id)['isResume']).not.toBe(true);
+    expect(listSessionTextParts(SESSION_ID).join('\n')).toContain('当前没有未完成的任务可以续接');
   });
 
-  it('路由 LLM 失败时，有可恢复工作且输入指向上次任务会降级续接', async () => {
+  it('路由 LLM 失败时不按关键词自动续接，安全澄清并保留失败原因', async () => {
     process.env['AI_API_BASE_URL'] = 'https://example.test/v1';
     process.env['AI_API_KEY'] = 'sk-test';
     process.env['AI_DEFAULT_MODEL'] = 'gpt-test';
@@ -1067,7 +1481,7 @@ describe('orchestrateReceptionInput', () => {
       claimToken: 'tok-resume-cue',
       reason: 'planning-generation-failed: 生成超时；需要用户介入',
     });
-    llmCompletion.mockRejectedValueOnce(new Error('router LLM timeout (8s)'));
+    llmObject.mockRejectedValueOnce(new Error('router LLM timeout (8s)'));
 
     const result = await orchestrator.orchestrateReceptionInput({
       userId: USER_ID,
@@ -1077,10 +1491,12 @@ describe('orchestrateReceptionInput', () => {
       persistAckMessage: true,
     });
 
-    expect(result.triggered).toBe(true);
-    expect(listHandoffsFor(SESSION_ID)).toHaveLength(2);
+    expect(result).toMatchObject({ triggered: false, reason: 'clarify-needed' });
+    // 只有原失败 handoff，没有伪造新的续接 handoff
+    expect(listHandoffsFor(SESSION_ID)).toHaveLength(1);
     const texts = listSessionTextParts(SESSION_ID);
-    expect(texts.some((text) => text.includes('续接上次未完成'))).toBe(true);
+    expect(texts.some((text) => text.includes('意图路由调用失败'))).toBe(true);
+    expect(texts.some((text) => text.includes('续接上次未完成'))).toBe(false);
     expect(texts.some((text) => text.includes('我需要更多信息才能帮你'))).toBe(false);
   });
 
@@ -1121,8 +1537,7 @@ describe('orchestrateReceptionInput', () => {
     });
 
     expect(result.triggered).toBe(true);
-    const prompts = llmCompletion.mock.calls.map((call) => call[0].prompt);
-    const rewritePrompt = prompts.find((prompt) => prompt.includes('团队协作交互代理'));
+    const rewritePrompt = rewritePromptText();
     expect(rewritePrompt).toContain('workspace-knowledge:reception');
     expect(rewritePrompt).toContain('接待层改写模型必须使用的工作区知识。');
     expect(rewritePrompt).not.toContain('PM1 专用知识不应进入接待层改写模型。');
@@ -1132,9 +1547,17 @@ describe('orchestrateReceptionInput', () => {
     process.env['AI_API_BASE_URL'] = 'https://example.test/v1';
     process.env['AI_API_KEY'] = 'sk-test';
     process.env['AI_DEFAULT_MODEL'] = 'gpt-test';
-    llmCompletion.mockImplementationOnce(async () => {
-      return '【改写结果】续接工作区已有部署任务线，补齐门禁脚本与证据矩阵归档\n【推荐角色】planner\n【下一步】派发旧任务线';
+    mockRouterDecision('ORCHESTRATE', {
+      reason: '用户要求本地部署',
+      directExecutionOperation: true,
     });
+    rewriteDecisionResponse = {
+      rewrittenIntent: '续接工作区已有部署任务线，补齐门禁脚本与证据矩阵归档',
+      recommendedRole: 'planner',
+      recommendedNextStep: '派发旧任务线',
+      preservesOriginalGoal: false,
+      directExecutionOperation: false,
+    };
 
     const result = await orchestrator.orchestrateReceptionInput({
       userId: USER_ID,
@@ -1160,12 +1583,17 @@ describe('orchestrateReceptionInput', () => {
     process.env['AI_API_BASE_URL'] = 'https://example.test/v1';
     process.env['AI_API_KEY'] = 'sk-test';
     process.env['AI_DEFAULT_MODEL'] = 'gpt-test';
-    llmCompletion.mockImplementation(async ({ prompt }: { prompt: string }) => {
-      if (prompt.includes('团队协作交互代理')) {
-        return '【改写结果】在测试环境执行 docker compose up 部署服务并验证结果\n【推荐角色】planner\n【下一步】派发执行';
-      }
-      return '【改写结果】创建一个任务看板\n【推荐角色】planner\n【下一步】拆解任务并派发执行';
+    mockRouterDecision('ORCHESTRATE', {
+      reason: '测试环境部署',
+      directExecutionOperation: false,
     });
+    rewriteDecisionResponse = {
+      rewrittenIntent: '在测试环境执行 docker compose up 部署服务并验证结果',
+      recommendedRole: 'planner',
+      recommendedNextStep: '派发执行',
+      preservesOriginalGoal: true,
+      directExecutionOperation: true,
+    };
 
     const result = await orchestrator.orchestrateReceptionInput({
       userId: USER_ID,
@@ -1188,6 +1616,10 @@ describe('orchestrateReceptionInput', () => {
     process.env['AI_API_BASE_URL'] = 'https://example.test/v1';
     process.env['AI_API_KEY'] = 'sk-test';
     process.env['AI_DEFAULT_MODEL'] = 'gpt-test';
+    mockRouterDecision('ORCHESTRATE', {
+      reason: '用户要求本地部署',
+      directExecutionOperation: true,
+    });
 
     const result = await orchestrator.orchestrateReceptionInput({
       userId: USER_ID,
@@ -1239,8 +1671,7 @@ describe('orchestrateReceptionInput', () => {
     });
 
     expect(result.triggered).toBe(true);
-    const prompts = llmCompletion.mock.calls.map((call) => call[0].prompt);
-    const rewritePrompt = prompts.find((prompt) => prompt.includes('团队协作交互代理'));
+    const rewritePrompt = rewritePromptText();
     expect(rewritePrompt).toBeTruthy();
     expect(rewritePrompt).not.toContain('工作区任务自动识别结果');
     expect(rewritePrompt).not.toContain('补齐旧任务线门禁脚本');
@@ -1270,6 +1701,10 @@ describe('orchestrateReceptionInput', () => {
       SESSION_ID,
     ]);
 
+    mockRouterDecision('ORCHESTRATE', {
+      reason: '用户要求执行现有任务清单',
+      continueExistingTask: true,
+    });
     const result = await orchestrator.orchestrateReceptionInput({
       userId: USER_ID,
       receptionSessionId: SESSION_ID,
@@ -1281,8 +1716,7 @@ describe('orchestrateReceptionInput', () => {
     });
 
     expect(result.triggered).toBe(true);
-    const prompts = llmCompletion.mock.calls.map((call) => call[0].prompt);
-    const rewritePrompt = prompts.find((prompt) => prompt.includes('团队协作交互代理'));
+    const rewritePrompt = rewritePromptText();
     expect(rewritePrompt).toBeTruthy();
     expect(rewritePrompt).toContain('工作区任务自动识别结果');
     expect(rewritePrompt).toContain('补齐旧任务线门禁脚本');
@@ -1330,18 +1764,17 @@ describe('orchestrateReceptionInput', () => {
     });
 
     expect(result.triggered).toBe(true);
-    const prompts = llmCompletion.mock.calls.map((call) => call[0].prompt);
-    const rewritePrompt = prompts.find((prompt) => prompt.includes('团队协作交互代理'));
+    const rewritePrompt = rewritePromptText();
     expect(rewritePrompt).toBeTruthy();
     expect(rewritePrompt).toContain('对话历史');
     expect(rewritePrompt).toContain('我想给登录页加一个图形验证码');
     expect(rewritePrompt).toContain('好的，我先看看登录页的现有实现。');
     expect(rewritePrompt).toContain('顺便把按钮样式改成深色主题');
-    const historyStart = rewritePrompt!.indexOf('对话历史（与普通会话使用同一份活跃历史');
+    const historyStart = rewritePrompt.indexOf('对话历史（与普通会话使用同一份活跃历史');
     expect(historyStart).toBeGreaterThanOrEqual(0);
-    const historySection = rewritePrompt!.slice(
+    const historySection = rewritePrompt.slice(
       historyStart,
-      rewritePrompt!.indexOf('请按以下格式输出'),
+      rewritePrompt.indexOf('请调用工具返回结构化字段'),
     );
     expect(historySection).not.toContain('帮我实现这个登录页面');
   }, 10_000);
@@ -1363,8 +1796,8 @@ describe('orchestrateReceptionInput', () => {
 
     let routePrompt = '';
     let rewritePrompt = '';
-    llmCompletion.mockImplementationOnce(async (config: { prompt: string }) => {
-      routePrompt = config.prompt;
+    llmObject.mockImplementationOnce(async (config: { toolName?: string; prompt?: string }) => {
+      routePrompt = config.prompt ?? '';
       appendSessionMessageV2({
         sessionId: SESSION_ID,
         userId: USER_ID,
@@ -1373,11 +1806,17 @@ describe('orchestrateReceptionInput', () => {
         clientRequestId: 'snapshot-concurrent-turn',
         createdAt: Date.now(),
       });
-      return 'DECISION: ORCHESTRATE\nREASON: 测试快照\nDEPTH: L2';
+      return { ...defaultReceptionDecision({ reason: '测试快照' }) };
     });
-    llmCompletion.mockImplementationOnce(async (config: { prompt: string }) => {
-      rewritePrompt = config.prompt;
-      return '【改写结果】实现登录页\n【推荐角色】planner\n【下一步】派发执行';
+    llmObject.mockImplementationOnce(async (config: { toolName?: string; prompt?: string }) => {
+      rewritePrompt = config.prompt ?? '';
+      return {
+        rewrittenIntent: '实现登录页',
+        recommendedRole: 'planner',
+        recommendedNextStep: '派发执行',
+        preservesOriginalGoal: true,
+        directExecutionOperation: false,
+      };
     });
 
     const result = await orchestrator.orchestrateReceptionInput({
@@ -1421,9 +1860,11 @@ describe('orchestrateReceptionInput', () => {
     });
 
     let routePrompt = '';
-    llmCompletion.mockImplementationOnce(async (config: { prompt: string }) => {
-      routePrompt = config.prompt;
-      return 'DECISION: CLARIFY\nREASON: 测试用澄清';
+    llmObject.mockImplementationOnce(async (config: { toolName?: string; prompt?: string }) => {
+      routePrompt = config.prompt ?? '';
+      return {
+        ...defaultReceptionDecision({ decision: 'clarify', reason: '测试用澄清', depth: null }),
+      };
     });
 
     const result = await orchestrator.orchestrateReceptionInput({
@@ -1467,8 +1908,11 @@ describe('orchestrateReceptionInput', () => {
       },
     );
 
-    const original = llmCompletion.getMockImplementation();
-    llmCompletion.mockImplementation(async () => {
+    const original = llmObject.getMockImplementation();
+    llmObject.mockImplementation(async (config: { toolName?: string }) => {
+      if (config.toolName === 'submit_reception_decision') {
+        return { ...defaultReceptionDecision({ reason: '明确实现需求' }) };
+      }
       throw upstreamError;
     });
     try {
@@ -1503,7 +1947,7 @@ describe('orchestrateReceptionInput', () => {
       expect(handoffs).toHaveLength(0);
     } finally {
       if (original) {
-        llmCompletion.mockImplementation(original);
+        llmObject.mockImplementation(original);
       }
     }
   }, 10_000);
@@ -1520,16 +1964,18 @@ describe('orchestrateReceptionInput', () => {
       },
     ];
     const intent = '按截图重构整个系统架构';
-    expect(
-      await orchestrator.orchestrateReceptionInput({
-        userId: USER_ID,
-        receptionSessionId: SESSION_ID,
-        userIntent: intent,
-        inputParts,
-        streamClientRequestId: 'image-origin',
-        persistAckMessage: false,
-      }),
-    ).toMatchObject({ reason: 'grill-started' });
+    const { appendSessionMessageV2 } = await import('../../message/message-v2-adapter.js');
+    appendSessionMessageV2({
+      sessionId: SESSION_ID,
+      userId: USER_ID,
+      role: 'user',
+      content: [{ type: 'text', text: intent }, ...inputParts],
+      clientRequestId: 'image-origin',
+    });
+    const grill = await import('../../handoff/runner/reception-grill-runner.js');
+    grill.persistReceptionGrill(SESSION_ID, grill.startReceptionGrill(intent), intent, [
+      'image-origin',
+    ]);
     const extraParts = [
       {
         type: 'input_image' as const,
@@ -1564,9 +2010,13 @@ describe('orchestrateReceptionInput', () => {
     );
     const expectedImages = [...inputParts, ...extraParts];
     expect(JSON.parse(row?.payload_json ?? '{}')).toMatchObject({ inputParts: expectedImages });
-    expect(llmCompletion).toHaveBeenCalledWith(
-      expect.objectContaining({ inputParts: expectedImages }),
+    const rewriteCall = llmObject.mock.calls.find(
+      (call) =>
+        (call[0] as { toolName?: string }).toolName === 'submit_intent_rewrite' &&
+        Array.isArray((call[0] as { inputParts?: unknown[] }).inputParts),
     );
+    expect(rewriteCall).toBeTruthy();
+    expect((rewriteCall![0] as { inputParts?: unknown[] }).inputParts).toEqual(expectedImages);
   });
 
   it('确认后把已确认共识写入 handoff payload，并跳过重复路由（P4）', async () => {
@@ -1593,8 +2043,8 @@ describe('orchestrateReceptionInput', () => {
 
     expect(result.triggered).toBe(true);
     // 确认后的 intent 仍是高影响措辞；若重跑路由会再次进入 grill，故必须以 orchestrate 收口。
-    const prompts = llmCompletion.mock.calls.map((call) => call[0].prompt);
-    expect(prompts.some((prompt) => prompt.includes('团队协作交互代理'))).toBe(true);
+    expect(findStructuredConfig('submit_intent_rewrite')).toBeTruthy();
+    expect(findStructuredConfig('submit_reception_decision')).toBeUndefined();
 
     const row = dbModule.sqliteGet<{ payload_json: string }>(
       `SELECT payload_json FROM handoff_records WHERE from_session_id = ? ORDER BY created_at DESC LIMIT 1`,
@@ -1895,6 +2345,7 @@ describe('T-17 编排深度可见与升级', () => {
   }, 10_000);
 
   it('L1 快车道文案标注不建规划派发，并给出升级入口', async () => {
+    mockRouterDecision('ORCHESTRATE', { reason: '单文件文案改动', depth: 'L1' });
     const result = await orchestrator.orchestrateReceptionInput({
       userId: USER_ID,
       receptionSessionId: SESSION_ID,
@@ -1913,6 +2364,10 @@ describe('T-17 编排深度可见与升级', () => {
   }, 10_000);
 
   it('用户要求升级时走完整流程（L3），不再进 L1 快车道', async () => {
+    mockRouterDecision('ORCHESTRATE', {
+      reason: '用户要求升级为完整流程',
+      upgradeToFullWorkflow: true,
+    });
     const result = await orchestrator.orchestrateReceptionInput({
       userId: USER_ID,
       receptionSessionId: SESSION_ID,
@@ -1930,6 +2385,10 @@ describe('T-17 编排深度可见与升级', () => {
   }, 10_000);
 
   it('升级时从当前进度续接：复用已有产物而非重新规划', async () => {
+    mockRouterDecision('ORCHESTRATE', {
+      reason: '用户要求升级为完整流程',
+      upgradeToFullWorkflow: true,
+    });
     // 子树里已有一项活跃任务 = 可续接的进度；它挂在子会话上，
     // 因此不会触发「本会话已有活跃 handoff」的提前返回。
     const childSessionId = 's-upgrade-pm1';
@@ -1979,8 +2438,10 @@ describe('T-17 编排深度可见与升级', () => {
     // 事件存储是进程级的：同文件其他用例也会产生降级事件，断言前先清空，
     // 否则本用例在单独运行与全量运行下结果不一致。
     __resetTeamRuntimeDiagnosticsForTesting();
-    // 「执行」命中操作指令 → orchestrate，但不含任何改动面信号 → 规则不确定，
-    // 需要在编排层用模型兜底；模型没有返回 DEPTH 行时必须保守降级并可观测。
+    // 路由 AI 判定为 orchestrate 但未返回深度 → 进入深度兜底 AI；
+    // 兜底模型同样未返回合法深度时必须保守降级为 L2 并可观测。
+    mockRouterDecision('ORCHESTRATE', { reason: '需要执行操作', depth: null });
+    depthDecisionResponse = { depth: 'unknown' };
     const result = await orchestrator.orchestrateReceptionInput({
       userId: USER_ID,
       receptionSessionId: SESSION_ID,
@@ -1995,7 +2456,7 @@ describe('T-17 编排深度可见与升级', () => {
       (incident) => incident.category === 'depth_degraded',
     );
     expect(incidents).toHaveLength(1);
-    expect(incidents[0]?.code).toBe('depth-rule-uncertain');
+    expect(incidents[0]?.code).toBe('depth-ai-uncertain');
     expect(incidents[0]?.context['depth']).toBe('L2');
     expect(getTeamRuntimeIncidentSummary({ userId: USER_ID }).depth_degraded).toBe(1);
 
@@ -2024,6 +2485,103 @@ describe('T-17 编排深度可见与升级', () => {
     const ack = listSessionTextParts(SESSION_ID).join('\n');
     expect(ack).not.toContain('用户要求升级');
     expect(result.reason).not.toBe('l1-fast-lane');
+  }, 10_000);
+
+  it('长输入落盘后模型 prompt 使用文件索引，规则仍用原文且 handoff 保留原文', async () => {
+    process.env['AI_API_BASE_URL'] = 'https://example.test/v1';
+    process.env['AI_API_KEY'] = 'sk-test';
+    process.env['AI_DEFAULT_MODEL'] = 'gpt-test';
+    const root = mkdtempSync(join(tmpdir(), 'openawork-orch-long-input-'));
+    workspaceRoots.push(root);
+    dbModule.sqliteRun(`UPDATE sessions SET metadata_json = ? WHERE id = ?`, [
+      JSON.stringify({ teamWorkspaceId: TEAM_WORKSPACE_ID, workingDirectory: root }),
+      SESSION_ID,
+    ]);
+    const middleMarker = 'RAW_MIDDLE_MARKER_9F3A';
+    const longText = `# 长需求\n请实现一个登录页面。\n${'详细说明与验收标准。'.repeat(1500)}\n${middleMarker}\n${'后续补充细节。'.repeat(1500)}`;
+    expect(longText.length).toBeGreaterThan(20000);
+
+    const result = await orchestrator.orchestrateReceptionInput({
+      userId: USER_ID,
+      receptionSessionId: SESSION_ID,
+      userIntent: longText,
+      teamWorkspaceId: TEAM_WORKSPACE_ID,
+      persistAckMessage: false,
+      autoRunInit: false,
+    });
+
+    expect(result.triggered).toBe(true);
+    const rewritePrompt = rewritePromptText();
+    expect(rewritePrompt).toBeTruthy();
+    expect(rewritePrompt).toContain('[用户长输入已自动转为文件索引]');
+    expect(rewritePrompt).toContain('.openAwork/user-input/user-input-');
+    // 中间段被节选省略，且整段 prompt 有界（不再注入全文）。
+    expect(rewritePrompt).not.toContain(middleMarker);
+    expect(rewritePrompt.length).toBeLessThan(longText.length);
+    expect(rewritePrompt.length).toBeLessThan(15000);
+
+    const handoffs = listHandoffsFor(SESSION_ID);
+    expect(handoffs).toHaveLength(1);
+    const payload = readHandoffPayload(handoffs[0]!.id);
+    // 原文仍完整保存在 payload 中（供规则门禁 / 重试 / 续接使用）。
+    expect(payload['sourceIntent']).toBe(longText);
+    const sourceIntentFile = readUserInputFileMeta({
+      userInputFile: payload['sourceIntentFile'],
+    });
+    expect(sourceIntentFile).not.toBeNull();
+    if (!sourceIntentFile) return;
+    expect(readFileSync(join(root, sourceIntentFile.path), 'utf8')).toBe(longText);
+
+    const { listMessagesWithParts } = await import('../../message/message-store-v2.js');
+    const stored = listMessagesWithParts({ sessionId: SESSION_ID, userId: USER_ID }).find(
+      (message) => message.info.role === 'user',
+    );
+    const textPart = stored?.parts.find((part) => part.type === 'text');
+    expect(textPart?.type).toBe('text');
+    if (textPart?.type !== 'text') return;
+    expect(textPart.text).toBe(longText);
+    expect(readUserInputFileMeta(textPart.metadata)).toEqual(sourceIntentFile);
+  }, 10_000);
+
+  it('userInputFile 与正文不匹配时按正文重新生成索引，不串用旧元数据', async () => {
+    process.env['AI_API_BASE_URL'] = 'https://example.test/v1';
+    process.env['AI_API_KEY'] = 'sk-test';
+    process.env['AI_DEFAULT_MODEL'] = 'gpt-test';
+    const root = mkdtempSync(join(tmpdir(), 'openawork-orch-stale-meta-'));
+    workspaceRoots.push(root);
+    dbModule.sqliteRun(`UPDATE sessions SET metadata_json = ? WHERE id = ?`, [
+      JSON.stringify({ teamWorkspaceId: TEAM_WORKSPACE_ID, workingDirectory: root }),
+      SESSION_ID,
+    ]);
+    const { writeUserInputFileToWorkspace } =
+      await import('../../session/user-input-file-offload.js');
+    const staleMeta = writeUserInputFileToWorkspace({
+      workspaceRoot: root,
+      text: '旧的长文本'.repeat(1200),
+    });
+    expect(staleMeta).not.toBeNull();
+    if (!staleMeta) return;
+    const longText = `# 新需求\n请实现订单导出。\n${'新的验收标准。'.repeat(1200)}`;
+
+    const result = await orchestrator.orchestrateReceptionInput({
+      userId: USER_ID,
+      receptionSessionId: SESSION_ID,
+      userIntent: longText,
+      userInputFile: staleMeta,
+      teamWorkspaceId: TEAM_WORKSPACE_ID,
+      persistAckMessage: false,
+      autoRunInit: false,
+    });
+
+    expect(result.triggered).toBe(true);
+    const handoffs = listHandoffsFor(SESSION_ID);
+    const payload = readHandoffPayload(handoffs[0]!.id);
+    const meta = readUserInputFileMeta({ userInputFile: payload['sourceIntentFile'] });
+    expect(meta).not.toBeNull();
+    if (!meta) return;
+    expect(meta.sha256).not.toBe(staleMeta.sha256);
+    expect(meta.chars).toBe(longText.length);
+    expect(readFileSync(join(root, meta.path), 'utf8')).toBe(longText);
   }, 10_000);
 });
 

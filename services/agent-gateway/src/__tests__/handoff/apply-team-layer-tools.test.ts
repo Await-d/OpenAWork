@@ -70,7 +70,7 @@ describe('applyTeamLayerToolGate', () => {
     expect(names).toContain('mark_failed');
   });
 
-  it('executor 必备工具（read/write/bash）保留，越层与直接问用户工具被过滤', async () => {
+  it('已注入的工具不再按 Team 层级或成员 toolset 二次裁剪', async () => {
     const tools = [
       tool('read'),
       tool('write'),
@@ -87,8 +87,8 @@ describe('applyTeamLayerToolGate', () => {
     expect(names).toContain('read');
     expect(names).toContain('write');
     expect(names).toContain('bash');
-    expect(names).not.toContain('AskUserQuestion');
-    expect(names).not.toContain('some_random');
+    expect(names).toContain('AskUserQuestion');
+    expect(names).toContain('some_random');
   });
 
   it('MCP 扁平工具直通（不被层类别表拦截）', async () => {
@@ -137,7 +137,6 @@ describe('applyTeamLayerToolGate', () => {
     expect(names).toContain('reply_direct');
     expect(names).toContain('route_to_orchestrate');
     expect(names).toContain('request_user_input');
-    expect(names).not.toContain('AskUserQuestion');
   });
 
   it('reception 保留澄清提问与方案审批工具（讨论 → 批准 → 自动实施）', async () => {
@@ -157,10 +156,10 @@ describe('applyTeamLayerToolGate', () => {
     expect(names).toContain('AskUserQuestion');
     expect(names).toContain('EnterPlanMode');
     expect(names).toContain('ExitPlanMode');
-    expect(names).not.toContain('executor');
+    expect(names).toContain('executor');
   });
 
-  it('后台执行层不保留针对用户的提问 / 方案审批工具', async () => {
+  it('所有预先注入的交互和方案工具都不被 Team 层门控删除', async () => {
     for (const roleLayer of ['pm1', 'pm2', 'executor', 'reviewer'] as const) {
       const out = await applyTeamLayerToolGate({
         roleLayer,
@@ -173,13 +172,13 @@ describe('applyTeamLayerToolGate', () => {
         ],
       });
       const names = out.map((t) => t.function.name);
-      expect(names).not.toContain('AskUserQuestion');
-      expect(names).not.toContain('EnterPlanMode');
-      expect(names).not.toContain('ExitPlanMode');
+      expect(names).toContain('AskUserQuestion');
+      expect(names).toContain('EnterPlanMode');
+      expect(names).toContain('ExitPlanMode');
     }
   });
 
-  it('reception 只读工具契约不暴露写入、shell 或任务委派工具', async () => {
+  it('reception 不会按层能力类别删除上游已注入工具', async () => {
     const out = await applyTeamLayerToolGate({
       roleLayer: 'reception',
       metadataJson: META,
@@ -197,9 +196,9 @@ describe('applyTeamLayerToolGate', () => {
     expect(names).toContain('read');
     expect(names).toContain('websearch');
     expect(names).toContain('webfetch');
-    expect(names).not.toContain('write');
-    expect(names).not.toContain('bash');
-    expect(names).not.toContain('task');
+    expect(names).toContain('write');
+    expect(names).toContain('bash');
+    expect(names).toContain('task');
   });
 });
 

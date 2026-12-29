@@ -148,9 +148,12 @@ import {
   listRequestFileDiffs,
   listRequestFileDiffsWithText,
   listSessionFileDiffs,
-  listSessionFileDiffsWithText,
   persistSessionFileDiffs,
 } from '../session/session-file-diff-store.js';
+import {
+  loadSessionFileChangesForTree,
+  resolveFileChangeActionSession,
+} from '../session/session-file-changes-tree.js';
 import { listReviewDecisions } from '../session/session-file-review-decision-store.js';
 import {
   compareSessionSnapshots,
@@ -2747,14 +2750,12 @@ export async function sessionsRoutes(app: FastifyInstance): Promise<void> {
         throw ApiError.notFound('目标会话不存在。');
       }
 
-      const fileDiffs = query.includeText
-        ? await listSessionFileDiffsWithText({ sessionId, userId: user.sub })
-        : listSessionFileDiffs({ sessionId, userId: user.sub });
-      const fileChanges = buildSessionFileChangesProjection({
-        fileDiffs,
-        snapshots: listSessionSnapshots({ sessionId, userId: user.sub }),
+      const { fileChanges, reviewDecisions } = await loadSessionFileChangesForTree({
+        includeDescendants: query.includeDescendants,
+        includeText: query.includeText,
+        rootSessionId: sessionId,
+        userId: user.sub,
       });
-      const reviewDecisions = listReviewDecisions({ sessionId, userId: user.sub });
       const reviewIndex = buildReviewDecisionIndex(reviewDecisions);
       step.succeed(undefined, {
         diffCount: fileChanges.summary.totalFileDiffs,
@@ -2855,10 +2856,17 @@ export async function sessionsRoutes(app: FastifyInstance): Promise<void> {
         throw ApiError.notFound('目标会话不存在。');
       }
 
-      const outcome = await applySessionFileReviewDecision({
-        body,
+      const target = resolveFileChangeActionSession({
         session,
         sessionId,
+        sourceSessionId: body.sourceSessionId,
+        userId: user.sub,
+      });
+      const outcome = await applySessionFileReviewDecision({
+        body,
+        eventSessionId: sessionId,
+        session: target.session,
+        sessionId: target.sessionId,
         step,
         userId: user.sub,
       });
@@ -2905,10 +2913,17 @@ export async function sessionsRoutes(app: FastifyInstance): Promise<void> {
         throw ApiError.notFound('目标会话不存在。');
       }
 
-      const outcome = await applySessionFileContentRevert({
-        body,
+      const target = resolveFileChangeActionSession({
         session,
         sessionId,
+        sourceSessionId: body.sourceSessionId,
+        userId: user.sub,
+      });
+      const outcome = await applySessionFileContentRevert({
+        body,
+        eventSessionId: sessionId,
+        session: target.session,
+        sessionId: target.sessionId,
         step,
         userId: user.sub,
       });

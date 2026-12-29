@@ -501,9 +501,9 @@ async function readLocalFileEtag(path: string): Promise<string | undefined> {
  * - `.gitignore` 表达的是「不进版本库」，不是「用户不该看见」。拿它当树的
  *   可见性判据，会让 `dist/` / `temp/` / `deploy/` / `.builds/` 这类目录凭空消失，
  *   而界面上没有任何提示说明它们为什么不见了（用户只会当成缺陷）。
- * - 内置敏感模式（`.env` / `*.pem` / `*.db`…）与 `.agentignore` 是**访问控制**：
- *   它们要拦的是「读内容 / 写内容」，不是「列出目录项」。文件名本身不构成泄露，
- *   而「树里看得见、点开被拒」才是可解释的行为。
+ * - 内置敏感模式（`.env` / `*.pem` / `*.db`…）是**读取硬拒绝**；`.agentignore` 等
+ *   排除策略只约束写入，不阻止读取 / 展示 / 检索：文件名本身不构成泄露，而
+ *   「树里看得见、点开被拒」才是可解释的行为。
  *
  * 逐层展开的成本由 `depth` 与 `MAX_ENTRIES` 兜住：单次响应最多 500 个节点，
  * 所以放开可见性不会把一次请求变成全量遍历。
@@ -691,7 +691,9 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
       pathStep.succeed();
       if (!checkUserWorkspaceAccess(request, reply, safePath)) return;
       await ensureIgnoreRulesLoadedForPath(safePath);
-      if (defaultIgnoreManager.shouldProtect(safePath)) {
+      // 路径校验服务于读取 / 展示：只保留内置敏感模式，`.agentignore` 等排除策略
+      // 不阻止校验与展示。
+      if (defaultIgnoreManager.shouldProtectForRead(safePath)) {
         step.fail('ignored path');
         return reply.status(403).send({
           valid: false,
@@ -788,8 +790,8 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
       if (!usesDefaultWorkspace && !checkUserWorkspaceAccess(request, reply, safePath)) return;
       // 刻意不对根路径做 `shouldIgnore` / `shouldProtect` 判定：树的可见性只由
       // `WORKSPACE_TREE_IGNORED_DIRS` 决定（见 `readTree` 注释）。命中 `.gitignore`
-      // 或 `.agentignore` 的目录仍然可展开，其中文件的**读取**由各自端点
-      // （`/workspace/file` 等的 `shouldProtect`）拒绝，与树的可见性互不影响。
+      // 或 `.agentignore` 的目录仍然可展开，读取 / 展示 / 检索均不再受排除策略影响
+      // （内置敏感模式仍硬拒绝），与树的可见性互不影响。
 
       const statStep = child('stat');
       try {
@@ -1044,8 +1046,8 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
       const ignoreRoot = resolveWorkspaceRootForPath(safePath);
       const ignoreRules = await getWorkspaceIgnoreManager(ignoreRoot);
       if (
-        ignoreRules.shouldProtect(safePath) ||
-        ignoreRules.shouldIgnore(safePath, { scope: 'explicit-directory' })
+        ignoreRules.shouldProtectForRead(safePath) ||
+        ignoreRules.shouldIgnoreForRead(safePath, { scope: 'explicit-directory' })
       ) {
         step.fail('ignored path');
         return reply.status(403).send({
@@ -1100,8 +1102,8 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
 
       const searchStep = child('search-files', undefined, { limit });
       // `.gitignore` 不参与 `@` 列表的可见性（那是「不进版本库」，不是「不可见」）。
-      // 过滤只由索引内部完成：硬编码依赖 / VCS 目录 + 安全策略（`.agentignore` / 内置
-      // 敏感模式），因此这里不再需要「显式 `dir/` 前缀临时绕开 gitignore」的旁路。
+      // 过滤只由索引内部完成：硬编码依赖 / VCS 目录 + 内置敏感模式；`.agentignore`
+      // 等排除策略只约束写入，不参与读取 / 展示 / 检索可见性。
       const index = await getWorkspaceFileIndex({
         rootPath: safePath,
         ignoreRoot,
@@ -1199,8 +1201,8 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
         sshConnectionId: z.string().min(1).optional(),
         // 只读预览（工具卡缩略图 / 悬浮预览）可显式声明目标允许落在
         // `workspaceRoot` 之外：会话转录里的图片可能来自另一个项目目录。
-        // 仅跳过调用方根的收窄判定；全局 WORKSPACE_ROOTS、用户 allowlist、
-        // 内置敏感模式（.env / 私钥 / .db 等）与 10MB 上限仍然生效。缺省维持严格收窄（403）。
+        // 仅跳过调用方根的收窄判定；全局 WORKSPACE_ROOTS、用户 allowlist 与
+        // 10MB 上限仍然生效（只读预览不应用工作区忽略规则）。缺省维持严格收窄（403）。
         allowOutsideWorkspace: z.enum(['0', '1']).optional(),
       });
 
@@ -1302,13 +1304,8 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
       // 任何用户工作区（allowlist 由用户自己的会话 workingDirectory 导出），与
       // `/workspace/files/index-version` 的回退口径一致。
       if (!usesDefaultWorkspace && !checkUserWorkspaceAccess(request, reply, safePath)) return;
-      await ensureIgnoreRulesLoadedForPath(safePath);
-      // 只读预览只保留内置敏感模式（.env / 私钥 / .db / .git 等）；`.agentignore`
-      // 是 agent 策略，不应阻止用户在工作台预览文件树里可见的文件。
-      if (defaultIgnoreManager.shouldProtectForPreview(safePath)) {
-        step.fail('ignored path');
-        return reply.status(403).send({ error: WORKSPACE_ERROR_MESSAGES.forbiddenByIgnoreRules });
-      }
+      // 只读预览不应用工作区忽略规则（.gitignore / .agentignore / 内置敏感模式）：
+      // 这些是 agent 访问控制，用户本人在工作台预览文件树里可见的文件不应被拦截。
 
       const statStep = child('stat');
       let stat: Stats;
@@ -1480,11 +1477,7 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
       const { safePath, usesDefaultWorkspace } = resolution;
       pathStep.succeed(undefined, { usesDefaultWorkspace });
       if (!usesDefaultWorkspace && !checkUserWorkspaceAccess(request, reply, safePath)) return;
-      await ensureIgnoreRulesLoadedForPath(safePath);
-      if (defaultIgnoreManager.shouldProtectForPreview(safePath)) {
-        step.fail('ignored path');
-        return reply.status(403).send({ error: WORKSPACE_ERROR_MESSAGES.forbiddenByIgnoreRules });
-      }
+      // 只读预览不应用工作区忽略规则（与 /workspace/file 同口径）。
 
       const statStep = child('stat');
       let stat: Stats;
@@ -1625,11 +1618,7 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
       const { safePath, usesDefaultWorkspace } = resolution;
       // 回退默认工作区时不做 per-user allowlist 检查（与文本端点同口径）。
       if (!usesDefaultWorkspace && !checkUserWorkspaceAccess(request, reply, safePath)) return;
-      await ensureIgnoreRulesLoadedForPath(safePath);
-      if (defaultIgnoreManager.shouldProtectForPreview(safePath)) {
-        step.fail('ignored path');
-        return reply.status(403).send({ error: WORKSPACE_ERROR_MESSAGES.forbiddenByIgnoreRules });
-      }
+      // 只读预览不应用工作区忽略规则（与 /workspace/file 同口径）。
 
       let stat: Stats;
       try {
@@ -2348,13 +2337,7 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
           error: WORKSPACE_ERROR_MESSAGES.invalidReviewFilePath,
         });
       }
-      if (defaultIgnoreManager.shouldProtectForPreview(join(safePath, relativeFilePath))) {
-        step.fail('ignored path');
-        return reply.status(403).send({
-          diff: '',
-          error: WORKSPACE_ERROR_MESSAGES.forbiddenByIgnoreRules,
-        });
-      }
+      // 只读 diff 预览不应用工作区忽略规则（与 /workspace/file 同口径）。
       pathStep.succeed();
       if (!checkUserWorkspaceAccess(request, reply, safePath)) return;
 

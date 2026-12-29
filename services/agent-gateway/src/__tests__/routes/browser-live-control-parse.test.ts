@@ -37,6 +37,31 @@ describe('browser-live 控制消息解析', () => {
     });
   });
 
+  it('page.extract 支持 selection / page 两种范围，缺失或非法范围拒绝', () => {
+    expect(
+      parseBrowserLiveClientMessage({
+        ch: 'control',
+        action: 'page.extract',
+        scope: 'selection',
+      }),
+    ).toEqual({ ch: 'control', action: 'page.extract', scope: 'selection' });
+    expect(
+      parseBrowserLiveClientMessage({
+        ch: 'control',
+        action: 'page.extract',
+        scope: 'page',
+      }),
+    ).toEqual({ ch: 'control', action: 'page.extract', scope: 'page' });
+    expect(parseBrowserLiveClientMessage({ ch: 'control', action: 'page.extract' })).toBeNull();
+    expect(
+      parseBrowserLiveClientMessage({
+        ch: 'control',
+        action: 'page.extract',
+        scope: 'body',
+      }),
+    ).toBeNull();
+  });
+
   it('screencast.refresh 用于「静态页不再产帧」时强制补一帧', () => {
     expect(parseBrowserLiveClientMessage({ ch: 'control', action: 'screencast.refresh' })).toEqual({
       ch: 'control',

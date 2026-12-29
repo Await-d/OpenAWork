@@ -710,4 +710,12 @@ describe('buildTaskProfilePromptFragment', () => {
     expect(text).toContain('验证/测试任务');
     expect(text).toContain('集成关注');
   });
+
+  it('docs 任务明确不运行测试/构建并引导使用 read 证据', () => {
+    const text = buildTaskProfilePromptFragment({ kind: 'docs', surface: 'data' });
+    expect(text).toContain('纯文档任务');
+    expect(text).toContain('不要运行测试');
+    expect(text).toContain('toolCallId');
+    expect(text).toContain('path');
+  });
 });

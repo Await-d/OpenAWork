@@ -165,6 +165,10 @@ describe('shell write scope target extraction', () => {
     expect(violations('echo x > "$OUT"').map((item) => item.display)).toEqual(['动态路径 $OUT']);
     expect(violations('git checkout -- src/feature/a.ts')[0]?.source).toContain('git checkout');
     expect(violations('git status')).toEqual([]);
+    expect(violations('git stash list')).toEqual([]);
+    expect(violations('git stash show -p')).toEqual([]);
+    expect(violations('git stash push -m wip')[0]?.source).toContain('git stash');
+    expect(violations('git stash')[0]?.source).toContain('git stash');
     expect(
       violations('if true; then echo hi > src/other.ts; fi').map((item) => item.display),
     ).toEqual(['src/other.ts']);

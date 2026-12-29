@@ -9,7 +9,8 @@
  * 权限语义靠「解包早于权限阶梯」结构性保证：解包后请求以内层工具名走
  * `ensurePermissionForTool`，deny/ask/审批与直接调用完全一致。
  */
-import { mkdirSync, rmSync } from 'node:fs';
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type * as MessageStoreV2 from '../../message/message-store-v2.js';
 
@@ -180,5 +181,42 @@ describe('tool-sandbox · tool_invoke 解包与门控', () => {
     expect(auditInsert, '应当写入一条审计行').toBeDefined();
     // 参数顺序：session_id, tool_name, request_id, input_json, output_json, ...
     expect(auditInsert?.[1]?.[1]).toBe('look_at');
+  });
+
+  it('read 工具不受 .agentignore 排除策略拦截，但内置敏感模式仍拒绝', async () => {
+    const { __resetWorkspaceIgnoreRulesCacheForTest } =
+      await import('../../workspace/workspace-safety.js');
+    __resetWorkspaceIgnoreRulesCacheForTest();
+
+    const docDir = join(TEST_WORKSPACE, '.agentdocs', 'workflow');
+    mkdirSync(docDir, { recursive: true });
+    const docPath = join(docDir, 'old-plan.md');
+    writeFileSync(docPath, '# old plan\n', 'utf8');
+    writeFileSync(
+      join(TEST_WORKSPACE, '.agentignore'),
+      '.agentdocs/workflow/old-plan.md\n',
+      'utf8',
+    );
+    const envPath = join(TEST_WORKSPACE, '.env');
+    writeFileSync(envPath, 'TOKEN=1\n', 'utf8');
+
+    const doc = await executeTool('read', { path: docPath }, 'read-agentignored-doc');
+    expect(doc.isError).toBe(false);
+
+    const listed = await executeTool('list', { path: docDir, depth: 1 }, 'list-agentignored-doc');
+    expect(listed.isError).toBe(false);
+    expect(JSON.stringify(listed.output)).toContain('old-plan.md');
+
+    const grepped = await executeTool(
+      'grep',
+      { pattern: 'old plan', path: docDir },
+      'grep-agentignored-doc',
+    );
+    expect(grepped.isError).toBe(false);
+    expect(JSON.stringify(grepped.output)).toContain('old-plan.md');
+
+    const env = await executeTool('read', { path: envPath }, 'read-env');
+    expect(env.isError).toBe(true);
+    expect(String(env.output)).toContain('protected by agentignore rules');
   });
 });

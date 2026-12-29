@@ -390,6 +390,29 @@ describe('useComposerCallbacks @ 提及选择', () => {
     });
   });
 
+  it('选中带 onSelect 的提及条目时写入文本并触发回调', async () => {
+    const onSelect = vi.fn();
+    const harness = renderSelectionHarness({
+      initialInput: '@ssh:',
+      initialMenu: { type: 'mention', query: 'ssh:', start: 0, end: 5, selectedIndex: 0 },
+      item: {
+        id: 'ssh:conn-1',
+        kind: 'mention',
+        source: 'ssh',
+        label: '生产服务器',
+        description: 'SSH · deploy@prod.example.com:22',
+        insertText: '@ssh:生产服务器 (deploy@prod.example.com:22) ',
+        onSelect,
+      },
+    });
+
+    await harness.applySelection();
+
+    expect(harness.getInput()).toBe('@ssh:生产服务器 (deploy@prod.example.com:22) ');
+    expect(harness.getMenu()).toBeNull();
+    expect(onSelect).toHaveBeenCalledTimes(1);
+  });
+
   it('选中文件后关闭菜单并写入带尾随空格的 @path', async () => {
     const harness = renderSelectionHarness({
       initialInput: '@src/a',

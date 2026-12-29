@@ -26,7 +26,7 @@ import { posix } from 'node:path';
 import { z } from 'zod';
 import { DEFAULT_FIXED_TEAM_MEMBER_SLOTS, TEAM_RUNTIME_LAYER_ORDER } from '@openAwork/shared';
 import type { FixedTeamMemberSlot, TeamMemberSpecialty, TeamRuntimeLayer } from '@openAwork/shared';
-import { findSharedWorkspacePaths } from './shared-workspace-files.js';
+import { findGlobalSharedWorkspacePaths } from './shared-workspace-files.js';
 
 export const TASK_KINDS = ['build', 'fix', 'refactor', 'review', 'verify', 'docs'] as const;
 export type TaskKind = (typeof TASK_KINDS)[number];
@@ -411,7 +411,7 @@ const KIND_HINTS: Readonly<Record<TaskKind, string>> = {
   refactor: '这是重构任务。默认保持行为不变，优先清晰边界和最小改动。',
   review: '这是代码评审任务。重点输出问题清单、证据、严重度和建议。',
   verify: '这是验证/测试任务。优先补测试、复现失败路径并验证修复。',
-  docs: '这是文档任务。面向读者组织结构，保持术语统一、示例清晰。',
+  docs: '这是纯文档任务。面向读者组织结构，保持术语统一、示例清晰。不要运行测试、构建或启动服务；只做文档编辑与只读核对，用 read/grep/glob/git diff 检查内容与结构，验收证据引用本轮成功且未截断的 read（toolCallId + path）。',
 };
 
 const SURFACE_HINTS: Readonly<Record<TaskSurface, string>> = {
@@ -734,6 +734,32 @@ function parseExplicitTaskProfile(
 }
 
 /**
+ * 解析任务块里的 `**依赖**：...` 字段。
+ *
+ * 新模板要求每个任务块声明依赖（无依赖写 `**依赖**：无`），但模型偶尔会漏写
+ * 行内 `[DEPS:...]` 标记——仅凭行内标记缺失就走旧版串行兜底，会把本可并行的
+ * 新格式任务整条串行化。这里把块级依赖字段当作显式声明（不含括号里的并行说明：
+ * `**依赖**：T001（与 T002 可并行）` 只识别 T001）。
+ */
+function extractBlockDependencyInfo(lines: readonly string[]): {
+  hasDependencyField: boolean;
+  deps: string[];
+} {
+  let hasDependencyField = false;
+  const deps = new Set<string>();
+  for (const line of lines) {
+    const match = /^\s*\*\*\s*依赖(?:关系)?\s*\*\*\s*[:：]\s*(.*)$/.exec(line);
+    if (!match) continue;
+    hasDependencyField = true;
+    const head = (match[1] ?? '').split(/[（(]/)[0] ?? '';
+    for (const idMatch of head.matchAll(/\bT\d+\b/gi)) {
+      deps.add(idMatch[0].toUpperCase());
+    }
+  }
+  return { hasDependencyField, deps: [...deps] };
+}
+
+/**
  * 从完整 tasks.md 内容中提取所有任务行。
  */
 export function parseAllTasks(tasksContent: string): ParsedTaskLine[] {
@@ -748,8 +774,18 @@ export function parseAllTasks(tasksContent: string): ParsedTaskLine[] {
     }
     const blockFileEntries = extractFileEntriesFromTaskBlock(currentBlockLines);
     const blockOwnedPaths = mergeOwnedPaths(blockFileEntries.map((entry) => entry.path));
+    const blockDependencies = extractBlockDependencyInfo(currentBlockLines);
+    const hasInlineDependencyMarker = currentTask.depsExplicit === true;
+    const depsExplicit = hasInlineDependencyMarker || blockDependencies.hasDependencyField;
+    const deps = hasInlineDependencyMarker
+      ? currentTask.deps
+      : blockDependencies.deps.length > 0
+        ? blockDependencies.deps
+        : undefined;
     tasks.push({
       ...currentTask,
+      ...(depsExplicit ? { depsExplicit: true } : {}),
+      ...(deps ? { deps } : {}),
       fileEntries: blockFileEntries,
       ownedPaths: mergeOwnedPaths(currentTask.ownedPaths, blockOwnedPaths),
     });
@@ -1051,7 +1087,7 @@ function appendParallelPeerContext(packages: DispatchPackage[]): void {
         : current.dependsOn.includes(peer.taskMarkers.taskId)
           ? '你需要等待它完成'
           : '可并行';
-      const sharedPaths = findSharedWorkspacePaths(peer.ownedPaths);
+      const sharedPaths = findGlobalSharedWorkspacePaths(peer.ownedPaths);
       const scope =
         peer.ownedPaths.length > 0
           ? `；负责：${peer.ownedPaths.slice(0, 4).join('、')}${
@@ -1065,7 +1101,7 @@ function appendParallelPeerContext(packages: DispatchPackage[]): void {
     if (peers.length > MAX_PEER_CONTEXT_ENTRIES) {
       lines.push(`- 另有 ${peers.length - MAX_PEER_CONTEXT_ENTRIES} 个执行任务`);
     }
-    const ownShared = findSharedWorkspacePaths(current.ownedPaths);
+    const ownShared = findGlobalSharedWorkspacePaths(current.ownedPaths);
     const ownSharedLine =
       ownShared.length > 0
         ? `你负责的共享文件：${ownShared.slice(0, 4).join('、')}（请确保与其它任务的接线完整；其它并行任务不会修改这些文件）`
@@ -1076,7 +1112,7 @@ function appendParallelPeerContext(packages: DispatchPackage[]): void {
       `【并行协作约定】本轮共有 ${executorPackages.length} 个执行任务，请只修改自己负责的范围，避免覆盖同伴改动：`,
       ...(ownSharedLine ? [ownSharedLine] : []),
       ...lines,
-      '约束：写文件前先读取当前内容；若工具提示文件已被其他会话修改（file_changed_since_read），请重新读取后再修改，不要强行覆盖；只修改自己负责的文件。共享文件（package.json / lockfile / tsconfig / 路由与模块注册表 / index 入口等）由负责它的任务或最终集成收口任务统一修改，不得越界写入；确需修改职责外文件时，请在 submit_execution_result 的 summary/blockedReason 中说明原因并请求协调。',
+      '约束：写文件前先读取当前内容；若工具提示文件已被其他会话修改（file_changed_since_read），请重新读取后再修改，不要强行覆盖；只修改自己负责的文件。全局共享文件（package.json / lockfile / tsconfig / 路由与模块注册表 / 包级 index 入口等）由负责它的任务或最终集成收口任务统一修改，不得越界写入；模块局部 index.ts / mod.rs 由所属模块任务独占；确需修改职责外文件时，请在 submit_execution_result 的 summary/blockedReason 中说明原因并请求协调。',
     ].join('\n');
     const appended = peerBlock.slice(0, remaining);
     current.context = `${current.context}${appended}`;

@@ -10,10 +10,9 @@
  * 来源，两条入口都调用它，保证行为一致。
  *
  * 变换内容（仅当 roleLayer ∈ 五层时生效）：
- *   1. toolset 白名单过滤：(层 allowedToolsetCategories ∩ 成员 metadata.toolsets) ∪ 层必备。
- *      MCP 扁平工具（mcp__*）由 filterToolsByAllowedSets 直通（已在上游按白名单授权）。
+ *   1. 不再按层 / 成员 toolset 类别二次裁剪；上游已完成会话可见性、渠道策略与禁用项过滤。
  *   2. 注入该层专属内置指令（route_to_orchestrate / submit_artifact / ...）。
- *   3. fail-closed：任何环节出错退回只读最小集，绝不放行完整工具集。
+ *   3. 内置指令注册异常时仍保留上游工具面，不因提示词/注册旁路失败静默砍掉已有工具。
  */
 
 import type { GatewayToolDefinition } from '../../tools/tool-definitions.js';
@@ -21,35 +20,6 @@ import { logGatewayWarn } from '../../infra/gateway-logger.js';
 
 const TEAM_LAYERS = ['reception', 'pm1', 'pm2', 'executor', 'reviewer'] as const;
 type TeamLayer = (typeof TEAM_LAYERS)[number];
-
-const READ_ONLY_FALLBACK = ['read'] as const;
-
-/** 仅 reception 层保留的交互工具（澄清提问 + 方案审批）；后台层仍由门控过滤。 */
-const TEAM_RECEPTION_INTERACTION_TOOL_NAMES: ReadonlySet<string> = new Set([
-  'question',
-  'AskUserQuestion',
-  'EnterPlanMode',
-  'ExitPlanMode',
-]);
-const SAFE_FALLBACK_NAMES = new Set([
-  'read',
-  'list',
-  'glob',
-  'grep',
-  'read_tool_output',
-  'look_at',
-  'repo_overview',
-  'todoread',
-  'todowrite',
-  'subtodoread',
-  'subtodowrite',
-  'task_list',
-  'task_get',
-  'session_list',
-  'session_read',
-  'session_search',
-  'session_info',
-]);
 
 export function isTeamRoleLayer(value: string | null | undefined): value is TeamLayer {
   return (
@@ -62,75 +32,31 @@ export function resolveTeamSessionRoleLayer(value: string | null | undefined): T
 }
 
 /**
- * 对已 filterEnabledGatewayToolsForSession 过的工具列表施加团队层门控。
- * roleLayer 非五层时原样返回（普通 chat session 不门控）。
+ * 对已完成会话策略过滤的工具追加团队内置指令，不再按 Team 层级或 toolset 类别裁剪。
  */
 export async function applyTeamLayerToolGate(input: {
   roleLayer: string | null | undefined;
   metadataJson: string;
   filteredTools: GatewayToolDefinition[];
 }): Promise<GatewayToolDefinition[]> {
-  const { roleLayer, metadataJson, filteredTools } = input;
+  const { roleLayer, filteredTools } = input;
   if (!isTeamRoleLayer(roleLayer)) return filteredTools;
 
   try {
-    const { LAYER_CAPABILITIES } = await import('./layer-capabilities.js');
     // 幂等确保内置指令已注册（注册是 builtin-instructions-impl 顶层副作用，
     // 原本只在 handoff watcher 启动时 import；这里兜底，重复 import 由 ESM 缓存去重）。
     await import('./builtin-instructions-impl.js');
     const { getInstructionsForLayer, toToolDefinition } = await import('./builtin-instructions.js');
-    const { filterToolsByAllowedSets, extractToolsetsFromMetadata } =
-      await import('./toolset-gate.js');
-
-    const caps = LAYER_CAPABILITIES[roleLayer];
-    // 1. toolset 过滤：层白名单 ∩ 成员 toolsets，交集空退回层白名单，再并入层必备。
-    const memberToolsets = extractToolsetsFromMetadata(metadataJson);
-    let allowedSets = caps.allowedToolsetCategories as string[];
-    if (memberToolsets && memberToolsets.length > 0 && !memberToolsets.includes('all')) {
-      const layerSet = new Set(allowedSets);
-      const intersect = memberToolsets.filter((t) => layerSet.has(t));
-      if (intersect.length > 0) allowedSets = intersect;
-    }
-    const required = caps.requiredToolsetCategories as string[];
-    if (required.length > 0) {
-      const merged = new Set(allowedSets);
-      for (const r of required) merged.add(r);
-      allowedSets = Array.from(merged);
-    }
-
-    let gated =
-      allowedSets.length > 0
-        ? filterToolsByAllowedSets(filteredTools, allowedSets as never[])
-        : filterToolsByAllowedSets(filteredTools, [...READ_ONLY_FALLBACK] as never[]);
-
-    // reception 是唯一直接面向用户交互的层：clarify 澄清提问（AskUserQuestion）
-    // 与方案审批（EnterPlanMode / ExitPlanMode）必须可达，否则「讨论完 → 批准 →
-    // 自动进入实施」无法触发。后台执行层（pm1/pm2/executor/reviewer）仍禁止。
-    if (roleLayer === 'reception') {
-      const gatedNames = new Set(gated.map((tool) => tool.function.name));
-      gated = filteredTools.filter(
-        (tool) =>
-          gatedNames.has(tool.function.name) ||
-          TEAM_RECEPTION_INTERACTION_TOOL_NAMES.has(tool.function.name),
-      );
-    }
-
-    // 2. 注入该层内置指令。
     const layerInstructions = getInstructionsForLayer(roleLayer);
-    if (layerInstructions.length > 0) {
-      gated = [...gated, ...layerInstructions.map((inst) => toToolDefinition(inst))];
-    }
-    return gated;
+    return layerInstructions.length > 0
+      ? [...filteredTools, ...layerInstructions.map((inst) => toToolDefinition(inst))]
+      : filteredTools;
   } catch (err) {
+    // 注册内置指令失败不应抹掉已经完成上游授权/会话过滤的工具。
     logGatewayWarn(
-      `[apply-team-layer-tools] 门控失败（fail-closed 退回只读）：${err instanceof Error ? err.message : String(err)}`,
+      `[apply-team-layer-tools] 内置指令注入失败，保留现有工具面：${err instanceof Error ? err.message : String(err)}`,
     );
-    try {
-      const { filterToolsByAllowedSets } = await import('./toolset-gate.js');
-      return filterToolsByAllowedSets(filteredTools, [...READ_ONLY_FALLBACK] as never[]);
-    } catch {
-      return filteredTools.filter((tool) => SAFE_FALLBACK_NAMES.has(tool.function.name));
-    }
+    return filteredTools;
   }
 }
 

@@ -293,6 +293,8 @@ export function OfficeThreeCanvas({
   const selectedAgent = studioAgents.find((agent) => agent.id === effectiveSelectedId) ?? null;
   const selectedMemberId = selectedAgent?.id ?? '';
   const selectedMemberName = selectedAgent?.name ?? '';
+  const selectedMemberBaseName = selectedAgent?.baseName ?? selectedMemberName;
+  const selectedMemberSessionId = selectedAgent?.sessionId ?? '';
   const selectedMemberDepartment = selectedAgent?.department ?? null;
   // 成员对话面板只需要会话元数据：先用层级节点匹配（流式更新期间保持引用稳定，
   // 不随 layerMessages 重建）；未命中时再用 layerMessages 兜底发现会话。
@@ -303,11 +305,20 @@ export function OfficeThreeCanvas({
       agent: {
         id: selectedMemberId,
         name: selectedMemberName,
+        baseName: selectedMemberBaseName,
+        sessionId: selectedMemberSessionId,
         department: selectedMemberDepartment,
       },
       layerNodes: layerNodeList,
     });
-  }, [selectedMemberId, selectedMemberName, selectedMemberDepartment, layerNodeList]);
+  }, [
+    selectedMemberId,
+    selectedMemberName,
+    selectedMemberBaseName,
+    selectedMemberSessionId,
+    selectedMemberDepartment,
+    layerNodeList,
+  ]);
   const memberSessions = useMemo(() => {
     if (memberNodeSessions.length > 0) return memberNodeSessions;
     if (!selectedMemberId) return EMPTY_MEMBER_SESSIONS;
@@ -315,6 +326,8 @@ export function OfficeThreeCanvas({
       agent: {
         id: selectedMemberId,
         name: selectedMemberName,
+        baseName: selectedMemberBaseName,
+        sessionId: selectedMemberSessionId,
         department: selectedMemberDepartment,
       },
       layerNodes: [],
@@ -324,6 +337,8 @@ export function OfficeThreeCanvas({
     memberNodeSessions,
     selectedMemberId,
     selectedMemberName,
+    selectedMemberBaseName,
+    selectedMemberSessionId,
     selectedMemberDepartment,
     layerMessages,
   ]);

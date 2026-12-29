@@ -536,9 +536,15 @@ FPS 对照必须使用持续产生 damage 的动画页；`about:blank` 或纯静
 
 配套的两条量产约束：
 
-- **写盘自动刷新有 8s 冷却**（`WORKSPACE_INDEX_REFRESH_MIN_INTERVAL_MS`）：Agent 连续写盘时
-  索引版本几乎每轮都在变，不加冷却就等于每 2.5s 整页 reload 一次；冷却期内的变化会合并成
-  一次**尾随**刷新，最后一次写盘不会漏。
+- **写盘自动刷新走静默期（settle）合并**（`WORKSPACE_INDEX_REFRESH_SETTLE_MS = 5000`，另有
+  `WORKSPACE_INDEX_REFRESH_MIN_INTERVAL_MS = 8000` 作为两次刷新之间的硬下限）：Agent 连续写盘
+  时索引版本几乎每轮都在变（包括只读 `bash` / `edit` / `run_code` 的子调用也会推进版本），
+  每次观测到变化都重置静默期定时器，连续写盘期间**不刷新**；版本安静下来后才合并成一次
+  **尾随**刷新，最后一次写盘不会漏。**不要退回「变化即刷 + 固定间隔」**：那等于 Agent 活跃期间
+  每 8s 把 CDP 预览整页 reload 一次，画面一闪一闪。另外 shell 类工具（`bash` / `interactive_bash` /
+  `run_bash_in_background`）在网关侧走 `revalidateWorkspaceFileIndex`：保留缓存基线、后台重建校验，
+  只有文件清单真的变化才推进版本——否则 Agent 每跑一条只读 `grep` / `sed -n` / `python -c` 都会让
+  版本前进一格，静默期结束后预览仍会被反复 reload。
 - **控制台面板是 memo 组件**：`BuiltInBrowser` 未被 React Compiler 接管（`check:react-compiler`
   实测 compiled 0 / bailout 1，compiler-limit），因此 `logs` 与 `inspector` 两个大 props 的
   引用必须在宿主侧手工稳定，否则每次父渲染都会重刷上百行日志。
@@ -577,7 +583,8 @@ FPS 对照必须使用持续产生 damage 的动画页；`about:blank` 或纯静
   实测帧率、最近一帧的体量与处理耗时，可直接区分「带宽 / 主线程 / 静态页」三类情况。
   大面板 / 桌面预设下放大观赏仍会偏糊、高帧率动画也不会完全跟随；要原始分辨率请用截图
   （不受限帧影响）。
-- **写盘后的自动刷新不是实时的**：最短 8s 一次（§5.6），Agent 连续写盘期间预览不会逐轮跟随。
+- **写盘后的自动刷新不是实时的**：等版本静默 5s 后才刷一次（§5.6），Agent 连续写盘期间预览
+  不会逐轮跟随，也不会反复重载；停止写盘后会有一次尾随刷新。
 - **live session 按 `userId + 浏览器作用域` 隔离**：每个会话（`__session__:<id>`）各有一条
   live session、各有一页 Chromium；同一作用域内复用同一份。不带 scope（REST / 老客户端）
   走用户级会话。引用计数归零后保温 `BROWSER_LIVE_IDLE_TTL_MS`（默认 120s）再关闭浏览器
@@ -775,7 +782,7 @@ body；Fastify 5 对「JSON content-type + 空 body」直接返回 400，而不�
 | 帧解码（离主线程 + 回退）   | `apps/web/src/components/chat/misc/browser/frame-decode.ts`                                              |
 | 指针输入按帧合并            | `apps/web/src/components/chat/misc/browser/pointer-input-batch.ts`                                       |
 | 整页可见性（停流判定）      | `apps/web/src/components/chat/misc/browser/hooks/use-document-visibility.ts`                             |
-| 预览自动刷新（含冷却）      | `apps/web/src/components/chat/misc/browser/hooks/use-workspace-index-refresh.ts`                         |
+| 预览自动刷新（静默期合并）  | `apps/web/src/components/chat/misc/browser/hooks/use-workspace-index-refresh.ts`                         |
 | 内容区（三引擎分支）        | `apps/web/src/components/chat/misc/browser/engines/browser-content-area.tsx`                             |
 | 引擎可用性探测              | `packages/browser-automation/src/live-browser-availability.ts`                                           |
 | 实时会话实现 + source map   | `packages/browser-automation/src/live-session.ts`、`source-map-resolver.ts`                              |

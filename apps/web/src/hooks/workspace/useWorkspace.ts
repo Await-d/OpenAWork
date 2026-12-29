@@ -291,8 +291,12 @@ export function useWorkspace(sessionId: string | null) {
   });
 
   // 严格匹配当前会话：切会话瞬间旧会话的默认工作区立即失效（不闪旧目录）。
+  // SSH 绑定会话（包括 `@ssh:` 只绑连接、尚无远端工作目录的会话）绝不能回退到
+  // 本地默认工作区——否则会把本机路径当远端根 / 触发本地读取误判。
   const fallbackWorkspacePath =
-    sessionId !== null && fallbackWorkspaceState?.sessionId === sessionId
+    sessionId !== null &&
+    resolvedSshConnectionId === null &&
+    fallbackWorkspaceState?.sessionId === sessionId
       ? fallbackWorkspaceState.path
       : null;
 

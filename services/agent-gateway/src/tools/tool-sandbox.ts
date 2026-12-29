@@ -1312,12 +1312,23 @@ export class ToolSandbox {
         safeFilePath = validation.safePath;
         await ensureIgnoreRulesLoadedForPath(safeFilePath);
       }
-      // 精确读写闸用 `shouldProtect`（跳过 `.gitignore`）：`.gitignore` 只表达
-      // 「不进版本库」，不构成读写禁止。用 `shouldIgnore` 会让 `temp/`、`dist/`
-      // 这类目录连 write / read 都进不去，把「写脚本再单行执行」这条官方补救
-      // 路径反向焊死（2026-11-18 排障）。内置敏感模式（`.env` / `*.pem` /
-      // `node_modules` / `.git`）与 `.agentignore` 仍然硬拒绝。
-      if (safeFilePath && defaultIgnoreManager.shouldProtect(safeFilePath)) {
+      // 精确访问闸跳过 `.gitignore`（它只表达「不进版本库」，不构成读写禁止；
+      // 用 `shouldIgnore` 会让 `temp/`、`dist/` 连 write / read 都进不去，把
+      // 「写脚本再单行执行」这条官方补救路径反向焊死，2026-11-18 排障）。
+      // 写工具仍用 `shouldProtect`（内置敏感模式 + `.agentignore` 排除策略）；
+      // 读取 / 展示类工具用 `shouldProtectForRead`：`.agentignore` 是排除策略，
+      // 不阻止读取 / 展示 / 检索，但内置敏感模式（`.env` / `*.pem` / `node_modules` /
+      // `.git`）仍硬拒绝。
+      const readOnlyProtection =
+        READ_ONLY_WORKSPACE_TOOLS.has(effectiveRequest.toolName) ||
+        effectiveRequest.toolName === workspaceReviewStatusTool.name ||
+        effectiveRequest.toolName === workspaceReviewDiffTool.name;
+      const isProtected =
+        safeFilePath !== undefined &&
+        (readOnlyProtection
+          ? defaultIgnoreManager.shouldProtectForRead(safeFilePath)
+          : defaultIgnoreManager.shouldProtect(safeFilePath));
+      if (safeFilePath && isProtected) {
         const result: ToolCallResult = {
           toolCallId: request.toolCallId,
           toolName: request.toolName,

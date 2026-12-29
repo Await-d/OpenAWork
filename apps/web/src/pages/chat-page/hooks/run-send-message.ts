@@ -1524,12 +1524,14 @@ export async function runSendMessage(
       drainStreamDeltas();
       const ownsFrames = frameController.isCurrent();
       frameController.dispose();
-      // 撞上会话单飞锁（`SESSION_ALREADY_RUNNING`）：**回流到待发队列**，不按错误终态处理。
+      // 撞上会话单飞锁（`SESSION_ALREADY_RUNNING`）或待交互门禁
+      // （`SESSION_PENDING_INTERACTION`）：**回流到待发队列**，不按错误终态处理。
       //
       // 网关在落库用户消息**之前**就拒绝了这次请求，会话历史里不会有这条消息；弹
-      // 「当前会话已有请求正在运行。」只会让用户以为消息丢了。而「会话正忙」——典型是
-      // 正在压缩（`/compact` 已占用会话）、或另一端起了一轮——恰恰应当排队等待，这正是
-      // 用户按下发送时的意图。
+      // 「当前会话已有请求正在运行。」/「会话正在等待你的回答或审批」只会让用户以为
+      // 消息丢了，而且这条本地错误气泡不会出现在服务端快照里，会一直留在界面直到刷新。
+      // 而「会话正忙 / 正等着处理交互」恰恰应当排队等待：交互消解（或会话空闲）后由
+      // 网关自动续跑（`scheduleComposerQueueAutoRun`）发出。
       //
       // 两种来源同一条出口，只有 `itemId` 不同：
       // - 队列来源（`queuedMessageId` 存在）：消费路径已删掉服务端记录，用**原 id** 幂等
@@ -1543,7 +1545,8 @@ export async function runSendMessage(
       // 已知边界：带附件的直发在 `prepareStandardChatSendInput` 里已经上传过一份副本，
       // 回流后重发会再传一份，前一份成为孤儿产物。复用队列副本、跳过重传是既有的后续
       // 优化方向（见 AGENTS.md「待发队列附件跨端」），此处不为它引入额外分支。
-      if (code === 'SESSION_ALREADY_RUNNING') {
+      if (code === 'SESSION_ALREADY_RUNNING' || code === 'SESSION_PENDING_INTERACTION') {
+        const rejectedByPendingInteraction = code === 'SESSION_PENDING_INTERACTION';
         const rejectedItemId = options?.queuedMessageId ?? createRandomUuid();
         const rejectedAttachmentItems = options?.queuedAttachmentItems ?? [];
         reEnqueueRejectedQueuedMessage({
@@ -1565,7 +1568,12 @@ export async function runSendMessage(
         // 直接发送的用户并不知道自己「被排队」了（他没主动按排队键），必须给一条回执，
         // 否则「点了发送、对话里没出现」会被当成发送失败。
         if (!options?.queuedMessageId) {
-          toast('会话正忙，这条消息已排队，稍后会自动发送。', 'info');
+          toast(
+            rejectedByPendingInteraction
+              ? '会话正在等待你的回答或审批，这条消息已排队，处理后会自动发送。'
+              : '会话正忙，这条消息已排队，稍后会自动发送。',
+            'info',
+          );
         }
         // 流状态复位只在仍停留在该会话时做：切走后这些 setter 属于新会话的视图，
         // 旧流的清理已被切换路径处理过，这里再动会清掉新会话的实时状态。
@@ -1574,8 +1582,20 @@ export async function runSendMessage(
           if (userMessageId) {
             setMessages((previous) => previous.filter((item) => item.id !== userMessageId));
           }
-          setSessionStateStatus('idle');
-          resetStreamState();
+          if (rejectedByPendingInteraction) {
+            // 网关已把会话判为 paused。同步置 paused 并立刻拉一次快照，把
+            // pendingPermissions / pendingQuestions 带回来，让审批卡 / 提问面板马上出现；
+            // 否则前端停在 idle，用户看不到可处理的交互，只能刷新页面。
+            setSessionStateStatus('paused');
+            resetStreamState();
+            void loadCurrentSessionSnapshot(sid, {
+              messageLimit: INITIAL_TURN_LIMIT,
+            }).catch(() => undefined);
+            requestSessionListRefresh();
+          } else {
+            setSessionStateStatus('idle');
+            resetStreamState();
+          }
         }
         return;
       }

@@ -181,6 +181,37 @@ describe('planning progress store 与作用域选择', () => {
     expect(result.current.progress?.stageLabel).toBe('拆解任务 Tasks');
   });
 
+  it('hydration 不会用较旧的 runtime 快照回退已收到的心跳', () => {
+    const now = Date.now();
+    dispatchTeamEvent({
+      type: 'planning.progress',
+      taskId: 'h1',
+      sessionId: 'pm1',
+      layer: 'pm1',
+      timestamp: now,
+      payload: progressPayload({ attempt: 1, heartbeatAt: now, updatedAt: now }),
+    });
+    hydrateTeamPlanningProgressStore([
+      {
+        handoffId: 'h1',
+        fromSessionId: 'root',
+        sessionId: 'pm1',
+        layer: 'pm1',
+        stage: 'plan',
+        stageLabel: '生成方案 Plan',
+        status: 'calling',
+        attempt: 1,
+        stageStartedAt: now - 60_000,
+        attemptStartedAt: now - 60_000,
+        heartbeatAt: now - 41_000,
+        updatedAt: now - 41_000,
+      },
+    ]);
+    const entry = useTeamPlanningProgressStore.getState().entries.get('h1');
+    expect(entry?.heartbeatAt).toBe(now);
+    expect(entry?.updatedAt).toBe(now);
+  });
+
   it('规划心跳计入 useTeamRunState 的最后活动时间，避免长调用被判为停滞', () => {
     setLayerTree();
     const old = Date.now() - 10 * 60_000;

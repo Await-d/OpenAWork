@@ -117,7 +117,10 @@ export { TeamModelBindingUnavailableError } from './stream-error-handler.js';
 import { parseSessionMetadataJson } from '../session/session-workspace-metadata.js';
 import { validateWorkspacePath } from '../workspace/workspace-paths.js';
 import { resolveUnboundSessionWorkspaceFallback } from '../workspace/workspace-safety.js';
-import { resolveSessionWorkspacePath } from '../session/session-workspace-resolution.js';
+import {
+  resolveSessionWorkspacePath,
+  resolveSessionWorkspaceResolution,
+} from '../session/session-workspace-resolution.js';
 import { resolveFrozenWorkspaceContext } from '../session/workspace-context-snapshot.js';
 import { resolveFrozenTeamInstructionStack } from '../session/team-instruction-snapshot.js';
 import {
@@ -135,7 +138,7 @@ import {
 } from './stream-cancellation.js';
 import { listSessionTodos } from '../tools/todo-tools.js';
 import { isGatewayInternalRequestKey } from '../handoff/store/handoff-store.js';
-import { classifyDiscussionIntent } from '../handoff/capability/discussion-intent.js';
+import { classifyDiscussionModeByAi } from '../handoff/capability/discussion-intent.js';
 import { discardPendingControlSignals } from '../handoff/store/inbound-store.js';
 import {
   acquireSessionRunSlot,
@@ -1357,10 +1360,14 @@ export function resolveStreamUserVisibleMessage(input: {
   return input.displayMessage ?? input.requestMessage;
 }
 
-export function resolveStreamInteractionModes(input: {
+export async function resolveStreamInteractionModes(input: {
   metadataJson: string;
   requestData: StreamRequest;
-}): StreamInteractionModes {
+  userId?: string;
+  sessionId?: string;
+  /** 测试注入口：生产默认走辅助 LLM + 结构化工具调用。 */
+  classifyDiscussionMode?: (message: string) => Promise<{ discussOnly: boolean }>;
+}): Promise<StreamInteractionModes> {
   const metadata = parseSessionMetadataJson(input.metadataJson);
   // 来源托管会话（渠道 / 定时任务）没有对话模式：**请求级与 metadata 一律忽略**。
   //
@@ -1404,11 +1411,79 @@ export function resolveStreamInteractionModes(input: {
     (typeof metadata['clarificationIntent'] === 'string' &&
       metadata['clarificationIntent'].trim().length > 0) ||
     typeof input.requestData.teamTaskThreadId === 'string';
-  const autoDiscussionMode =
+  // 普通用户会话的方案讨论保护：是否「只是讨论方案」由 AI 结构化判定，
+  // 不再用关键词正则（见 capability/discussion-intent.ts）。AI 不可用/无配置时
+  // 保持请求自己的对话模式（fail-open），不阻断正常发送。
+  let autoDiscussionMode = false;
+  const message = input.requestData.message;
+  const needsDiscussionCheck =
     !isTeamOrDerivedSession &&
     (requestedDialogueMode === 'coding' || requestedDialogueMode === 'programmer') &&
-    typeof input.requestData.message === 'string' &&
-    classifyDiscussionIntent(input.requestData.message).isDiscussion;
+    typeof message === 'string' &&
+    message.trim().length > 0;
+  if (needsDiscussionCheck && typeof message === 'string') {
+    try {
+      let decision: { discussOnly: boolean } | null = null;
+      if (input.classifyDiscussionMode) {
+        decision = await input.classifyDiscussionMode(message);
+      } else if (input.userId) {
+        const userId = input.userId;
+        const { resolveAuxiliaryLlmConfig } = await import('../provider/auxiliary-llm-config.js');
+        const { requestWorkflowLlmObject } = await import('./workflow-llm.js');
+        const llmConfig = await resolveAuxiliaryLlmConfig(userId);
+        if (llmConfig) {
+          decision = await classifyDiscussionModeByAi({
+            message,
+            callDecision: ({ system, prompt, toolName, toolDescription, schema, signal }) =>
+              requestWorkflowLlmObject({
+                apiBaseUrl: llmConfig.apiBaseUrl,
+                apiKey: llmConfig.apiKey,
+                model: llmConfig.model,
+                ...(llmConfig.providerType ? { providerType: llmConfig.providerType } : {}),
+                ...(llmConfig.upstreamProtocol
+                  ? { upstreamProtocol: llmConfig.upstreamProtocol }
+                  : {}),
+                ...(llmConfig.openaiFastMode === true ? { openaiFastMode: true } : {}),
+                signal,
+                system,
+                prompt,
+                schema,
+                toolName,
+                toolDescription,
+                temperature: 0.1,
+                usageContext: {
+                  userId,
+                  sessionId: input.sessionId ?? '',
+                  layer: null,
+                  ...(typeof input.requestData.clientRequestId === 'string'
+                    ? { clientRequestId: input.requestData.clientRequestId }
+                    : {}),
+                  ...(typeof llmConfig.inputPricePerMillion === 'number'
+                    ? { inputPricePerMillion: llmConfig.inputPricePerMillion }
+                    : {}),
+                  ...(typeof llmConfig.outputPricePerMillion === 'number'
+                    ? { outputPricePerMillion: llmConfig.outputPricePerMillion }
+                    : {}),
+                  ...(typeof llmConfig.cacheReadPricePerMillion === 'number'
+                    ? { cacheReadPricePerMillion: llmConfig.cacheReadPricePerMillion }
+                    : {}),
+                  ...(typeof llmConfig.cacheWritePricePerMillion === 'number'
+                    ? { cacheWritePricePerMillion: llmConfig.cacheWritePricePerMillion }
+                    : {}),
+                },
+              }),
+          });
+        }
+      }
+      autoDiscussionMode = decision?.discussOnly === true;
+    } catch (err) {
+      logGatewayWarn(
+        `[stream] 方案讨论模式 AI 判定失败，保持原对话模式：${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+    }
+  }
 
   return {
     dialogueMode: autoDiscussionMode ? 'clarify' : requestedDialogueMode,
@@ -2425,9 +2500,11 @@ export async function handleStreamRequest(input: {
         }),
     });
   })();
-  const interactionModes = resolveStreamInteractionModes({
+  const interactionModes = await resolveStreamInteractionModes({
     metadataJson: input.sessionContext.metadataJson,
     requestData,
+    userId: input.user.sub,
+    sessionId: input.sessionId,
   });
   const sessionMeta = parseSessionMetadataJson(input.sessionContext.metadataJson);
   const runtimePolicy = resolveSessionRuntimePolicy(sessionMeta);
@@ -2940,10 +3017,6 @@ export async function handleStreamRequest(input: {
           sessionMeta,
           roleLayer: sessionRoleLayer,
           runtimePolicy,
-          // 与提示词同源：本轮对话模式以请求为准（元数据兜底），工具面必须跟它收敛。
-          // 典型场景：澄清共识确认后会话元数据已切到 coding，而客户端仍带着 clarify
-          // 发请求——此时若只按元数据过滤，就会出现"澄清提示词 + 写工具"的错配。
-          dialogueMode: interactionModes.dialogueMode,
           baseTools,
           dynamicToolDefs,
           deferToolLoading:
@@ -2963,11 +3036,12 @@ export async function handleStreamRequest(input: {
         typeof sessionMeta['teamWorkspaceId'] === 'string' ? sessionMeta['teamWorkspaceId'] : null;
       // 递归解析 workingDirectory：子 session 可能没有直接设置，
       // 需要通过 DB 列 team_parent_session_id 向上查找父 session 链。
-      const workingDirectoryForStack = resolveSessionWorkspacePath({
+      const workspaceResolutionForStack = resolveSessionWorkspaceResolution({
         metadataJson: input.sessionContext.metadataJson,
         sessionId: input.sessionId,
         userId: input.user.sub,
       });
+      const workingDirectoryForStack = workspaceResolutionForStack?.path ?? null;
       const stepTeamStack = wl.start('stream.team-instruction-stack');
       // 会话级冻结（对齐 `workspaceCtx` 的基线语义）：这一段进 **stable** system 前缀，
       // 而它读的 `.agentdocs/*` / `user_memory_md` / workspace knowledge 在会话内
@@ -2983,6 +3057,7 @@ export async function handleStreamRequest(input: {
           buildTeamInstructionStack({
             userId: input.user.sub,
             workspaceRoot: workingDirectoryForStack,
+            workspaceRemote: workspaceResolutionForStack?.remote === true,
             teamWorkspaceId: teamWorkspaceIdForStack,
             roleLayer: sessionRoleLayer,
           }).then((result) => result.stableBlock),

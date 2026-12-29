@@ -1,16 +1,9 @@
 /**
- * 工作区 MCP 白名单的**入口同源守卫**。
+ * 工作区 MCP 策略在执行路径的同源守卫。
  *
- * 同一个会话有三条路径会算 MCP 可见面：
- *   1. `routes/stream.ts`          —— flat 模式（chat / team 的扁平工具注入）
- *   2. `routes/stream-runtime.ts`  —— flat 模式（审批续跑 / 后台派遣）
- *   3. `tools/sandbox/task-reference.ts` 的 `buildSessionMcpExecutionScope`
- *      —— legacy 模式（`mcp_list_tools` / `mcp_call` / 扁平工具的执行作用域）
- *
- * 只改其中一部分时，工作区默认白名单会在另一部分**静默失效**：现场形态就是
- * 「flat 模式生效、legacy 部署完全看不到效果」，而两条路径都不会报错。这条测试
- * 用源码级断言钉住「三个入口必须共用 `resolveSessionMcpPolicyForSession`」，
- * 将来新增第四条路径时它会失败，提醒改的人一起接上。
+ * 工具声明阶段由 `stream-round-context.ts` 负责组装，现按要求不再套工作区 MCP 白名单；
+ * `task-reference.ts` 的 legacy 执行路径仍必须调用 `resolveSessionMcpPolicyForSession`，
+ * 以保持 MCP 工具执行作用域与配置策略一致。
  *
  * 断言的是**结构**（谁调了谁）而不是行为——行为由 `workspace-mcp-defaults.test.ts`
  * 的纯函数用例覆盖，两者分工不同。
@@ -25,7 +18,7 @@ function readSource(relativePath: string): string {
   return readFileSync(new URL(relativePath, SRC_ROOT), 'utf8');
 }
 
-const ENTRY_FILES = ['routes/stream-round-context.ts', 'tools/sandbox/task-reference.ts'] as const;
+const EXECUTION_SCOPE_FILES = ['tools/sandbox/task-reference.ts'] as const;
 
 /**
  * 流式两条入口（正常轮 / 审批续跑）**不再各自实现** flat MCP 展开：它们把工具面
@@ -36,8 +29,8 @@ const ENTRY_FILES = ['routes/stream-round-context.ts', 'tools/sandbox/task-refer
  */
 const TOOL_SURFACE_CALLERS = ['routes/stream.ts', 'routes/stream-runtime.ts'] as const;
 
-describe('工作区 MCP 白名单的入口同源', () => {
-  for (const file of ENTRY_FILES) {
+describe('工作区 MCP 策略的执行范围同源', () => {
+  for (const file of EXECUTION_SCOPE_FILES) {
     it(`${file} 走 resolveSessionMcpPolicyForSession`, () => {
       expect(readSource(file)).toMatch(/resolveSessionMcpPolicyForSession/);
     });
@@ -61,11 +54,9 @@ describe('工作区 MCP 白名单的入口同源', () => {
     }
   });
 
-  it('task-reference.ts 不再自行拼装 allowedServerIds', () => {
-    // 历史实现：`if (requested.length > 0 || isTeamSession) return { allowedServerIds: [...] }`。
-    // 这段一旦回归，legacy 路径就会绕过工作区默认。
+  it('Team 执行作用域不再叠加 workspace / requested MCP 白名单', () => {
     const source = readSource('tools/sandbox/task-reference.ts');
-    expect(source).not.toMatch(/allowedServerIds:\s*\[\.\.\.mcpScope\.requestedMcpServers\]/);
-    expect(source).not.toMatch(/requestedMcpServers\.length\s*>\s*0\s*\|\|/);
+    const body = source.slice(source.indexOf('export function buildSessionMcpExecutionScope('));
+    expect(body).toMatch(/mcpScope\.isTeamSession\s*\?\s*undefined/);
   });
 });

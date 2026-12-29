@@ -6,8 +6,8 @@ import type {
   SessionFileReviewDecisionRecord,
 } from './session-file-review-decision-store.js';
 
-export const fileChangesQuerySchema = z.object({
-  includeText: z
+function booleanQuerySchema() {
+  return z
     .preprocess((value) => {
       if (value === undefined) return undefined;
       if (typeof value === 'boolean') return value;
@@ -18,11 +18,16 @@ export const fileChangesQuerySchema = z.object({
       }
       return value;
     }, z.boolean().optional())
-    .default(false),
+    .default(false);
+}
+
+export const fileChangesQuerySchema = z.object({
+  includeDescendants: booleanQuerySchema(),
+  includeText: booleanQuerySchema(),
 });
 
 export function toPublicFileDiff(
-  diff: ReturnType<typeof listSessionFileDiffs>[number],
+  diff: ReturnType<typeof listSessionFileDiffs>[number] & { sessionId?: string },
   includeText: boolean,
 ) {
   return includeText
@@ -38,7 +43,18 @@ export function toPublicFileDiff(
         ...(diff.toolCallId ? { toolCallId: diff.toolCallId } : {}),
         ...(diff.sourceKind ? { sourceKind: diff.sourceKind } : {}),
         ...(diff.guaranteeLevel ? { guaranteeLevel: diff.guaranteeLevel } : {}),
+        ...(diff.sessionId ? { sessionId: diff.sessionId } : {}),
       };
+}
+
+function buildReviewDecisionKey(input: {
+  filePath: string;
+  requestId: string;
+  sessionId?: string | null;
+}): string {
+  return input.sessionId
+    ? `${input.sessionId}\u0000${input.requestId}\u0000${input.filePath}`
+    : `${input.requestId}\u0000${input.filePath}`;
 }
 
 export function buildReviewDecisionIndex(
@@ -46,16 +62,35 @@ export function buildReviewDecisionIndex(
 ): Map<string, SessionFileReviewDecisionRecord> {
   const index = new Map<string, SessionFileReviewDecisionRecord>();
   for (const decision of decisions) {
-    index.set(`${decision.requestId}\u0000${decision.filePath}`, decision);
+    // 单会话路径的 diff 不带 sessionId，用两段键兼容；团队合并视图的 diff 带
+    // sessionId，必须用三段键隔离，避免两个子会话恰好复用同一 requestId + 文件
+    // 时互相覆盖审查状态。
+    index.set(buildReviewDecisionKey(decision), decision);
+    index.set(
+      buildReviewDecisionKey({
+        filePath: decision.filePath,
+        requestId: decision.requestId,
+        sessionId: null,
+      }),
+      decision,
+    );
   }
   return index;
 }
 
-export function withFileReview<T extends { file: string; requestId?: string }>(
+export function withFileReview<T extends { file: string; requestId?: string; sessionId?: string }>(
   diff: T,
   index: Map<string, SessionFileReviewDecisionRecord>,
 ): T & { reviewStatus?: SessionFileReviewDecision; revertRequestId?: string | null } {
-  const review = diff.requestId ? index.get(`${diff.requestId}\u0000${diff.file}`) : undefined;
+  const review = diff.requestId
+    ? index.get(
+        buildReviewDecisionKey({
+          filePath: diff.file,
+          requestId: diff.requestId,
+          sessionId: diff.sessionId,
+        }),
+      )
+    : undefined;
   if (!review) {
     return diff;
   }
@@ -85,8 +120,9 @@ export function toPublicSnapshot(input: {
   snapshot: {
     clientRequestId?: string;
     createdAt: string;
-    files?: ReturnType<typeof listSessionFileDiffs>;
+    files?: Array<ReturnType<typeof listSessionFileDiffs>[number] & { sessionId?: string }>;
     scopeKind: 'request' | 'backup' | 'scope' | 'unknown';
+    sessionId?: string;
     snapshotRef: string;
     summary: {
       additions: number;
@@ -109,6 +145,7 @@ export function toPublicSnapshot(input: {
         snapshotRef: input.snapshot.snapshotRef,
         clientRequestId: input.snapshot.clientRequestId,
         scopeKind: input.snapshot.scopeKind,
+        ...(input.snapshot.sessionId ? { sessionId: input.snapshot.sessionId } : {}),
         summary: {
           files: input.snapshot.summary.files,
           additions: input.snapshot.summary.additions,

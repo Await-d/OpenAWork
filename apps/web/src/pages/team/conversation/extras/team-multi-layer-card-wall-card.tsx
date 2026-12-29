@@ -1,5 +1,6 @@
 import {
   useCallback,
+  useEffect,
   useMemo,
   useRef,
   useState,
@@ -9,6 +10,12 @@ import {
 import { InlinePermissionQuickBar } from '../../../../components/chat/session/ChatPageSections.js';
 import type { ResolveInlinePermissionActionsFn } from '../../../../components/chat/session/ChatPageSections.js';
 import type { ChatMessage } from '../../../../components/conversation-runtime/messages/support.js';
+import { useTeamPlanningProgressStore } from '../../../../stores/team/team-events.js';
+import {
+  formatPlanningProgressDuration,
+  formatPlanningProgressHeartbeat,
+  formatPlanningProgressSummary,
+} from '../../runtime/data/planning-progress-display.js';
 import {
   getRoleLayerIdentity,
   getRoleLayerIdentityFromAgentId,
@@ -157,6 +164,29 @@ export function LayerRoleCard({
   const streamHasContent = hasStreamContent(streaming);
   const status = resolveCardStatus(instance);
   const tone = STATUS_TONES[status];
+  const planningProgressEntries = useTeamPlanningProgressStore((state) => state.entries);
+  const primarySessionId = instance.sessionIds[0] ?? null;
+  const planningProgress = useMemo(() => {
+    if (!primarySessionId) return null;
+    for (const entry of planningProgressEntries.values()) {
+      if (entry.sessionId === primarySessionId) return entry;
+    }
+    return null;
+  }, [planningProgressEntries, primarySessionId]);
+  const planningHandoffId = planningProgress?.handoffId ?? null;
+  const [planningNow, setPlanningNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!planningHandoffId) return undefined;
+    setPlanningNow(Date.now());
+    const timer = setInterval(() => setPlanningNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [planningHandoffId]);
+  const planningSummary = planningProgress
+    ? formatPlanningProgressSummary(planningProgress, planningNow)
+    : null;
+  const planningStageElapsed = planningProgress
+    ? formatPlanningProgressDuration(Math.max(0, planningNow - planningProgress.stageStartedAt))
+    : null;
   const key = instanceKey(instance);
   const displayName = instance.displayName ?? identity.label;
   // 实例名与层级同名时（接待层 / 规划层 / 管控层…）副行不再重复一遍层级名，
@@ -197,8 +227,21 @@ export function LayerRoleCard({
 
   const sourceIdentity = instance.sourceLayer ? getRoleLayerIdentity(instance.sourceLayer) : null;
   const showTypingPlaceholder = streaming !== null && !streamHasContent;
-  const liveActive = streaming !== null || status === 'running';
-  const liveDetail = streaming ? (streamHasContent ? '正在实时输出' : '正在思考…') : '正在处理…';
+  const liveActive = streaming !== null || status === 'running' || planningProgress !== null;
+  const liveStatusLabel = planningProgress
+    ? planningProgress.status === 'retrying'
+      ? '等待重试'
+      : '上游规划中'
+    : '执行中';
+  const liveDetail = planningProgress
+    ? planningProgress.status === 'retrying'
+      ? `「${planningProgress.stageLabel}」第 ${planningProgress.attempt + 1} 次模型调用 · 阶段耗时 ${planningStageElapsed}${planningProgress.reason ? ` · ${planningProgress.reason}` : ''}`
+      : `正在调用规划模型「${planningProgress.stageLabel}」 · 第 ${planningProgress.attempt} 次模型调用 · 阶段耗时 ${planningStageElapsed} · 最近心跳 ${formatPlanningProgressHeartbeat(planningProgress.heartbeatAt, planningNow)}`
+    : streaming
+      ? streamHasContent
+        ? '正在实时输出'
+        : '正在思考…'
+      : '正在处理…';
 
   // 权限请求按实例的 session 归位（见 selectPendingPermissions 注释）。
   const cardPermissions = selectPendingPermissions(pendingPermissions, instance);
@@ -359,7 +402,13 @@ export function LayerRoleCard({
       </header>
 
       {liveActive ? (
-        <div style={LIVE_STATUS_STRIP_STYLE} role="status" aria-label={`执行中：${liveDetail}`}>
+        <div
+          style={LIVE_STATUS_STRIP_STYLE}
+          role="status"
+          aria-label={`${liveStatusLabel}：${liveDetail}`}
+          title={planningSummary ?? liveDetail}
+          data-planning-stage={planningProgress?.stage}
+        >
           <span
             aria-hidden="true"
             style={
@@ -372,7 +421,7 @@ export function LayerRoleCard({
               } as CSSProperties
             }
           />
-          <span style={LIVE_STATUS_LABEL_STYLE}>执行中</span>
+          <span style={LIVE_STATUS_LABEL_STYLE}>{liveStatusLabel}</span>
           <span style={LIVE_STATUS_DETAIL_STYLE}>{liveDetail}</span>
         </div>
       ) : null}
@@ -538,7 +587,7 @@ export function LayerRoleCard({
               className="team-v2-control team-v2-control--surface"
               style={CARD_ACTION_STYLE}
               onClick={handleOpenSession}
-              title="在底部面板打开该角色的完整会话"
+              title="打开该角色的完整会话"
               aria-label={`打开${displayName}的完整会话`}
             >
               完整会话

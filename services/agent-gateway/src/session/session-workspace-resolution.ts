@@ -45,6 +45,69 @@ export function resolveSessionWorkspaceResolution(input: {
   });
 }
 
+function normalizeWorkspaceComparisonPath(value: string): string {
+  const trimmed = value.trim();
+  if (trimmed === '/') return '/';
+  return trimmed.replace(/\/+$/, '');
+}
+
+/**
+ * 旧版团队子会话可能只继承了 `workingDirectory` 而没继承 `sshConnectionId`：
+ * 沿父链找同一工作目录的 SSH 绑定，避免把远端路径误判成本机路径。
+ * 只比较同工作目录，避免把已显式切回本地（路径不同）的会话误标为远端。
+ */
+function hasAncestorSshBindingForWorkspace(input: {
+  sessionId: string;
+  userId: string;
+  workingDirectory: string;
+}): boolean {
+  let currentSessionId: string | null = input.sessionId;
+  const seen = new Set<string>();
+  for (let depth = 0; depth < 8 && currentSessionId; depth += 1) {
+    if (seen.has(currentSessionId)) return false;
+    seen.add(currentSessionId);
+    const row: { metadata_json: string | null; team_parent_session_id: string | null } | undefined =
+      sqliteGet<{
+        metadata_json: string | null;
+        team_parent_session_id: string | null;
+      }>(
+        `SELECT metadata_json, team_parent_session_id
+         FROM sessions
+        WHERE id = ? AND user_id = ?
+        LIMIT 1`,
+        [currentSessionId, input.userId],
+      );
+    if (!row) return false;
+    const metadata = parseSessionMetadataJson(
+      sanitizeSessionMetadataJson(row.metadata_json ?? '{}'),
+    );
+    const sshConnectionId = extractSessionSshConnectionId(metadata);
+    if (sshConnectionId) {
+      const ancestorWorkspace = extractSessionWorkingDirectory(metadata);
+      if (
+        ancestorWorkspace &&
+        normalizeWorkspaceComparisonPath(ancestorWorkspace) ===
+          normalizeWorkspaceComparisonPath(input.workingDirectory)
+      ) {
+        return true;
+      }
+    }
+    if (
+      Object.prototype.hasOwnProperty.call(metadata, 'sshConnectionId') &&
+      metadata['sshConnectionId'] === null
+    ) {
+      return false;
+    }
+    const metadataParent =
+      typeof metadata['parentSessionId'] === 'string' ? metadata['parentSessionId'].trim() : '';
+    const nextSessionId: string =
+      (row.team_parent_session_id && row.team_parent_session_id.trim()) || metadataParent;
+    if (!nextSessionId || nextSessionId === currentSessionId) return false;
+    currentSessionId = nextSessionId;
+  }
+  return false;
+}
+
 function resolveSessionWorkspaceResolutionRecursive(input: {
   metadataJson: string;
   seenSessionIds: Set<string>;
@@ -55,11 +118,21 @@ function resolveSessionWorkspaceResolutionRecursive(input: {
 
   const directWorkspacePath = extractSessionWorkingDirectory(parsedMetadata);
   if (directWorkspacePath) {
-    // `remote` 取「提供该路径的会话」自身的绑定：子会话可能不带 sshConnectionId
-    // 而沿父链继承，此时真正决定路径语义的是父会话那一层。
+    // `remote` 优先取会话自身绑定；旧数据子会话可能只继承了 workingDirectory，
+    // 此时沿父链找同工作目录的 SSH 绑定（显式 `sshConnectionId: null` 表示已切回本地）。
+    const hasOwnSshKey = Object.prototype.hasOwnProperty.call(parsedMetadata, 'sshConnectionId');
+    const ownSshConnectionId = extractSessionSshConnectionId(parsedMetadata);
+    const remote =
+      ownSshConnectionId !== null ||
+      (!hasOwnSshKey &&
+        hasAncestorSshBindingForWorkspace({
+          sessionId: input.sessionId,
+          userId: input.userId,
+          workingDirectory: directWorkspacePath,
+        }));
     return {
       path: directWorkspacePath,
-      remote: extractSessionSshConnectionId(parsedMetadata) !== null,
+      remote,
     };
   }
 

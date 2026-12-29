@@ -333,6 +333,7 @@ export interface ConvergeResult {
   durationMs: number;
   hasCriticalDeviations: boolean;
   report: string;
+  appendedTasks?: Array<{ taskId: string; title: string }>;
 }
 
 export interface ConstitutionLoadResult {

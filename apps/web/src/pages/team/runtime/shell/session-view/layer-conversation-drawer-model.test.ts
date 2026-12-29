@@ -89,6 +89,24 @@ describe('buildLayerDrawerItems', () => {
     expect(items.map((item) => item.label)).toEqual(['执行 1', '执行 2']);
     expect(items[0]?.layerLabel).toBe('执行层');
   });
+
+  it('同层重名角色追加序号，不同层的同名角色互不影响', () => {
+    const items = buildLayerDrawerItems({
+      nodes: [
+        makeNode({ sessionId: 't-1', roleLayer: 'tester', displayName: '测试验证工程师' }),
+        makeNode({ sessionId: 't-2', roleLayer: 'tester', displayName: '测试验证工程师' }),
+        makeNode({ sessionId: 't-3', roleLayer: 'tester', displayName: '测试验证工程师' }),
+        makeNode({ sessionId: 'e-1', roleLayer: 'executor', displayName: '测试验证工程师' }),
+      ],
+    });
+
+    expect(items.filter((item) => item.layerKey === 'tester').map((item) => item.label)).toEqual([
+      '测试验证工程师 #1',
+      '测试验证工程师 #2',
+      '测试验证工程师 #3',
+    ]);
+    expect(items.find((item) => item.sessionId === 'e-1')?.label).toBe('测试验证工程师');
+  });
 });
 
 describe('groupLayerDrawerItems', () => {

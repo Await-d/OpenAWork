@@ -20,6 +20,7 @@ import type {
   BrowserLiveErrorPayload,
   BrowserLiveInputMessage,
   BrowserLiveNodePayload,
+  BrowserLivePageExtractPayload,
   BrowserLiveScrollPayload,
   BrowserLiveTouchPoint,
 } from '@openAwork/shared';
@@ -59,6 +60,15 @@ const WS_OPEN = 1;
 
 /** JPEG 质量上限（CDP 只接受 0–100）。 */
 const MAX_SCREENCAST_QUALITY = 100;
+
+/**
+ * `page.extract` 单次返回的文本上限。
+ *
+ * 前端引用块只保留最近/前 8000 字符左右，但选区可能跨整篇文档；服务端先截到
+ * 20000 字符，避免超长正文撑爆 WS 消息与前端解析（与 `MAX_INSERT_TEXT_CHARS`
+ * 的输入方向相反，输出方向需要更大的余量）。
+ */
+const MAX_PAGE_EXTRACT_CHARS = 20_000;
 
 /**
  * 客户端协商的帧盒上限（物理像素）。
@@ -559,6 +569,14 @@ function parseControlMessage(value: JsonObject): BrowserLiveControlMessage | nul
     return { ch: 'control', action: 'copySelection' };
   }
 
+  if (action === 'page.extract') {
+    const scope = value['scope'];
+    if (scope !== 'selection' && scope !== 'page') {
+      return null;
+    }
+    return { ch: 'control', action: 'page.extract', scope };
+  }
+
   if (action === 'screenshot') {
     if (!isOptionalBoolean(value['fullPage'])) {
       return null;
@@ -810,6 +828,25 @@ async function handleControlMessage(input: {
       // 没有实现 selectedText 的会话（测试替身）回空串，前端按「无选区」处理。
       const text = (await handle.session.selectedText?.()) ?? '';
       sink.send(buildEnvelope('clipboard', { text }));
+      return;
+    }
+    case 'page.extract': {
+      // 引用到对话的远端文本：走独立 `pageExtract` 通道，不做剪贴板副作用。
+      // 老会话 / 测试替身缺少对应方法时返回空串，由前端提示「没有可引用内容」。
+      try {
+        const raw =
+          message.scope === 'selection'
+            ? ((await handle.session.selectedText?.()) ?? '')
+            : ((await handle.session.pageText?.()) ?? '');
+        const payload: BrowserLivePageExtractPayload = {
+          scope: message.scope,
+          text: raw.length > MAX_PAGE_EXTRACT_CHARS ? raw.slice(0, MAX_PAGE_EXTRACT_CHARS) : raw,
+        };
+        sink.send(buildEnvelope('pageExtract', payload));
+      } catch (error) {
+        void error;
+        safeSendEnvelope(socket, buildErrorEnvelope('PAGE_EXTRACT_FAILED', '读取页面内容失败。'));
+      }
       return;
     }
     case 'pick': {

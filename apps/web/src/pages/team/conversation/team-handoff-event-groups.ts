@@ -45,6 +45,17 @@ export function buildTeamHandoffEventGroups(
           toRoleLayer: handoff.toRoleLayer,
           payload: {},
         });
+      const targetSessionId =
+        handoff.toSessionId ??
+        (handoff.sessionId && handoff.sessionId !== handoff.fromSessionId
+          ? handoff.sessionId
+          : null);
+      const claimedByLabel =
+        (targetSessionId ? input.layerNodes.get(targetSessionId)?.displayName?.trim() : '') || null;
+      const terminal =
+        handoff.state === 'completed' ||
+        handoff.state === 'failed' ||
+        handoff.state === 'cancelled';
       return {
         kind: 'handoff-event',
         key: `handoff-event:${handoff.id}`,
@@ -58,6 +69,9 @@ export function buildTeamHandoffEventGroups(
           summary: friendlySummary,
           failureReason:
             handoff.state === 'failed' ? humanizeTeamFailureReason(handoff.failureReason) : null,
+          startedAt: handoff.startedAt ?? handoff.createdAt ?? null,
+          endedAt: handoff.endedAt ?? (terminal ? handoff.updatedAt : null),
+          claimedByLabel,
         },
       };
     })

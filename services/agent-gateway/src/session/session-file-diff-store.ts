@@ -6,6 +6,7 @@ import type {
   ToolCallObservabilityAnnotation,
 } from '@openAwork/shared';
 import { WORKSPACE_ROOT, sqliteAll, sqliteGet, sqliteRun } from '../infra/db.js';
+import { buildSqlitePlaceholders, chunkSqliteBindValues } from '../infra/sqlite-batch.js';
 import {
   captureBeforeWriteBackup,
   readSessionFileBackupContent,
@@ -209,6 +210,90 @@ export async function listSessionFileDiffsWithText(input: {
     sessionId: input.sessionId,
     userId: input.userId,
   });
+}
+
+export type SessionFileDiffWithSession = FileDiffContent & { sessionId: string };
+
+interface SessionFileDiffRowWithSession extends SessionFileDiffRow {
+  _rowid: number;
+  session_id: string;
+}
+
+function listSessionFileDiffRowsForSessions(input: {
+  sessionIds: readonly string[];
+  userId: string;
+}): SessionFileDiffRowWithSession[] {
+  if (input.sessionIds.length === 0) {
+    return [];
+  }
+  const rows: SessionFileDiffRowWithSession[] = [];
+  for (const batch of chunkSqliteBindValues(input.sessionIds, 1)) {
+    const placeholders = buildSqlitePlaceholders(batch.length, ', ');
+    rows.push(
+      ...sqliteAll<SessionFileDiffRowWithSession>(
+        `SELECT rowid AS _rowid, session_id, client_request_id, file_path, before_backup_id, after_backup_id, additions, deletions, status, source_kind, guarantee_level, observability_json, backup_before_ref_json, backup_after_ref_json, tool_name, tool_call_id, request_id, workspace_root, created_at
+         FROM session_file_diffs
+         WHERE user_id = ? AND session_id IN (${placeholders})`,
+        [input.userId, ...batch],
+      ),
+    );
+  }
+  rows.sort((left, right) => {
+    if (left.created_at !== right.created_at) {
+      return left.created_at < right.created_at ? 1 : -1;
+    }
+    // `created_at` 只有秒级精度；同一秒内多次写入（尤其来自不同子会话）必须用
+    // 插入顺序（rowid）决定先后，否则合并视图的「最新 after / 块回滚」会随机错位。
+    if (left._rowid !== right._rowid) {
+      return right._rowid - left._rowid;
+    }
+    return left.file_path.localeCompare(right.file_path);
+  });
+  return rows;
+}
+
+/**
+ * 读取一个会话子树（多个 session_id）的文件变更，并按时间全局倒序返回。
+ *
+ * 每条结果带 `sessionId` 归属，供团队「变更」tab 把合并结果里的审查 / 回滚操作
+ * 路由回实际产生该变更的会话（备份、review decision、revert diff 都存在那个会话下）。
+ */
+export function listSessionsFileDiffs(input: {
+  sessionIds: readonly string[];
+  userId: string;
+}): SessionFileDiffWithSession[] {
+  return listSessionFileDiffRowsForSessions(input).map((row) => ({
+    ...mapSessionFileDiffRow(row),
+    sessionId: row.session_id,
+  }));
+}
+
+export async function listSessionsFileDiffsWithText(input: {
+  sessionIds: readonly string[];
+  userId: string;
+}): Promise<SessionFileDiffWithSession[]> {
+  const results: SessionFileDiffWithSession[] = [];
+  for (const row of listSessionFileDiffRowsForSessions(input)) {
+    const beforeText = row.before_backup_id
+      ? await readSessionFileBackupContent({
+          backupId: row.before_backup_id,
+          sessionId: row.session_id,
+          userId: input.userId,
+        })
+      : null;
+    const afterText = row.after_backup_id
+      ? await readSessionFileBackupContent({
+          backupId: row.after_backup_id,
+          sessionId: row.session_id,
+          userId: input.userId,
+        })
+      : null;
+    results.push({
+      ...mapSessionFileDiffRow(row, beforeText ?? undefined, afterText ?? undefined),
+      sessionId: row.session_id,
+    });
+  }
+  return results;
 }
 
 export function listRequestFileDiffs(input: {

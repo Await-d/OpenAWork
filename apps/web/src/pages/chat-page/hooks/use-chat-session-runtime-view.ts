@@ -99,6 +99,20 @@ export function useChatSessionRuntimeView(deps: UseChatSessionRuntimeViewDeps) {
       return null;
     }
 
+    // 有待处理交互（权限/提问）或网关已判 paused 时，会话实质处于暂停态，必须最先返回。
+    //
+    // 不能放在「刚发送 5 秒」宽限之后：提问/审批可能在发送后几秒内就到达（首轮工具调用
+    // 很快），而 pausedForQuestion 分支不会重置 activeStreamStartedAt。若被宽限吞掉，
+    // remoteSessionBusyState 会短暂变成 null，composer 误判空闲、用户一按发送就撞
+    // SESSION_PENDING_INTERACTION。同时这里也负责让下面的 /recovery 轮询保持开启，
+    // 否则前端学不到服务端的 paused 状态，只能整页刷新。
+    if (pendingPermissions.length > 0 || pendingQuestions.length > 0) {
+      return 'paused';
+    }
+    if (sessionStateStatus === 'paused') {
+      return 'paused';
+    }
+
     // 如果刚发送消息（5秒内），不显示"正在重新接入"提示
     // 这是正常的发送流程，不是远程流恢复场景
     const timeSinceStreamStart =
@@ -107,20 +121,12 @@ export function useChatSessionRuntimeView(deps: UseChatSessionRuntimeViewDeps) {
       return null;
     }
 
-    // 有待处理交互（权限/提问）时，会话实质处于 paused；必须在这里返回，
-    // 否则下面的 idle 提前返回会让 remoteSessionBusyState 变成 null，
-    // 进而关闭 /recovery 轮询（见下方 useEffect 的门控），前端就再也学不到
-    // 服务端的 paused 状态，只能整页刷新。
-    if (pendingPermissions.length > 0 || pendingQuestions.length > 0) {
-      return 'paused';
-    }
-
     // 如果会话状态是 idle 且没有 active stream，不应该显示忙碌状态
     if (sessionStateStatus === 'idle' && recoveryActiveStream === null) {
       return null;
     }
 
-    if (sessionStateStatus === 'running' || sessionStateStatus === 'paused') {
+    if (sessionStateStatus === 'running') {
       return sessionStateStatus;
     }
 

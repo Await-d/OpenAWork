@@ -13,6 +13,8 @@ import {
 } from '@openAwork/shared';
 import {
   buildUserInputFileRelativePath,
+  buildBoundedUserInputPromptText,
+  findUserInputFileMeta,
   maybeOffloadUserInputContent,
   resolveOffloadWorkspaceRoot,
   resolveUserInputFileThresholdChars,
@@ -377,6 +379,57 @@ describe('buildUserInputFileIndexText', () => {
     });
     expect(text).not.toContain('章节索引');
     expect(text).toContain('开头摘录：纯文本开头');
+  });
+
+  it('无 read 工具场景使用不含 read 指引的索引文本', () => {
+    const meta = writeUserInputFileToWorkspace({ workspaceRoot, text: LONG_TEXT });
+    expect(meta).not.toBeNull();
+    if (!meta) return;
+    const text = buildUserInputFileIndexText(meta, { readToolAvailable: false });
+    expect(text).toContain('[用户长输入已自动转为文件索引]');
+    expect(text).toContain(meta.path);
+    expect(text).not.toContain('请先用 read 工具');
+  });
+});
+
+describe('buildBoundedUserInputPromptText', () => {
+  it('输出索引 + 有界首尾节选，中间段不进入 prompt', () => {
+    const marker = 'MIDDLE_MARKER_123';
+    const text = `${'前'.repeat(5000)}${marker}${'后'.repeat(5000)}`;
+    const meta = writeUserInputFileToWorkspace({ workspaceRoot, text });
+    expect(meta).not.toBeNull();
+    if (!meta) return;
+    const prompt = buildBoundedUserInputPromptText(meta, text, 2000);
+    expect(prompt).toContain('[用户长输入已自动转为文件索引]');
+    expect(prompt).toContain(meta.path);
+    expect(prompt).toContain('[原文节选');
+    expect(prompt).not.toContain(marker);
+    expect(prompt.length).toBeLessThan(text.length);
+  });
+
+  it('节选预算足够时保留全文', () => {
+    const text = '短一点的长文本'.repeat(20);
+    const meta = writeUserInputFileToWorkspace({ workspaceRoot, text });
+    expect(meta).not.toBeNull();
+    if (!meta) return;
+    const prompt = buildBoundedUserInputPromptText(meta, text, 1000);
+    expect(prompt).toContain('[原文全文');
+    expect(prompt).toContain(text);
+  });
+});
+
+describe('findUserInputFileMeta', () => {
+  it('从落盘后的 content 中取回元数据', () => {
+    const content = maybeOffloadUserInputContent({
+      sessionId: BOUND_SESSION,
+      userId: USER_ID,
+      content: [textPart(LONG_TEXT)],
+      thresholdChars: 1000,
+    });
+    const meta = findUserInputFileMeta(content);
+    expect(meta).not.toBeNull();
+    expect(meta?.chars).toBe(LONG_TEXT.length);
+    expect(findUserInputFileMeta([textPart('短文本')])).toBeNull();
   });
 });
 

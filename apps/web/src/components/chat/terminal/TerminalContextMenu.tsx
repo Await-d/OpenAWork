@@ -117,6 +117,25 @@ export function TerminalContextMenu({ x, y, items, onClose }: TerminalContextMen
     menuRef.current?.focus();
   }, []);
 
+  /**
+   * 菜单自身是可滚动容器（矮视口下 max-height 截断）：键盘 / 鼠标把活动项移出
+   * 可视区时手动翻滚菜单自身。用 rect 差值而不是 `scrollIntoView`，避免连带滚动
+   * 祖先 / 页面。
+   */
+  useEffect(() => {
+    const menu = menuRef.current;
+    if (!menu || activeId === null) return;
+    const activeItem = menu.querySelector<HTMLElement>(`[data-active="true"]`);
+    if (!activeItem) return;
+    const menuRect = menu.getBoundingClientRect();
+    const itemRect = activeItem.getBoundingClientRect();
+    if (itemRect.top < menuRect.top) {
+      menu.scrollTop -= menuRect.top - itemRect.top;
+    } else if (itemRect.bottom > menuRect.bottom) {
+      menu.scrollTop += itemRect.bottom - menuRect.bottom;
+    }
+  }, [activeId]);
+
   useEffect(() => {
     const handlePointerDown = (event: MouseEvent) => {
       if (event.target instanceof Node && menuRef.current?.contains(event.target)) return;
@@ -135,7 +154,10 @@ export function TerminalContextMenu({ x, y, items, onClose }: TerminalContextMen
       closeWithFocusRestore();
     };
     const handleDismiss = () => onClose();
-    const handleScroll = () => {
+    const handleScroll = (event: Event) => {
+      // 菜单内部的滚动（矮视口下翻找菜单项）不是「页面滚走了」——放行，
+      // 否则给菜单加 overflow 后一滚就自我关闭。
+      if (event.target instanceof Node && menuRef.current?.contains(event.target)) return;
       if (performance.now() - openedAt < SCROLL_DISMISS_GRACE_MS) return;
       onClose();
     };
